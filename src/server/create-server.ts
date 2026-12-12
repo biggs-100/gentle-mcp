@@ -16,7 +16,7 @@ import {
   type CatalogLoader,
 } from './skills.js';
 import { createReviewService } from './review.js';
-import { createTaskService } from './tasks.js';
+import { createTaskService, OUTPUT_MAX_CHARS } from './tasks.js';
 
 /** Short instructions advertised at initialize time; hosts keep them in context. */
 export const SERVER_INSTRUCTIONS = GENTLE_MCP_NOTICE;
@@ -63,6 +63,7 @@ const evidenceSchema = z.object({
   ref: z.string(),
   summary: z.string().optional(),
   sha256: z.string(),
+  outputSha256: z.string().optional(),
   recordedAt: z.string(),
 });
 const taskSchema = z.object({
@@ -345,7 +346,7 @@ export function createServer(
   server.registerTool(
     'task_transition',
     {
-      description: 'Move a task along the workflow state machine. done requires at least one evidence item. An optional reason (max 500 chars) is stored as lastReason.',
+      description: 'Move a task along the workflow state machine. done requires at least one file evidence item. An optional reason (max 500 chars) is stored as lastReason.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -367,7 +368,7 @@ export function createServer(
   server.registerTool(
     'task_attach_evidence',
     {
-      description: 'Attach append-only evidence to a non-terminal task. file refs are hashed from disk (confined to the project); command/note refs are hashed from their text.',
+      description: 'Attach append-only evidence to a non-terminal task. file refs are hashed from disk (confined to the project); command/note refs are hashed from their text. For command evidence, pass output to also store its sha256. A task can reach done only with at least one file evidence item.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -375,13 +376,14 @@ export function createServer(
         kind: z.enum(['file', 'command', 'note']),
         ref: z.string(),
         summary: z.string().optional(),
+        output: z.string().max(OUTPUT_MAX_CHARS).optional(),
       }),
       outputSchema: taskOutputSchema,
     },
-    async ({ projectPath, taskId, kind, ref, summary }) => {
+    async ({ projectPath, taskId, kind, ref, summary, output }) => {
       try {
         return success({
-          task: tasks.attachEvidence(resolve(projectPath ?? process.cwd()), taskId, { kind, ref, summary }),
+          task: tasks.attachEvidence(resolve(projectPath ?? process.cwd()), taskId, { kind, ref, summary, output }),
         });
       } catch (error) {
         return failure(error);

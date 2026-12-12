@@ -39,7 +39,7 @@ function taskIn(status: TaskStatus): Task {
   const started = transitionTask(pending, 'in_progress', NOW);
   if (status === 'in_progress') return started;
   if (status === 'blocked') return transitionTask(started, 'blocked', NOW);
-  return transitionTask(attachEvidence(started, evidence(), NOW), 'done', NOW);
+  return transitionTask(attachEvidence(started, evidence({ kind: 'file', ref: 'src/x.ts', sha256: hashText('x') }), NOW), 'done', NOW);
 }
 
 describe('task aggregate', () => {
@@ -80,9 +80,9 @@ describe('task aggregate', () => {
     for (const from of statuses) {
       for (const to of statuses) {
         const task = taskIn(from);
-        // in_progress -> done is a legal edge but evidence-gated; give that
-        // subject task evidence so the edge itself is what is exercised.
-        const subject = from === 'in_progress' && to === 'done' ? attachEvidence(task, evidence(), LATER) : task;
+        // in_progress -> done is a legal edge but file-evidence-gated; give
+        // that subject file evidence so the edge itself is what is exercised.
+        const subject = from === 'in_progress' && to === 'done' ? attachEvidence(task, evidence({ kind: 'file', ref: 'src/x.ts', sha256: hashText('x') }), LATER) : task;
         const attempt = () => transitionTask(subject, to, LATER);
         if (allowed[from].includes(to)) {
           assert.equal(attempt().status, to, `${from} -> ${to} must succeed`);
@@ -99,11 +99,15 @@ describe('task aggregate', () => {
     assert.throws(() => transitionTask(taskIn('pending'), 'pending', LATER), /invalid task transition: pending -> pending is a same-status transition/);
   });
 
-  test('done without evidence rejects; done with evidence succeeds', () => {
+  test('done without file evidence rejects; done with file evidence succeeds', () => {
     const started = taskIn('in_progress');
-    assert.throws(() => transitionTask(started, 'done', LATER), /cannot transition task to done without evidence/);
-    const withEvidence = attachEvidence(started, evidence(), LATER);
-    assert.equal(transitionTask(withEvidence, 'done', LATER).status, 'done');
+    assert.throws(() => transitionTask(started, 'done', LATER), /cannot transition task to done without file evidence/);
+    const withNote = attachEvidence(started, evidence({ kind: 'note', ref: 'just a note', sha256: hashText('just a note') }), LATER);
+    assert.throws(() => transitionTask(withNote, 'done', LATER), /cannot transition task to done without file evidence/);
+    const withCommand = attachEvidence(withNote, evidence({ id: 'ev-2', outputSha256: hashText('green output') }), LATER);
+    assert.throws(() => transitionTask(withCommand, 'done', LATER), /cannot transition task to done without file evidence/);
+    const withFile = attachEvidence(withCommand, evidence({ id: 'ev-3', kind: 'file', ref: 'src/x.ts', sha256: hashText('x') }), LATER);
+    assert.equal(transitionTask(withFile, 'done', LATER).status, 'done');
   });
 
   test('transitionTask stores a trimmed reason as lastReason and rejects over-500 reasons', () => {
@@ -151,7 +155,7 @@ describe('project state tasks field', () => {
   });
 
   test('a persisted state with tasks roundtrips unchanged', () => {
-    const task = attachEvidence(taskIn('in_progress'), evidence(), LATER);
+    const task = attachEvidence(taskIn('in_progress'), evidence({ outputSha256: hashText('green output') }), LATER);
     const state = { ...parseProjectState(oldState), tasks: [task] };
     assert.deepEqual(parseProjectState(state), state);
   });

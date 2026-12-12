@@ -66,10 +66,12 @@ status filter), `task_get` (full task including evidence),
 evidence-gated: `pending → in_progress|cancelled`,
 `in_progress → blocked|done|cancelled`, `blocked → in_progress|cancelled`;
 `done`/`cancelled` are terminal, same-status transitions reject, and
-`done` requires at least one attached evidence item first. Evidence is
+`done` requires at least one `file` evidence item first (ADR 0007);
+`command`/`note` evidence alone never satisfies the gate. Evidence is
 append-only (`file` refs are sha256-hashed from disk, confined to the
 project and capped at 10 MiB; `command`/`note` refs are hashed from their
-text). A transition `reason` (max 500 chars) is stored as `lastReason`.
+text, and `command` evidence may carry `output` whose sha256 is stored
+as `outputSha256`). A transition `reason` (max 500 chars) is stored as `lastReason`.
 Domain/service errors return `isError: true` with
 `structuredContent: { ok: false, error }`.
 

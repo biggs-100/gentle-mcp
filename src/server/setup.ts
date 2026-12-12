@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -289,21 +289,30 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   }
 
   let backupPath: string | undefined;
-  if (configChanged) {
-    if (existing.exists) {
-      backupPath = backupPathFor(configPath, nowIso);
-      copyFileSync(configPath, backupPath);
-    }
-    atomicWrite(configPath, serialize(plan.config));
-  }
-  if (plugin?.changed) atomicWrite(plugin.pluginPath, plugin.desired);
-  for (const file of skillPlan) {
-    if (file.changed) atomicWrite(file.destPath, file.desired);
-  }
-
+  // Writes, verification and the state save share one try: a failure in any
+  // phase (including the writes themselves) rolls every byte back, so a
+  // failed setup never leaves live entries without an ownership record.
+  const next = withSetup(currentState ?? initialState(projectRoot, nowIso), host, {
+    configPath,
+    entrypoint,
+    registeredAt: nowIso,
+    ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
+  });
   try {
+    if (configChanged) {
+      if (existing.exists) {
+        backupPath = backupPathFor(configPath, nowIso);
+        copyFileSync(configPath, backupPath);
+      }
+      atomicWrite(configPath, serialize(plan.config));
+    }
+    if (plugin?.changed) atomicWrite(plugin.pluginPath, plugin.desired);
+    for (const file of skillPlan) {
+      if (file.changed) atomicWrite(file.destPath, file.desired);
+    }
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
+    store.save(projectRoot, next);
   } catch (error) {
     // Roll back every byte this call touched, then fail loud.
     if (configChanged) {
@@ -322,14 +331,6 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     throw error;
   }
 
-  // The engram record lands in state only after BOTH verifications passed.
-  const next = withSetup(currentState ?? initialState(projectRoot, nowIso), host, {
-    configPath,
-    entrypoint,
-    registeredAt: nowIso,
-    ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
-  });
-  store.save(projectRoot, next);
   return {
     host,
     configPath,
@@ -375,12 +376,15 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   let pluginPath: string | undefined;
   let pluginRemoved = false;
   let pluginKept = false;
+  let pluginContent: string | undefined;
+  let skillPlans: SkillFilePlan[] = [];
   if (host === 'opencode') {
     pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
     if (existsSync(pluginPath)) {
       // Only remove a copy that is verifiably ours (it embeds our entrypoint,
       // in raw form or JS-escaped as written into the copied plugin file).
       const content = readFileSync(pluginPath, 'utf8');
+      pluginContent = content;
       const escaped = entrypoint.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
       if (content.includes(entrypoint) || content.includes(escaped)) pluginRemoved = true;
       else pluginKept = true;
@@ -399,6 +403,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   const skillRemovals: string[] = [];
   if (host === 'opencode') {
     const skillPlan = planSkills(opts, configPath);
+    skillPlans = skillPlan;
     workflowSkillPaths = skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath);
     const bySkill = new Map<string, SkillFilePlan[]>();
     for (const file of skillPlan) {
@@ -440,16 +445,31 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   }
 
   let backupPath: string | undefined;
-  if (configChanged) {
-    if (existing.exists) {
-      backupPath = backupPathFor(configPath, nowIso);
-      copyFileSync(configPath, backupPath);
+  try {
+    if (configChanged) {
+      if (existing.exists) {
+        backupPath = backupPathFor(configPath, nowIso);
+        copyFileSync(configPath, backupPath);
+      }
+      atomicWrite(configPath, serialize(plan.config));
     }
-    atomicWrite(configPath, serialize(plan.config));
+    if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
+    for (const destPath of skillRemovals) unlinkSync(destPath);
+    if (currentState) store.save(projectRoot, withoutSetup(currentState, host));
+  } catch (error) {
+    // Roll back every byte this call touched, then fail loud. A failed state
+    // save leaves the previous state file intact (atomic temp+rename), so
+    // restoring config/plugin/skills re-aligns everything with that state.
+    if (configChanged) {
+      if (existing.exists && existing.raw !== undefined) atomicWrite(configPath, existing.raw);
+      else if (existsSync(configPath)) unlinkSync(configPath);
+    }
+    if (pluginRemoved && pluginPath && pluginContent !== undefined) atomicWrite(pluginPath, pluginContent);
+    for (const file of skillPlans) {
+      if (skillRemovals.includes(file.destPath)) atomicWrite(file.destPath, file.previous ?? file.desired);
+    }
+    throw error;
   }
-  if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
-  for (const destPath of skillRemovals) unlinkSync(destPath);
-  if (currentState) store.save(projectRoot, withoutSetup(currentState, host));
   return {
     host,
     configPath,
@@ -465,9 +485,39 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   };
 }
 
+/**
+ * Spawn a verify target. Windows .cmd/.bat shims cannot be spawned directly
+ * (Node refuses since CVE-2024-27980 hardening), so route them through
+ * cmd.exe with a quoted command line; everything else spawns directly.
+ */
+function spawnVerifyCommand(tokens: readonly string[], options: SpawnOptions): ChildProcessWithoutNullStreams {
+  // A bare name (`engram`) must be resolved through PATH/PATHEXT first: the
+  // resolved shim may be a .cmd file Node cannot spawn directly.
+  const effective =
+    process.platform === 'win32' && !tokens[0].includes('/') && !tokens[0].includes('\\')
+      ? [resolveOnPath(tokens[0]) ?? tokens[0], ...tokens.slice(1)]
+      : tokens;
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(effective[0])) {
+    // Node refuses to spawn .cmd/.bat directly (CVE-2024-27980 hardening).
+    // Route through cmd.exe with verbatim arguments: each token is quoted
+    // here (paths with spaces and cmd metacharacters survive) and Node
+    // must not re-quote them. Tokens here are the locally configured
+    // Engram command (the user's own setup input), never remote data.
+    const comSpec = process.env.ComSpec ?? 'cmd.exe';
+    const quote = (arg: string): string =>
+      arg.length > 0 && !/[\s"&|<>^%]/.test(arg) ? arg : `"${arg.replaceAll('"', '\\"').replace(/\\+$/, (m) => m + m)}"`;
+    const commandLine = effective.map(quote).join(' ');
+    return spawn(comSpec, ['/d', '/c', `call ${commandLine}`], {
+      ...options,
+      windowsVerbatimArguments: true,
+    }) as ChildProcessWithoutNullStreams;
+  }
+  return spawn(effective[0], [...effective.slice(1)], options) as ChildProcessWithoutNullStreams;
+}
+
 /** Spawn a command and prove initialize + required tools over stdio JSON-RPC. Always kills the child. */
 async function verifyStdioCommand(tokens: readonly string[], requiredTools: readonly string[], label: string, projectPath: string): Promise<void> {
-  const child = spawn(tokens[0], [...tokens.slice(1)], {
+  const child = spawnVerifyCommand(tokens, {
     cwd: resolve(projectPath),
     stdio: ['pipe', 'pipe', 'pipe'],
   });

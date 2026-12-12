@@ -419,13 +419,17 @@ async function runTaskFlow(project: string) {
     const attached = await call('task_attach_evidence', {
       projectPath: project, taskId, kind: 'note', ref: 'npm test green', summary: 'local run',
     });
+    writeFileSync(join(project, 'evidence.txt'), 'file evidence bytes\n');
+    const attachedFile = await call('task_attach_evidence', {
+      projectPath: project, taskId, kind: 'file', ref: 'evidence.txt', summary: 'log file',
+    });
     const done = await call('task_transition', { projectPath: project, taskId, to: 'done', reason: 'evidence attached' });
     const attachAfterDone = await call('task_attach_evidence', { projectPath: project, taskId, kind: 'note', ref: 'too late' });
     const listDone = await call('task_list', { projectPath: project, status: 'done' });
     const listPending = await call('task_list', { projectPath: project, status: 'pending' });
     const fetched = await call('task_get', { projectPath: project, taskId });
     const missing = await call('task_get', { projectPath: project, taskId: 'no-such-task' });
-    return { created, started, doneTooEarly, attached, done, attachAfterDone, listDone, listPending, fetched, missing };
+    return { created, started, doneTooEarly, attached, attachedFile, done, attachAfterDone, listDone, listPending, fetched, missing };
   } finally {
     child.stdin.end();
     child.kill();
@@ -501,13 +505,19 @@ describe('workflow task tools over stdio', () => {
 
     assert.equal(flow.doneTooEarly.result?.isError, true, JSON.stringify(flow.doneTooEarly.result));
     assert.equal(flow.doneTooEarly.parsed?.ok, false);
-    assert.match(String(flow.doneTooEarly.parsed?.error), /without evidence/);
+    assert.match(String(flow.doneTooEarly.parsed?.error), /without file evidence/);
     assert.equal(flow.doneTooEarly.result?.structuredContent?.ok, false);
 
     const expectedSha = createHash('sha256').update('npm test green', 'utf8').digest('hex');
     assert.equal(flow.attached.parsed.task.evidence.length, 1);
     assert.equal(flow.attached.parsed.task.evidence[0].kind, 'note');
     assert.equal(flow.attached.parsed.task.evidence[0].sha256, expectedSha);
+    assert.equal(flow.attachedFile.parsed.task.evidence.length, 2);
+    assert.equal(flow.attachedFile.parsed.task.evidence[1].kind, 'file');
+    assert.equal(
+      flow.attachedFile.parsed.task.evidence[1].sha256,
+      createHash('sha256').update('file evidence bytes\n', 'utf8').digest('hex'),
+    );
 
     assert.equal(flow.done.parsed.task.status, 'done');
     assert.equal(flow.done.parsed.task.lastReason, 'evidence attached');
@@ -516,7 +526,7 @@ describe('workflow task tools over stdio', () => {
     assert.match(String(flow.attachAfterDone.parsed?.error), /cannot attach evidence/);
 
     assert.deepEqual(flow.listDone.parsed.tasks.map((t: any) => t.id), [taskId]);
-    assert.equal(flow.listDone.parsed.tasks[0].evidenceCount, 1);
+    assert.equal(flow.listDone.parsed.tasks[0].evidenceCount, 2);
     assert.deepEqual(flow.listPending.parsed.tasks, []);
 
     assert.equal(flow.fetched.parsed.task.evidence[0].sha256, expectedSha);
@@ -552,6 +562,29 @@ describe('workflow task tools over stdio', () => {
     assert.equal(flow.attached.result?.structuredContent?.ok, false);
     assert.match(String(flow.attached.parsed?.error), /escapes project root/);
     assert.deepEqual(flow.fetched.parsed.task.evidence, [], 'an escaping file ref must record no evidence');
+  });
+
+  test('command evidence stores outputSha256 and file-kind output is rejected', async () => {
+    const project = tempProject();
+    writeFileSync(join(project, 'evidence.txt'), 'file bytes\n');
+    const created = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'task_create', arguments: { projectPath: project, title: 'Command evidence' } } },
+    ])).responses[0];
+    const taskId = parsedTool(created).task.id as string;
+    const [, attached, doneEarly, badKind] = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'task_transition', arguments: { projectPath: project, taskId, to: 'in_progress' } } },
+      { method: 'tools/call', params: { name: 'task_attach_evidence', arguments: { projectPath: project, taskId, kind: 'command', ref: 'npm test', output: 'green output' } } },
+      { method: 'tools/call', params: { name: 'task_transition', arguments: { projectPath: project, taskId, to: 'done' } } },
+      { method: 'tools/call', params: { name: 'task_attach_evidence', arguments: { projectPath: project, taskId, kind: 'file', ref: 'evidence.txt', output: 'not for files' } } },
+    ])).responses;
+    const parsed = parsedTool(attached);
+    assert.equal(parsed.ok, true, JSON.stringify(attached.result));
+    assert.equal(parsed.task.evidence[0].sha256, createHash('sha256').update('npm test', 'utf8').digest('hex'));
+    assert.equal(parsed.task.evidence[0].outputSha256, createHash('sha256').update('green output', 'utf8').digest('hex'));
+    assert.equal(doneEarly.result?.isError, true, 'command evidence alone must not satisfy the done gate');
+    assert.match(String(parsedTool(doneEarly)?.error), /without file evidence/);
+    assert.equal(badKind.result?.isError, true);
+    assert.match(String(parsedTool(badKind)?.error), /output is only supported for command/);
   });
 });
 

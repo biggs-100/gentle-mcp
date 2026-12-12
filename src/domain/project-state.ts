@@ -144,6 +144,7 @@ function parseTasks(value: unknown): Task[] {
       if (typeof item.ref !== 'string' || item.ref.trim().length === 0) throw invalid(`${itemAt}.ref must be a non-empty string`);
       if (item.summary !== undefined && typeof item.summary !== 'string') throw invalid(`${itemAt}.summary must be a string`);
       if (typeof item.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(item.sha256)) throw invalid(`${itemAt}.sha256 must be a 64-character hex digest`);
+      if (item.outputSha256 !== undefined && (typeof item.outputSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(item.outputSha256))) throw invalid(`${itemAt}.outputSha256 must be a 64-character hex digest`);
       if (typeof item.recordedAt !== 'string' || item.recordedAt.length === 0) throw invalid(`${itemAt}.recordedAt must be a non-empty string`);
       return {
         id: item.id,
@@ -151,6 +152,7 @@ function parseTasks(value: unknown): Task[] {
         ref: item.ref,
         ...(item.summary !== undefined ? { summary: item.summary } : {}),
         sha256: item.sha256,
+        ...(item.outputSha256 !== undefined ? { outputSha256: item.outputSha256 } : {}),
         recordedAt: item.recordedAt,
       };
     });

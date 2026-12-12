@@ -13,6 +13,8 @@ import {
 import { initialState, withTasks, type ProjectState } from '../domain/project-state.js';
 import type { StateStore } from '../ports/state-store.js';
 
+export const OUTPUT_MAX_CHARS = 1_000_000;
+
 export interface TaskServiceDeps {
   newId?: () => string;
   now?: () => string;
@@ -93,8 +95,14 @@ export function createTaskService(store: StateStore, deps: TaskServiceDeps = {})
     attachEvidence(
       projectRoot: string,
       taskId: string,
-      input: { kind: Evidence['kind']; ref: string; summary?: string },
+      input: { kind: Evidence['kind']; ref: string; summary?: string; output?: string },
     ): Task {
+      if (input.output !== undefined && input.kind !== 'command') {
+        throw new Error('invalid evidence: output is only supported for command evidence');
+      }
+      if (input.output !== undefined && input.output.length > OUTPUT_MAX_CHARS) {
+        throw new Error(`invalid evidence: output must be at most ${OUTPUT_MAX_CHARS} characters`);
+      }
       const state = store.load(projectRoot);
       if (state === null) throw new Error(`task not found: ${taskId}`);
       const task = findTask(state, taskId);
@@ -106,6 +114,7 @@ export function createTaskService(store: StateStore, deps: TaskServiceDeps = {})
         ref: input.ref,
         ...(input.summary !== undefined ? { summary: input.summary } : {}),
         sha256,
+        ...(input.output !== undefined ? { outputSha256: hashText(input.output) } : {}),
         recordedAt: timestamp,
       };
       const updated = attachEvidenceToTask(task, evidence, timestamp);

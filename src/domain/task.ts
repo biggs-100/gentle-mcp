@@ -9,6 +9,7 @@ export interface Evidence {
   readonly ref: string;
   readonly summary?: string;
   readonly sha256: string;
+  readonly outputSha256?: string;
   readonly recordedAt: string;
 }
 
@@ -83,8 +84,8 @@ export function transitionTask(task: Task, to: TaskStatus, now: string, reason?:
   if (!TRANSITIONS[task.status].includes(to)) {
     throw new Error(`invalid task transition: ${task.status} -> ${to}`);
   }
-  if (to === 'done' && task.evidence.length === 0) {
-    throw new Error('cannot transition task to done without evidence');
+  if (to === 'done' && !task.evidence.some((item) => item.kind === 'file')) {
+    throw new Error('cannot transition task to done without file evidence');
   }
   let lastReason = task.lastReason;
   if (reason !== undefined) {
@@ -121,6 +122,12 @@ function validateEvidence(evidence: Evidence): void {
   }
   if (evidence.summary !== undefined && typeof evidence.summary !== 'string') {
     throw new Error('invalid evidence: summary must be a string');
+  }
+  if (
+    evidence.outputSha256 !== undefined &&
+    (typeof evidence.outputSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(evidence.outputSha256))
+  ) {
+    throw new Error('invalid evidence: outputSha256 must be a 64-character hex digest');
   }
 }
 

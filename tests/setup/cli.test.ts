@@ -7,7 +7,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
-import { setupHost, verifyEntrypoint } from '../../dist/server/setup.js';
+import { setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { initialState, withTasks } from '../../src/domain/project-state.ts';
 import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
 import { createTask } from '../../src/domain/task.ts';
@@ -672,5 +672,164 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
     assert.equal(readFileSync(config, 'utf8'), original);
     assert.equal(backupsFor(config).length, 0);
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('a state-save failure after writes rolls back config, plugin and skills (setup transaction is all-or-nothing)', async () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const configDir = join(base, 'opencode');
+    mkdirSync(configDir, { recursive: true });
+    const config = join(configDir, 'opencode.json');
+    const original = JSON.stringify({ theme: 'dark', mcp: { other: { type: 'local', command: ['other'], enabled: true } } }, null, 2) + '\n';
+    writeFileSync(config, original);
+    const pluginsDir = join(base, 'plugins');
+    const real = new JsonStateStore();
+    const failingStore = {
+      load: (root: string) => real.load(root),
+      save: () => {
+        throw new Error('simulated state save failure');
+      },
+    };
+    await assert.rejects(
+      setupHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        registerEngram: true,
+        engramCommand: [process.execPath, fakePath, 'mcp'],
+        store: failingStore,
+      }),
+      /simulated state save failure/,
+    );
+    assert.equal(readFileSync(config, 'utf8'), original, 'config bytes must be restored when the state save fails');
+    assert.equal(existsSync(join(pluginsDir, 'gentle-mcp.ts')), false, 'copied plugin must be rolled back');
+    assert.equal(existsSync(join(configDir, 'skills', 'workflow', 'SKILL.md')), false, 'copied skills must be rolled back');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'no state record may survive the failed transaction');
+  });
+
+  test('setup verifies an Engram entry given as a .cmd shim on Windows', { skip: process.platform !== 'win32' }, async () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const shimPath = join(dirname(fakePath), 'fake-engram.cmd');
+    writeFileSync(shimPath, `@echo off\r\n"${process.execPath}" "${fakePath}" %*\r\n`);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    const result = await setupHost('claude', {
+      projectPath: project,
+      configPath: config,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      registerEngram: true,
+      engramCommand: [shimPath, 'mcp'],
+    });
+    assert.equal(result.changed, true);
+    assert.deepEqual(readJson(config).mcpServers.engram, { type: 'stdio', command: shimPath, args: ['mcp'] });
+    assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram, 'shim-registered engram must be recorded');
+  });
+
+  test('setup verifies a bare-name Engram shim resolved through PATH on Windows', { skip: process.platform !== 'win32' }, async () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const shimDir = join(base, 'shim bin');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'engram.cmd'), `@echo off\r\n"${process.execPath}" "${fakePath}" %*\r\n`);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${shimDir};${previousPath ?? ''}`;
+    try {
+      const result = await setupHost('claude', {
+        projectPath: project,
+        configPath: config,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        registerEngram: true,
+        engramCommand: ['engram', 'mcp'],
+      });
+      assert.equal(result.changed, true);
+      assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram, 'bare-name shim registration must be recorded');
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
+  });
+
+  test('setup verifies a .cmd shim under a path containing a cmd metacharacter', { skip: process.platform !== 'win32' }, async () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const shimDir = join(base, 'a&b');
+    mkdirSync(shimDir, { recursive: true });
+    const shimPath = join(shimDir, 'engram.cmd');
+    writeFileSync(shimPath, `@echo off\r\n"${process.execPath}" "${fakePath}" %*\r\n`);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    const result = await setupHost('claude', {
+      projectPath: project,
+      configPath: config,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      registerEngram: true,
+      engramCommand: [shimPath, 'mcp'],
+    });
+    assert.equal(result.changed, true);
+  });
+
+  test('a plugin-write failure during setup rolls the config back and records no state', async () => {
+    const { base, project } = sandbox();
+    const configDir = join(base, 'opencode');
+    mkdirSync(configDir, { recursive: true });
+    const config = join(configDir, 'opencode.json');
+    const original = JSON.stringify({ theme: 'dark', mcp: {} }, null, 2) + '\n';
+    writeFileSync(config, original);
+    const pluginsFile = join(base, 'plugins-is-a-file');
+    writeFileSync(pluginsFile, 'not a directory\n');
+    await assert.rejects(
+      setupHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir: pluginsFile,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+      }),
+    );
+    assert.equal(readFileSync(config, 'utf8'), original, 'config must be restored when a later write fails');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'no state may be recorded after a write failure');
+  });
+
+  test('a state-save failure during uninstall rolls config, plugin and skills back', async () => {
+    const { base, project } = sandbox();
+    const configDir = join(base, 'opencode');
+    mkdirSync(configDir, { recursive: true });
+    const config = join(configDir, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    assert.equal(runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir]).status, 0);
+    const configAfterSetup = readFileSync(config, 'utf8');
+    const pluginBytes = readFileSync(join(pluginsDir, 'gentle-mcp.ts'), 'utf8');
+    const skillBytes = readFileSync(join(configDir, 'skills', 'workflow', 'SKILL.md'), 'utf8');
+    const real = new JsonStateStore();
+    const failingStore = {
+      load: (rootPath: string) => real.load(rootPath),
+      save: () => {
+        throw new Error('simulated uninstall save failure');
+      },
+    };
+    await assert.rejects(
+      uninstallHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        store: failingStore,
+      }),
+      /simulated uninstall save failure/,
+    );
+    assert.equal(readFileSync(config, 'utf8'), configAfterSetup, 'config entries must be restored after uninstall save failure');
+    assert.equal(readFileSync(join(pluginsDir, 'gentle-mcp.ts'), 'utf8'), pluginBytes, 'plugin file must be restored');
+    assert.equal(readFileSync(join(configDir, 'skills', 'workflow', 'SKILL.md'), 'utf8'), skillBytes, 'skill files must be restored');
+    assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, 'prior state record must remain intact');
   });
 });
