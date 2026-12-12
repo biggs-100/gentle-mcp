@@ -3,14 +3,17 @@
 An engineering environment — memory, workflow, and evidence — built MCP-first
 for Claude Code and OpenCode from day one.
 
-This repository currently holds **Slice 1**: the registration surface plus
-the core setup machinery. The MCP server exposes `health`, `project_init`
-and `setup_status`, injects a short "always available" notice through each
-host's native channel, and keeps per-project state in
-`.gentle-mcp/state.json` (see `docs/decisions/0002-json-state-store.md`). A
-CLI (`dist/cli.js`) registers or removes gentle-mcp in a host's user config
-idempotently. The product itself (memory, workflow, evidence) is built on
-top of this setup core in later slices.
+This repository currently holds **Slice 2**: the registration/setup core
+plus the workflow surface. The MCP server exposes `health`, `project_init`,
+`setup_status`, and the evidence-gated task tools (`task_create`,
+`task_list`, `task_get`, `task_transition`, `task_attach_evidence`);
+injects a short "always available" notice through each host's native
+channel; and keeps per-project state — including workflow tasks — in
+`.gentle-mcp/state.json` (see `docs/decisions/0002-json-state-store.md` and
+`docs/decisions/0003-workflow-tasks.md`). A CLI (`dist/cli.js`) registers
+or removes gentle-mcp in a host's user config idempotently, and
+`setup opencode` also installs the canonical workflow skill. Memory is
+built on top of this setup core in later slices.
 
 ## Prerequisites
 
@@ -40,8 +43,33 @@ absent, idempotent), and `setup_status` (read-only; reports
 `initialized=false` and creates nothing when the project was never
 initialized).
 
+Workflow tools: `task_create` (auto-initializes project state on first
+use; title trimmed to 1..200 chars), `task_list` (summaries, optional
+status filter), `task_get` (full task including evidence),
+`task_transition`, and `task_attach_evidence`. The state machine is
+evidence-gated: `pending → in_progress|cancelled`,
+`in_progress → blocked|done|cancelled`, `blocked → in_progress|cancelled`;
+`done`/`cancelled` are terminal, same-status transitions reject, and
+`done` requires at least one attached evidence item first. Evidence is
+append-only (`file` refs are sha256-hashed from disk, confined to the
+project and capped at 10 MiB; `command`/`note` refs are hashed from their
+text). A transition `reason` (max 500 chars) is stored as `lastReason`.
+Domain/service errors return `isError: true` with
+`structuredContent: { ok: false, error }`.
+
 At `initialize`, the server advertises short `instructions` (< 2048 chars)
-naming gentle-mcp and its always-available `health` tool.
+naming gentle-mcp and its always-available `health` tool, and pointing
+multi-step work at `task_create` + evidence before `done`.
+
+## Workflow skill
+
+The canonical workflow skill lives in `skills/workflow/` (`SKILL.md` plus
+`references/transitions.md`: the transition table and evidence rules). The
+Claude Code plugin ships a byte-identical copy under
+`plugins/claude-code/skills/workflow/` (enforced by test), and
+`gentle-mcp setup opencode` copies the canonical files into
+`<configDir>/skills/workflow`; `uninstall opencode` removes a copy only
+when it is still byte-identical and reports a modified copy as kept.
 
 ## How each host loads it
 
@@ -54,6 +82,7 @@ The plugin envelope lives in `plugins/claude-code/`:
   (the plugin sits inside this repo, so the built entrypoint is two levels up).
 - `hooks/hooks.json` + `hooks/session-start.mjs` — a Node SessionStart hook
   (no bash/jq) emitting `additionalContext` that names gentle-mcp and `health`.
+- `skills/workflow/` — byte-identical copy of the canonical workflow skill.
 
 Build first (`npm run build`), then install `plugins/claude-code/` as a
 Claude Code plugin (e.g. via `--plugin-dir` for a local smoke test).
@@ -122,11 +151,16 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   entrypoint substituted for the `__GENTLE_MCP_ENTRYPOINT__` token.
   `uninstall opencode` removes that copy only if it still embeds our
   entrypoint; a modified/foreign file is left in place and reported as kept.
+- **Workflow skill copy (OpenCode).** `setup opencode` also copies
+  `skills/workflow/` (`SKILL.md` + `references/transitions.md`) byte-for-byte
+  into `<configDir>/skills/workflow`. `uninstall opencode` removes that copy
+  only as a whole when every file is still byte-identical to canonical; if
+  any file differs, every file is left in place and reported as `workflowSkillKept`.
 - **Uninstall** removes only our config entry and our host record from state
   (never creates state); uninstalling an absent registration is a no-op
   success.
 - **`--dry-run`** reports what would change and writes nothing: no config
-  change, no backup, no plugin copy, no state.
+  change, no backup, no plugin copy, no skill copy, no state.
 
 ## Honest limitations
 
@@ -135,9 +169,9 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   and driving the OpenCode transform), but nobody has yet loaded the plugins
   in a genuine Claude Code / OpenCode session and called `health` there.
   That is a named human gate (`docs/birth-decisions.md`, decision 8).
-- Memory, workflow and evidence features do not exist yet - they are
-  deliberately not stubbed, faked, or silently degraded. This slice is the
-  setup core they will build on.
+- Memory features do not exist yet - they are deliberately not stubbed,
+  faked, or silently degraded. Workflow tasks with evidence gating now
+  exist (above); memory builds on this setup core in a later slice.
 - The Claude plugin package load is manual/marketplace from this repo (see
   the Claude Code section); `setup claude` registers only the MCP server in
   the user config and does not install the plugin or its SessionStart hook.
@@ -153,3 +187,6 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   v2, pure domain core, and how each is enforced.
 - `docs/decisions/0002-json-state-store.md` - ADR: per-project state as a
   JSON file behind a port, not SQLite yet, and how each is enforced.
+- `docs/decisions/0003-workflow-tasks.md` - ADR: workflow tasks with an
+  evidence-gated state machine, the additive `tasks` state field, and the
+  skill copies for both hosts.

@@ -26,6 +26,7 @@ export interface SetupOptions {
   projectPath: string;
   configPath?: string;
   pluginsDir?: string;
+  skillsDir?: string;
   entrypoint: string;
   dryRun: boolean;
   now?: Date;
@@ -42,6 +43,9 @@ export interface SetupResult {
   pluginPath?: string;
   pluginRemoved?: boolean;
   pluginKept?: boolean;
+  workflowSkillPaths?: string[];
+  workflowSkillRemoved?: boolean;
+  workflowSkillKept?: boolean;
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
@@ -108,6 +112,30 @@ interface PluginPlan {
   changed: boolean;
 }
 
+interface WorkflowSkillPlan {
+  destPath: string;
+  desired: string;
+  previous?: string;
+  changed: boolean;
+}
+
+/**
+ * The canonical workflow skill, copied byte-for-byte by `setup opencode`
+ * into `<configDir>/skills/workflow` (or the explicit skillsDir override).
+ * Repo root is two levels up from dist/server/setup.js (or src/server/setup.ts).
+ */
+function planWorkflowSkill(opts: SetupOptions, configPath: string): WorkflowSkillPlan[] {
+  const skillsDir = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills', 'workflow'));
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const relPaths = ['SKILL.md', join('references', 'transitions.md')];
+  return relPaths.map((rel) => {
+    const desired = readFileSync(join(repoRoot, 'skills', 'workflow', rel), 'utf8');
+    const destPath = join(skillsDir, rel);
+    const previous = existsSync(destPath) ? readFileSync(destPath, 'utf8') : undefined;
+    return { destPath, desired, previous, changed: previous !== desired };
+  });
+}
+
 function planPlugin(opts: SetupOptions, entrypoint: string): PluginPlan {
   const pluginsDir = resolve(opts.pluginsDir ?? defaultPluginsDir());
   const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
@@ -134,10 +162,19 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   const currentState = store.load(projectRoot); // validates the project root before any write
   const plan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
   const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
-  const changed = plan.changed || (plugin?.changed ?? false);
+  const skillPlan = host === 'opencode' ? planWorkflowSkill(opts, configPath) : [];
+  const changed = plan.changed || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
 
   if (opts.dryRun) {
-    return { host, configPath, entrypoint, changed, dryRun: true, pluginPath: plugin?.pluginPath };
+    return {
+      host,
+      configPath,
+      entrypoint,
+      changed,
+      dryRun: true,
+      pluginPath: plugin?.pluginPath,
+      ...(host === 'opencode' ? { workflowSkillPaths: skillPlan.map((file) => file.destPath) } : {}),
+    };
   }
 
   let backupPath: string | undefined;
@@ -149,6 +186,9 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     atomicWrite(configPath, serialize(plan.config));
   }
   if (plugin?.changed) atomicWrite(plugin.pluginPath, plugin.desired);
+  for (const file of skillPlan) {
+    if (file.changed) atomicWrite(file.destPath, file.desired);
+  }
 
   try {
     await verifyEntrypoint(entrypoint, projectRoot);
@@ -162,6 +202,11 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       if (plugin.previous !== undefined) atomicWrite(plugin.pluginPath, plugin.previous);
       else if (existsSync(plugin.pluginPath)) unlinkSync(plugin.pluginPath);
     }
+    for (const file of skillPlan) {
+      if (!file.changed) continue;
+      if (file.previous !== undefined) atomicWrite(file.destPath, file.previous);
+      else if (existsSync(file.destPath)) unlinkSync(file.destPath);
+    }
     throw error;
   }
 
@@ -171,7 +216,16 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     registeredAt: nowIso,
   });
   store.save(projectRoot, next);
-  return { host, configPath, entrypoint, changed, dryRun: false, backupPath, pluginPath: plugin?.pluginPath };
+  return {
+    host,
+    configPath,
+    entrypoint,
+    changed,
+    dryRun: false,
+    backupPath,
+    pluginPath: plugin?.pluginPath,
+    ...(host === 'opencode' ? { workflowSkillPaths: skillPlan.map((file) => file.destPath) } : {}),
+  };
 }
 
 export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promise<SetupResult> {
@@ -200,9 +254,38 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     }
   }
 
-  const changed = plan.changed || pluginRemoved;
+  // Workflow skill copies are removed all-or-nothing: only when every
+  // existing file is byte-identical to canonical. If any file differs, every
+  // file is kept and reported, never a half-removed skill.
+  let workflowSkillPaths: string[] | undefined;
+  let workflowSkillRemoved = false;
+  let workflowSkillKept = false;
+  const skillRemovals: string[] = [];
+  if (host === 'opencode') {
+    const skillPlan = planWorkflowSkill(opts, configPath);
+    workflowSkillPaths = skillPlan.map((file) => file.destPath);
+    const existingFiles = skillPlan.filter((file) => existsSync(file.destPath));
+    const allIdentical = existingFiles.every((file) => readFileSync(file.destPath, 'utf8') === file.desired);
+    if (existingFiles.length > 0 && !allIdentical) workflowSkillKept = true;
+    if (allIdentical) skillRemovals.push(...existingFiles.map((file) => file.destPath));
+    workflowSkillRemoved = skillRemovals.length > 0;
+  }
+
+  const changed = plan.changed || pluginRemoved || workflowSkillRemoved;
   if (opts.dryRun) {
-    return { host, configPath, entrypoint, changed, dryRun: true, pluginPath, pluginRemoved: false, pluginKept };
+    return {
+      host,
+      configPath,
+      entrypoint,
+      changed,
+      dryRun: true,
+      pluginPath,
+      pluginRemoved: false,
+      pluginKept,
+      ...(host === 'opencode'
+        ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept }
+        : {}),
+    };
   }
 
   let backupPath: string | undefined;
@@ -214,8 +297,20 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     atomicWrite(configPath, serialize(plan.config));
   }
   if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
+  for (const destPath of skillRemovals) unlinkSync(destPath);
   if (currentState) store.save(projectRoot, withoutSetup(currentState, host));
-  return { host, configPath, entrypoint, changed, dryRun: false, backupPath, pluginPath, pluginRemoved, pluginKept };
+  return {
+    host,
+    configPath,
+    entrypoint,
+    changed,
+    dryRun: false,
+    backupPath,
+    pluginPath,
+    pluginRemoved,
+    pluginKept,
+    ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept } : {}),
+  };
 }
 
 /** Spawn the built server and prove the full tool surface over stdio JSON-RPC. Always kills the child. */
@@ -281,7 +376,7 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       const list = await send(2, 'tools/list', {});
       const names = ((list.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
-      for (const required of ['health', 'project_init', 'setup_status']) {
+      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence']) {
         if (!names.includes(required)) throw fail(`tools/list missing ${required}: ${JSON.stringify(names)}`);
       }
       // Verification stops at tools/list: calling project_init here would create

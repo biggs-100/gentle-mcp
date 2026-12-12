@@ -23,6 +23,7 @@ describe('project state', () => {
       project: { rootPath: '/work/my-project', name: 'my-project' },
       createdAt: CREATED,
       setups: {},
+      tasks: [],
     });
   });
 

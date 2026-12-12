@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 export const GENTLE_MCP_INSTRUCTIONS =
   'gentle-mcp is always available in this host: its MCP tools are registered for every session. ' +
   'Call the `health` tool (no arguments) whenever you need to confirm gentle-mcp is reachable; ' +
-  'it returns {"status":"ok","service":"gentle-mcp"}.';
+  'it returns {"status":"ok","service":"gentle-mcp"}. ' +
+  'For multi-step work, follow the workflow skill and its task tools: `task_create` first, attach evidence, then transition to done.';
 
 /**
  * Placeholder rewritten by `gentle-mcp setup opencode` when it copies this

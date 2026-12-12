@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
@@ -68,6 +69,7 @@ describe('MCP server over stdio', () => {
       instructions!.includes('{"status":"ok","service":"gentle-mcp"}'),
       'server instructions must carry the exact canonical health payload',
     );
+    assert.match(instructions!, /task_create/, 'server instructions must point multi-step work at the task tools');
   });
 
   test('tools/list contains health and calling it returns ok', async () => {
@@ -148,6 +150,7 @@ describe('OpenCode plugin', () => {
       (plugin.GENTLE_MCP_INSTRUCTIONS as string).includes('{"status":"ok","service":"gentle-mcp"}'),
       'OpenCode instructions must carry the exact canonical health payload',
     );
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /task_create/, 'OpenCode instructions must point multi-step work at the task tools');
   });
 
   test('config hook with a pre-populated config preserves other servers and replaces only the stale gentle-mcp entry', async () => {
@@ -268,5 +271,202 @@ describe('project tools over stdio', () => {
       project.replaceAll('\\', '/'),
     );
     assert.ok(existsSync(join(project, '.gentle-mcp', 'state.json')));
+  });
+});
+
+// Sequential task flow over one stdio session; unlike callMcpTools it surfaces
+// tool errors instead of asserting them away, so the evidence gate is visible.
+async function runTaskFlow(project: string) {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  let nextId = 1;
+  const results: any[] = [];
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    const send = (method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        const id = nextId++;
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 15_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await send('tools/call', { name, arguments: args });
+      const text = res.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
+      const entry = { result: res.result, parsed: text ? JSON.parse(text) : undefined };
+      results.push(entry);
+      return entry;
+    };
+    await send('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+    const created = await call('task_create', { projectPath: project, title: '  Ship workflow  ', requirement: 'R1' });
+    const taskId = created.parsed?.task?.id as string;
+    const started = await call('task_transition', { projectPath: project, taskId, to: 'in_progress', reason: 'starting now' });
+    const doneTooEarly = await call('task_transition', { projectPath: project, taskId, to: 'done' });
+    const attached = await call('task_attach_evidence', {
+      projectPath: project, taskId, kind: 'note', ref: 'npm test green', summary: 'local run',
+    });
+    const done = await call('task_transition', { projectPath: project, taskId, to: 'done', reason: 'evidence attached' });
+    const attachAfterDone = await call('task_attach_evidence', { projectPath: project, taskId, kind: 'note', ref: 'too late' });
+    const listDone = await call('task_list', { projectPath: project, status: 'done' });
+    const listPending = await call('task_list', { projectPath: project, status: 'pending' });
+    const fetched = await call('task_get', { projectPath: project, taskId });
+    const missing = await call('task_get', { projectPath: project, taskId: 'no-such-task' });
+    return { created, started, doneTooEarly, attached, done, attachAfterDone, listDone, listPending, fetched, missing };
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+// File-evidence flow over one stdio session; surfaces tool errors like
+// runTaskFlow so a rejected file ref is visible instead of asserted away.
+async function runFileEvidenceFlow(project: string, ref: string) {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  let nextId = 1;
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    const send = (method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        const id = nextId++;
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 15_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await send('tools/call', { name, arguments: args });
+      const text = res.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
+      return { result: res.result, parsed: text ? JSON.parse(text) : undefined };
+    };
+    await send('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+    const created = await call('task_create', { projectPath: project, title: 'File evidence' });
+    const taskId = created.parsed?.task?.id as string;
+    assert.equal(typeof taskId, 'string', `task_create must return a task id: ${JSON.stringify(created.result)}`);
+    const attached = await call('task_attach_evidence', { projectPath: project, taskId, kind: 'file', ref });
+    const fetched = await call('task_get', { projectPath: project, taskId });
+    return { created, attached, fetched };
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+describe('workflow task tools over stdio', () => {
+  test('task_create auto-initializes state and the evidence gate blocks done until evidence is attached', async () => {
+    const project = tempProject();
+    const flow = await runTaskFlow(project);
+
+    assert.ok(existsSync(join(project, '.gentle-mcp', 'state.json')), 'task_create must auto-initialize project state');
+    assert.equal(flow.created.parsed.ok, true, JSON.stringify(flow.created.result));
+    assert.equal(flow.created.parsed.task.title, 'Ship workflow', 'title is trimmed by the domain');
+    assert.equal(flow.created.parsed.task.status, 'pending');
+    const taskId = flow.created.parsed.task.id as string;
+
+    assert.equal(flow.started.parsed.task.status, 'in_progress');
+    assert.equal(flow.started.parsed.task.lastReason, 'starting now');
+
+    assert.equal(flow.doneTooEarly.result?.isError, true, JSON.stringify(flow.doneTooEarly.result));
+    assert.equal(flow.doneTooEarly.parsed?.ok, false);
+    assert.match(String(flow.doneTooEarly.parsed?.error), /without evidence/);
+    assert.equal(flow.doneTooEarly.result?.structuredContent?.ok, false);
+
+    const expectedSha = createHash('sha256').update('npm test green', 'utf8').digest('hex');
+    assert.equal(flow.attached.parsed.task.evidence.length, 1);
+    assert.equal(flow.attached.parsed.task.evidence[0].kind, 'note');
+    assert.equal(flow.attached.parsed.task.evidence[0].sha256, expectedSha);
+
+    assert.equal(flow.done.parsed.task.status, 'done');
+    assert.equal(flow.done.parsed.task.lastReason, 'evidence attached');
+
+    assert.equal(flow.attachAfterDone.result?.isError, true, JSON.stringify(flow.attachAfterDone.result));
+    assert.match(String(flow.attachAfterDone.parsed?.error), /cannot attach evidence/);
+
+    assert.deepEqual(flow.listDone.parsed.tasks.map((t: any) => t.id), [taskId]);
+    assert.equal(flow.listDone.parsed.tasks[0].evidenceCount, 1);
+    assert.deepEqual(flow.listPending.parsed.tasks, []);
+
+    assert.equal(flow.fetched.parsed.task.evidence[0].sha256, expectedSha);
+
+    assert.equal(flow.missing.result?.isError, true, JSON.stringify(flow.missing.result));
+    assert.equal(flow.missing.parsed?.ok, false);
+    assert.match(String(flow.missing.parsed?.error), /task not found/);
+  });
+
+  test('file evidence over stdio stores the sha256 of the file bytes and task_get shows it', async () => {
+    const project = tempProject();
+    const bytes = Buffer.concat([Buffer.from('known file evidence', 'utf8'), Buffer.from([0x00, 0xff, 0x0a])]);
+    writeFileSync(join(project, 'evidence.bin'), bytes);
+    const flow = await runFileEvidenceFlow(project, 'evidence.bin');
+
+    const expectedSha = createHash('sha256').update(bytes).digest('hex');
+    assert.notEqual(flow.attached.result?.isError, true, JSON.stringify(flow.attached.result));
+    assert.equal(flow.attached.parsed?.ok, true, JSON.stringify(flow.attached.result));
+    assert.equal(flow.attached.parsed.task.evidence.length, 1);
+    assert.equal(flow.attached.parsed.task.evidence[0].kind, 'file');
+    assert.equal(flow.attached.parsed.task.evidence[0].ref, 'evidence.bin');
+    assert.equal(flow.attached.parsed.task.evidence[0].sha256, expectedSha);
+    assert.equal(flow.fetched.parsed.task.evidence[0].sha256, expectedSha, 'task_get must show the stored file evidence');
+  });
+
+  test('file evidence over stdio rejects an escaping ref with isError structured ok:false and records nothing', async () => {
+    const project = tempProject();
+    writeFileSync(join(dirname(project), 'outside.txt'), 'outside the project\n');
+    const flow = await runFileEvidenceFlow(project, '../outside.txt');
+
+    assert.equal(flow.attached.result?.isError, true, JSON.stringify(flow.attached.result));
+    assert.equal(flow.attached.parsed?.ok, false);
+    assert.equal(flow.attached.result?.structuredContent?.ok, false);
+    assert.match(String(flow.attached.parsed?.error), /escapes project root/);
+    assert.deepEqual(flow.fetched.parsed.task.evidence, [], 'an escaping file ref must record no evidence');
+  });
+});
+
+describe('workflow skill copies', () => {
+  test('Claude plugin copies of the workflow skill are byte-identical to the canonical files', () => {
+    for (const rel of ['SKILL.md', join('references', 'transitions.md')]) {
+      const canonical = readFileSync(join(root, 'skills', 'workflow', rel));
+      const copy = readFileSync(join(root, 'plugins', 'claude-code', 'skills', 'workflow', rel));
+      assert.ok(copy.equals(canonical), `${rel} differs between canonical skill and Claude plugin copy`);
+    }
   });
 });
