@@ -1,0 +1,10 @@
+# Empty on purpose: you chose no "NOT included".
+# The fence is what stops scope from growing: without rules, nothing
+# warns you when the work goes past what you asked for.
+#
+# When you decide something that does not belong in this first version, add it here:
+#
+# [[rule]]
+# not   = "pagos"
+# paths = ["payment*", "**/payments/**"]
+# deps  = ["stripe", "mercadopago"]

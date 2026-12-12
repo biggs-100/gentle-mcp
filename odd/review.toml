@@ -1,0 +1,7 @@
+# odachi: the schema that wrote this file; an older binary says upgrade instead of calling it broken
+schema = 14
+# odachi: the review is the human's decision; on requires review and named-risk verification at the local close, off leaves both optional, and --no-review bypasses one run
+mode = "on"
+# odachi clean --apply keeps this many review records -the newest trees- and this many prompts
+keep_verdicts = 10
+keep_prompts = 0

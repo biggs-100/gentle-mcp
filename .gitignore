@@ -1,0 +1,4 @@
+# odachi:begin
+/proof/
+*.bak-*
+# odachi:end
