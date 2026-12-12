@@ -8,7 +8,7 @@ R1 · "Rename npm package to gentle-mcp-server because gentle-mcp is taken"
 ## Done when
 
 ## Steps
-- [ ] T1 · Rename npm package to gentle-mcp-server because gentle-mcp is taken   R1
+- [x] T1 · Rename npm package to gentle-mcp-server because gentle-mcp is taken   R1 · tree:6a5750fc08d9ea6e7d4ad59fa709c275dec377c1
 
 ## History
 L1 · "Rename npm package to gentle-mcp-server because gentle-mcp is taken"
