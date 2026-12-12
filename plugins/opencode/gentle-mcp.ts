@@ -7,9 +7,17 @@ export const GENTLE_MCP_INSTRUCTIONS =
   'Call the `health` tool (no arguments) whenever you need to confirm gentle-mcp is reachable; ' +
   'it returns {"status":"ok","service":"gentle-mcp"}.';
 
-// Built entrypoint resolved from this file's location (repo_root/dist/index.js),
-// so the plugin works from any checkout without configuration.
-const ENTRYPOINT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'index.js');
+/**
+ * Placeholder rewritten by `gentle-mcp setup opencode` when it copies this
+ * plugin: the token becomes the absolute built-entrypoint path. While the
+ * placeholder is intact (plugin loaded straight from the repo), the
+ * entrypoint is resolved relative to this file instead.
+ */
+export const PATCHED_ENTRYPOINT = '__GENTLE_MCP_ENTRYPOINT__';
+
+const ENTRYPOINT = PATCHED_ENTRYPOINT.startsWith('__')
+  ? join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'index.js')
+  : PATCHED_ENTRYPOINT;
 
 interface McpLocalEntry {
   type: 'local';

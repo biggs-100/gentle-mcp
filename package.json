@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test tests/health.test.ts tests/architecture/domain-purity.test.ts tests/mcp/server.test.ts"
+    "test": "npm run build && node --test tests/health.test.ts tests/architecture/domain-purity.test.ts tests/domain/project-state.test.ts tests/domain/setup-plan.test.ts tests/setup/cli.test.ts tests/mcp/server.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.5.0",

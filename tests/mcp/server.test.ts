@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -63,6 +64,10 @@ describe('MCP server over stdio', () => {
     assert.ok(instructions!.length > 0 && instructions!.length < 2048);
     assert.match(instructions!, /gentle-mcp/);
     assert.match(instructions!, /health/);
+    assert.ok(
+      instructions!.includes('{"status":"ok","service":"gentle-mcp"}'),
+      'server instructions must carry the exact canonical health payload',
+    );
   });
 
   test('tools/list contains health and calling it returns ok', async () => {
@@ -117,6 +122,10 @@ describe('Claude Code plugin envelope', () => {
     assert.equal(parsed.hookSpecificOutput?.hookEventName, 'SessionStart');
     assert.match(String(parsed.hookSpecificOutput?.additionalContext), /gentle-mcp/);
     assert.match(String(parsed.hookSpecificOutput?.additionalContext), /health/);
+    assert.ok(
+      String(parsed.hookSpecificOutput?.additionalContext).includes('{"status":"ok","service":"gentle-mcp"}'),
+      'Claude hook context must carry the exact canonical health payload',
+    );
   });
 });
 
@@ -135,6 +144,24 @@ describe('OpenCode plugin', () => {
     assert.ok(output.system.includes(plugin.GENTLE_MCP_INSTRUCTIONS));
     assert.match(output.system.join('\n'), /gentle-mcp/);
     assert.match(output.system.join('\n'), /health/);
+    assert.ok(
+      (plugin.GENTLE_MCP_INSTRUCTIONS as string).includes('{"status":"ok","service":"gentle-mcp"}'),
+      'OpenCode instructions must carry the exact canonical health payload',
+    );
+  });
+
+  test('config hook with a pre-populated config preserves other servers and replaces only the stale gentle-mcp entry', async () => {
+    const pluginUrl = pathToFileURL(join(root, 'plugins/opencode/gentle-mcp.ts')).href;
+    const plugin = (await import(pluginUrl)) as any;
+    const hooks = await plugin.default({});
+    const other = { type: 'local', command: ['other-cmd'], enabled: true };
+    const fakeConfig: any = { mcp: { other, 'gentle-mcp': { type: 'local', command: ['stale-cmd'], enabled: false } } };
+    await hooks.config(fakeConfig);
+    assert.deepEqual(fakeConfig.mcp.other, other);
+    const entry = fakeConfig.mcp['gentle-mcp'];
+    assert.equal(entry.command[0], 'node');
+    assert.equal(entry.enabled, true);
+    assert.ok(String(entry.command[1]).replaceAll('\\', '/').endsWith('dist/index.js'));
   });
 
   test('config hook registers the gentle-mcp MCP server so the health tool actually exists', async () => {
@@ -160,5 +187,86 @@ describe('toolchain floor', () => {
   test('package.json engines require Node >=22.18 so .ts tests run with default type stripping', () => {
     const pkg = readJson('package.json');
     assert.equal((pkg.engines as any)?.node, '>=22.18.0');
+  });
+});
+
+// Sequential tools/call over one stdio session; returns the parsed text-JSON of each call.
+async function callMcpTools(calls: Array<{ name: string; args: Record<string, unknown> }>): Promise<any[]> {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    const send = (id: number, method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 15_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    await send(1, 'initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const results: any[] = [];
+    let id = 1;
+    for (const call of calls) {
+      const res = await send(++id, 'tools/call', { name: call.name, arguments: call.args });
+      assert.notEqual(res.result?.isError, true, `${call.name} failed: ${JSON.stringify(res)}`);
+      const text = res.result?.content?.find((block: any) => block.type === 'text')?.text;
+      results.push(JSON.parse(text));
+    }
+    return results;
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+function tempProject(): string {
+  const project = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-mcp-')), 'project');
+  mkdirSync(project);
+  return project;
+}
+
+describe('project tools over stdio', () => {
+  test('setup_status before init reports initialized=false and creates nothing on disk', async () => {
+    const project = tempProject();
+    const [status] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }]);
+    assert.equal(status.initialized, false);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('project_init creates state once: a second call returns the same createdAt, then setup_status reports the record', async () => {
+    const project = tempProject();
+    const [first, second, status] = await callMcpTools([
+      { name: 'project_init', args: { projectPath: project } },
+      { name: 'project_init', args: { projectPath: project } },
+      { name: 'setup_status', args: { projectPath: project } },
+    ]);
+    assert.equal(first.initialized, true);
+    assert.equal(second.initialized, true);
+    assert.equal(second.createdAt, first.createdAt);
+    assert.equal(status.initialized, true);
+    assert.equal(status.createdAt, first.createdAt);
+    assert.equal(
+      String(status.projectPath).replaceAll('\\', '/'),
+      project.replaceAll('\\', '/'),
+    );
+    assert.ok(existsSync(join(project, '.gentle-mcp', 'state.json')));
   });
 });

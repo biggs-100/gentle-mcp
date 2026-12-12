@@ -8,6 +8,7 @@ R1 · "An engineering environment like gentle-ai - memory, workflow, and evidenc
 
 ## Steps
 - [x] T1 · Slice 0 spike: minimal MCP server plus Claude/OpenCode plugins prove registration and always-on injection   R1 · route:delegated/odachi-worker · skills:tests,arch-project · tree:eb940ab8d53bc14376cdb855b3ff86d348dc4668
+- [ ] T2 · Slice 1 core: project state, project_init/setup_status tools, idempotent setup CLI for Claude and OpenCode   R1 · route:delegated/odachi-worker · skills:tests,arch-project
 
 ## History
 L1 · "An engineering environment like gentle-ai - memory, workflow, and evidence - built MCP-first for Claude Code and OpenCode from day one."
