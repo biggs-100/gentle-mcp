@@ -2,3 +2,5 @@
 /proof/
 *.bak-*
 # odachi:end
+node_modules/
+dist/

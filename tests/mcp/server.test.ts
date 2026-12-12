@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const readJson = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8')) as Record<string, any>;
+
+type RpcResponse = { jsonrpc: string; id?: number; result?: any; error?: any };
+
+// Minimal JSON-RPC client over the real stdio transport of the built entrypoint.
+async function callOverStdio(): Promise<{ initialize: RpcResponse; list: RpcResponse; call: RpcResponse }> {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    const send = (id: number, method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 15_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+
+    const initialize = await send(1, 'initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const list = await send(2, 'tools/list', {});
+    const call = await send(3, 'tools/call', { name: 'health', arguments: {} });
+    return { initialize, list, call };
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+describe('MCP server over stdio', () => {
+  test('initialize carries non-empty instructions under the cap, naming gentle-mcp and health', async () => {
+    const { initialize } = await callOverStdio();
+    const instructions = initialize.result?.instructions as string | undefined;
+    assert.equal(typeof instructions, 'string', `expected instructions, got: ${JSON.stringify(initialize)}`);
+    assert.ok(instructions!.length > 0 && instructions!.length < 2048);
+    assert.match(instructions!, /gentle-mcp/);
+    assert.match(instructions!, /health/);
+  });
+
+  test('tools/list contains health and calling it returns ok', async () => {
+    const { list, call } = await callOverStdio();
+    const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
+    assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
+    assert.notEqual(call.result?.isError, true, JSON.stringify(call));
+    const text = call.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
+    assert.equal(typeof text, 'string', `expected a text block, got: ${JSON.stringify(call.result)}`);
+    assert.equal(JSON.parse(text!).status, 'ok');
+  });
+});
+
+describe('Claude Code plugin envelope', () => {
+  test('plugin.json is valid and names gentle-mcp', () => {
+    const plugin = readJson('plugins/claude-code/.claude-plugin/plugin.json');
+    assert.equal(plugin.name, 'gentle-mcp');
+    assert.equal(typeof plugin.version, 'string');
+  });
+
+  test('.mcp.json registers the server from the plugin root with the built dist entrypoint', () => {
+    const mcp = readJson('plugins/claude-code/.mcp.json');
+    const server = mcp.mcpServers?.['gentle-mcp'];
+    assert.equal(server?.command, 'node');
+    assert.ok(
+      (server?.args ?? []).some((arg: string) => arg.includes('${CLAUDE_PLUGIN_ROOT}') && arg.endsWith('dist/index.js')),
+      `args: ${JSON.stringify(server?.args)}`,
+    );
+  });
+
+  test('hooks.json wires SessionStart to the node hook script', () => {
+    const hooks = readJson('plugins/claude-code/hooks/hooks.json');
+    const hook = hooks.hooks?.SessionStart?.[0]?.hooks?.[0];
+    assert.equal(hook?.type, 'command');
+    assert.match(String(hook?.command), /node/);
+    assert.match(String(hook?.command), /session-start\.mjs/);
+    assert.ok(
+      String(hook?.command).includes('node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs"'),
+      `command must quote the plugin-root path so spaces survive: ${String(hook?.command)}`,
+    );
+  });
+
+  test('session-start hook emits valid hook JSON whose additionalContext names gentle-mcp and health', async () => {
+    const script = join(root, 'plugins/claude-code/hooks/session-start.mjs');
+    const stdout = await new Promise<string>((resolvePromise, reject) => {
+      const child = execFile(process.execPath, [script], { timeout: 15_000 }, (error, out) =>
+        error ? reject(error) : resolvePromise(out),
+      );
+      child.stdin?.end('{}\n');
+    });
+    const parsed = JSON.parse(stdout) as any;
+    assert.equal(parsed.hookSpecificOutput?.hookEventName, 'SessionStart');
+    assert.match(String(parsed.hookSpecificOutput?.additionalContext), /gentle-mcp/);
+    assert.match(String(parsed.hookSpecificOutput?.additionalContext), /health/);
+  });
+});
+
+describe('OpenCode plugin', () => {
+  test('experimental.chat.system.transform appends the gentle-mcp instructions to the system prompt', async () => {
+    const pluginUrl = pathToFileURL(join(root, 'plugins/opencode/gentle-mcp.ts')).href;
+    const plugin = (await import(pluginUrl)) as any;
+    assert.equal(typeof plugin.GENTLE_MCP_INSTRUCTIONS, 'string');
+    assert.ok(plugin.GENTLE_MCP_INSTRUCTIONS.length > 0 && plugin.GENTLE_MCP_INSTRUCTIONS.length < 2048);
+    const factory = plugin.default;
+    assert.equal(typeof factory, 'function');
+    const hooks = await factory({});
+    const output: { system: string[] } = { system: ['base prompt'] };
+    await hooks['experimental.chat.system.transform']({}, output);
+    assert.equal(output.system[0], 'base prompt');
+    assert.ok(output.system.includes(plugin.GENTLE_MCP_INSTRUCTIONS));
+    assert.match(output.system.join('\n'), /gentle-mcp/);
+    assert.match(output.system.join('\n'), /health/);
+  });
+
+  test('config hook registers the gentle-mcp MCP server so the health tool actually exists', async () => {
+    const pluginUrl = pathToFileURL(join(root, 'plugins/opencode/gentle-mcp.ts')).href;
+    const plugin = (await import(pluginUrl)) as any;
+    const hooks = await plugin.default({});
+    assert.equal(typeof hooks.config, 'function', 'plugin must expose a config hook');
+    const fakeConfig: any = {};
+    await hooks.config(fakeConfig);
+    const entry = fakeConfig.mcp?.['gentle-mcp'];
+    assert.ok(entry, `config.mcp['gentle-mcp'] missing after config hook: ${JSON.stringify(fakeConfig)}`);
+    assert.equal(entry.type, 'local');
+    assert.equal(entry.enabled, true);
+    assert.equal(entry.command[0], 'node');
+    const entrypoint = String(entry.command[1] ?? '').replaceAll('\\', '/');
+    assert.ok(entrypoint.endsWith('dist/index.js'), `command arg: ${entrypoint}`);
+    assert.ok(resolve(entry.command[1]).startsWith(root), 'entrypoint must be absolute inside this repo');
+    assert.ok(existsSync(entry.command[1]), `built entrypoint must exist on disk: ${entry.command[1]}`);
+  });
+});
+
+describe('toolchain floor', () => {
+  test('package.json engines require Node >=22.18 so .ts tests run with default type stripping', () => {
+    const pkg = readJson('package.json');
+    assert.equal((pkg.engines as any)?.node, '>=22.18.0');
+  });
+});
