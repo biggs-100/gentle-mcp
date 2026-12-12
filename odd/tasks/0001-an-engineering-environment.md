@@ -12,7 +12,7 @@ R1 · "An engineering environment like gentle-ai - memory, workflow, and evidenc
 - [x] T3 · Slice 2 workflow: task tools with evidence-gated state machine and workflow skill for both hosts   R1 · route:delegated/odachi-worker · skills:tests,arch-project · tree:692ec320361c3d042412670e270ae250fe13d8d0
 - [x] T4 · Slice 3 skills: serve skill catalog over MCP resources/tools and inject open-task context at SessionStart   R1 · route:delegated/odachi-worker · skills:tests,arch-project · tree:4eeee787f2a193eab469e7388abf2a1c13e4f69c
 - [x] T5 · Slice 4 review: server-side lite review with diff capture, four lenses, deterministic verdict and ack   R1 · route:delegated/odachi-worker · skills:tests,arch-project · tree:b5027bca6932a627efdc98a267925dac7f8f7bed
-- [ ] T6 · Slice 5 release: register Engram in setup, skill-triggering evals, and npm/marketplace distribution v1   R1 · route:delegated/odachi-worker · skills:tests,arch-project
+- [x] T6 · Slice 5 release: register Engram in setup, skill-triggering evals, and npm/marketplace distribution v1   R1 · route:delegated/odachi-worker · skills:tests,arch-project · tree:12e378a7541a9386695b6986645825872287a6bb
 
 ## History
 L1 · "An engineering environment like gentle-ai - memory, workflow, and evidence - built MCP-first for Claude Code and OpenCode from day one."
