@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/server';
+import { SkillsExtension } from '@modelcontextprotocol/server/ext/skills';
 import { resolve } from 'node:path';
 import * as z from 'zod/v4';
 
@@ -7,6 +8,13 @@ import { getHealth } from '../domain/health.js';
 import { GENTLE_MCP_NOTICE } from '../domain/notice.js';
 import { initialState, type ProjectState } from '../domain/project-state.js';
 import type { StateStore } from '../ports/state-store.js';
+import {
+  buildContext,
+  createSkillService,
+  createSkillSource,
+  defaultCatalogLoader,
+  type CatalogLoader,
+} from './skills.js';
 import { createTaskService } from './tasks.js';
 
 /** Short instructions advertised at initialize time; hosts keep them in context. */
@@ -74,6 +82,48 @@ const taskSummaryOutputSchema = z.object({
   updatedAt: z.string(),
 });
 const toolErrorSchema = z.object({ ok: z.literal(false), error: z.string() });
+const skillResourceEntrySchema = z.object({
+  uri: z.string(),
+  digest: z.string(),
+  size: z.number(),
+});
+const skillEntrySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  uri: z.string(),
+  resources: z.array(skillResourceEntrySchema),
+});
+const SKILLS_TTL_MS = 300000;
+const skillsListOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    skills: z.array(skillEntrySchema),
+    ttlMs: z.number(),
+    cacheScope: z.literal('public'),
+  }),
+  toolErrorSchema,
+]);
+const skillGetOutputSchema = z.union([z.object({ ok: z.literal(true), skill: skillEntrySchema }), toolErrorSchema]);
+const contextOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    context: z.object({
+      initialized: z.boolean(),
+      openTasks: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          status: taskStatusSchema,
+          evidenceCount: z.number(),
+        }),
+      ),
+      setups: z.array(z.string()),
+      skills: z.array(z.object({ name: z.string(), description: z.string() })),
+    }),
+    text: z.string(),
+  }),
+  toolErrorSchema,
+]);
 const taskOutputSchema = z.union([z.object({ ok: z.literal(true), task: taskSchema }), toolErrorSchema]);
 const taskListOutputSchema = z.union([
   z.object({ ok: z.literal(true), tasks: z.array(taskSummaryOutputSchema) }),
@@ -100,8 +150,12 @@ function failure(error: unknown) {
   };
 }
 
-export function createServer(store: StateStore = new JsonStateStore()): McpServer {
+export function createServer(
+  store: StateStore = new JsonStateStore(),
+  catalogLoader: CatalogLoader = defaultCatalogLoader,
+): McpServer {
   const tasks = createTaskService(store);
+  const skills = createSkillService(catalogLoader);
   const server = new McpServer(
     { name: 'gentle-mcp', version: '0.1.0' },
     { instructions: SERVER_INSTRUCTIONS, capabilities: { tools: {} } },
@@ -273,6 +327,79 @@ export function createServer(store: StateStore = new JsonStateStore()): McpServe
       }
     },
   );
+
+  server.registerTool(
+    'skills_list',
+    {
+      description: 'List the served skill catalog (canonical package skills plus the project .agents/skills) with per-file sha256 digests and sizes. Read-only.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: projectPathInput,
+      outputSchema: skillsListOutputSchema,
+    },
+    async ({ projectPath }) => {
+      try {
+        return success({
+          skills: skills.list(resolve(projectPath ?? process.cwd())),
+          ttlMs: SKILLS_TTL_MS,
+          cacheScope: 'public' as const,
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'skills_get',
+    {
+      description: 'Fetch one served skill catalog entry by name, including its file resources. Read-only.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({ projectPath: projectPathField, name: z.string() }),
+      outputSchema: skillGetOutputSchema,
+    },
+    async ({ projectPath, name }) => {
+      try {
+        return success({ skill: skills.get(resolve(projectPath ?? process.cwd()), name) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'context_get',
+    {
+      description: 'Report compact project context: initialization, open tasks, host setups, and served skills, plus a deterministic text rendering bounded by budgetChars (default 6000, hard cap 20000). Read-only; creates nothing.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        maxTasks: z.number().int().min(0).optional().describe('Max open tasks to include (default 10)'),
+        budgetChars: z.number().int().min(0).optional().describe('Max characters of rendered text (default 6000, hard cap 20000)'),
+      }),
+      outputSchema: contextOutputSchema,
+    },
+    async ({ projectPath, maxTasks, budgetChars }) => {
+      try {
+        const { context, text } = buildContext(store, catalogLoader, {
+          projectRoot: resolve(projectPath ?? process.cwd()),
+          maxTasks,
+          budgetChars,
+        });
+        return success({ context, text });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  // SEP-2640 skills extension: registers the skill://{+path} resource
+  // template, the skills/list + skills/get protocol methods, and the
+  // io.modelcontextprotocol/skills capability, all served by the same
+  // catalog loader as the tools above. Must attach before connecting.
+  new SkillsExtension({
+    source: createSkillSource(catalogLoader),
+    cacheHint: { ttlMs: SKILLS_TTL_MS, cacheScope: 'public' },
+  }).attach(server);
 
   return server;
 }

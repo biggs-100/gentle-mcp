@@ -3,17 +3,21 @@
 An engineering environment — memory, workflow, and evidence — built MCP-first
 for Claude Code and OpenCode from day one.
 
-This repository currently holds **Slice 2**: the registration/setup core
-plus the workflow surface. The MCP server exposes `health`, `project_init`,
-`setup_status`, and the evidence-gated task tools (`task_create`,
-`task_list`, `task_get`, `task_transition`, `task_attach_evidence`);
-injects a short "always available" notice through each host's native
-channel; and keeps per-project state — including workflow tasks — in
-`.gentle-mcp/state.json` (see `docs/decisions/0002-json-state-store.md` and
-`docs/decisions/0003-workflow-tasks.md`). A CLI (`dist/cli.js`) registers
-or removes gentle-mcp in a host's user config idempotently, and
-`setup opencode` also installs the canonical workflow skill. Memory is
-built on top of this setup core in later slices.
+This repository currently holds **Slice 3**: the registration/setup core,
+the workflow surface, and skills served over MCP. The MCP server exposes
+`health`, `project_init`, `setup_status`, the evidence-gated task tools
+(`task_create`, `task_list`, `task_get`, `task_transition`,
+`task_attach_evidence`), and the skill/context tools (`skills_list`,
+`skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
+(`skills/list`, `skills/get`, `skill://` resources); injects a short
+"always available" notice through each host's native channel; and keeps
+per-project state — including workflow tasks — in `.gentle-mcp/state.json`
+(see `docs/decisions/0002-json-state-store.md`,
+`docs/decisions/0003-workflow-tasks.md`, and
+`docs/decisions/0004-skills-over-mcp.md`). A CLI (`dist/cli.js`) registers
+or removes gentle-mcp in a host's user config idempotently, prints project
+context (`context`), and `setup opencode` also installs the canonical
+workflow skill. Memory is built on top of this setup core in later slices.
 
 ## Prerequisites
 
@@ -57,6 +61,26 @@ text). A transition `reason` (max 500 chars) is stored as `lastReason`.
 Domain/service errors return `isError: true` with
 `structuredContent: { ok: false, error }`.
 
+Skills tools: `skills_list {projectPath?}` returns the served catalog —
+canonical package skills (`skills/`) merged with project-local
+`<projectPath>/.agents/skills/` — as `{name, description, uri, resources:
+[{uri, digest, size}]}` entries (`digest` is `sha256:<hex>` of the file
+bytes), with `ttlMs: 300000` and `cacheScope: "public"`. `skills_get
+{name, projectPath?}` returns one entry or a structured `ok:false` error.
+`context_get {projectPath?, maxTasks?, budgetChars?}` returns
+`{initialized, openTasks, setups, skills}` plus a compact deterministic
+`text` rendering of the same (default budget 6000 chars, hard cap 20000;
+`maxTasks` defaults to 10). All three are read-only. The same catalog is
+also served on the wire: the server declares the
+`io.modelcontextprotocol/skills` extension capability, answers the
+`skills/list`/`skills/get` protocol methods, and serves
+`skill://<name>/SKILL.md` and `skill://<name>/references/<file>` as
+`text/markdown` resources. The protocol has no project path, so it serves
+the catalog for the server process working directory; use the tools'
+`projectPath` to select another project. A malformed skill (missing
+`SKILL.md`, duplicate name, symlink/junction escape, over 512 files or
+16 MiB) fails the load loudly as a tool/protocol error.
+
 At `initialize`, the server advertises short `instructions` (< 2048 chars)
 naming gentle-mcp and its always-available `health` tool, and pointing
 multi-step work at `task_create` + evidence before `done`.
@@ -69,7 +93,12 @@ Claude Code plugin ships a byte-identical copy under
 `plugins/claude-code/skills/workflow/` (enforced by test), and
 `gentle-mcp setup opencode` copies the canonical files into
 `<configDir>/skills/workflow`; `uninstall opencode` removes a copy only
-when it is still byte-identical and reports a modified copy as kept.
+when it is still byte-identical and reports a modified copy as kept. The
+same canonical skill is also served live over MCP (tools, protocol methods,
+and `skill://workflow/...` resources above), and projects can add their own
+skills under `.agents/skills/<name>/` — they join the served catalog under
+the same rules (frontmatter `name` must equal the directory name, `.md`
+files only, confined reads).
 
 ## How each host loads it
 
@@ -81,7 +110,11 @@ The plugin envelope lives in `plugins/claude-code/`:
 - `.mcp.json` — registers the server as `node ${CLAUDE_PLUGIN_ROOT}/../../dist/index.js`
   (the plugin sits inside this repo, so the built entrypoint is two levels up).
 - `hooks/hooks.json` + `hooks/session-start.mjs` — a Node SessionStart hook
-  (no bash/jq) emitting `additionalContext` that names gentle-mcp and `health`.
+  (no bash/jq) emitting `additionalContext` that names gentle-mcp and `health`,
+  plus the project's `context` text (open tasks, served skills) obtained from
+  `node <repo>/dist/cli.js context --project <cwd>` (5 s timeout). On any
+  failure — missing build, bad project, timeout — it emits only the static
+  notice and still exits 0, so the hook never fails the session.
 - `skills/workflow/` — byte-identical copy of the canonical workflow skill.
 
 Build first (`npm run build`), then install `plugins/claude-code/` as a
@@ -111,7 +144,8 @@ MCP configuration is needed. Its
 `experimental.chat.system.transform` hook additionally appends
 `GENTLE_MCP_INSTRUCTIONS` to the system prompt of every session, so the
 model always knows the `health` tool is available — and, once the `config`
-hook has run, that tool genuinely exists.
+hook has run, that tool genuinely exists. The instructions also name
+`skills_list` and `context_get`.
 
 ## Setup CLI
 
@@ -123,6 +157,8 @@ node dist/cli.js setup opencode    # merge into the OpenCode config + copy the p
 node dist/cli.js uninstall claude  # remove only our entry
 node dist/cli.js uninstall opencode
 node dist/cli.js status            # report project initialization + host records
+node dist/cli.js context           # print project context text (open tasks, skills)
+node dist/cli.js context --json    # same, as structured JSON; --max-tasks N caps open tasks
 ```
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
@@ -179,6 +215,12 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   owned by the host).
 - The platform refuses arbitrary shell, network egress and telemetry
   (decision 11).
+- The `skills/list`/`skills/get` protocol surface serves the catalog for
+  the server process working directory (the protocol carries no project
+  path); per-project selection is available through the `skills_list` /
+  `skills_get` / `context_get` tools. The extension emits
+  `ttlMs`/`cacheScope` only on modern (>= 2026-07-28) protocol revisions;
+  the tools always carry them.
 
 ## Decisions
 
@@ -190,3 +232,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 - `docs/decisions/0003-workflow-tasks.md` - ADR: workflow tasks with an
   evidence-gated state machine, the additive `tasks` state field, and the
   skill copies for both hosts.
+- `docs/decisions/0004-skills-over-mcp.md` - ADR: the skill catalog served
+  over MCP (tools, SEP-2640 protocol extension, `skill://` resources), the
+  CLI `context` command, and SessionStart context injection with static
+  fallback.

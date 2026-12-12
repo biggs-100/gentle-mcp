@@ -376,7 +376,7 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       const list = await send(2, 'tools/list', {});
       const names = ((list.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
-      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence']) {
+      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'skills_list', 'skills_get', 'context_get']) {
         if (!names.includes(required)) throw fail(`tools/list missing ${required}: ${JSON.stringify(names)}`);
       }
       // Verification stops at tools/list: calling project_init here would create

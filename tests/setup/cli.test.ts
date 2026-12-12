@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { setupHost, verifyEntrypoint } from '../../dist/server/setup.js';
-import { initialState } from '../../src/domain/project-state.ts';
+import { initialState, withTasks } from '../../src/domain/project-state.ts';
+import { createTask } from '../../src/domain/task.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const CLI = join(root, 'dist/cli.js');
@@ -59,6 +60,56 @@ describe('JSON state store adapter', () => {
     const store = new JsonStateStore();
     assert.throws(() => store.load(missing), /project root/);
     assert.throws(() => store.save(missing, initialState(missing, '2026-01-01T00:00:00.000Z')), /project root/);
+  });
+});
+
+describe('CLI context command', () => {
+  function projectWithTasks() {
+    const { base, project } = sandbox();
+    const now = '2026-01-01T00:00:00.000Z';
+    const state = withTasks(initialState(project, now), [
+      createTask({ id: 't-1', title: 'CLI visible task', now }),
+      createTask({ id: 't-2', title: 'Second CLI task', now }),
+    ]);
+    new JsonStateStore().save(project, state);
+    return { base, project };
+  }
+
+  test('context prints the open-task titles and skill names as plain text', () => {
+    const { project } = projectWithTasks();
+    const res = runCli(['context', '--project', project]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes('CLI visible task'), res.stdout);
+    assert.ok(res.stdout.includes('workflow'), res.stdout);
+  });
+
+  test('context --json prints structured context and --max-tasks caps the open task list', () => {
+    const { project } = projectWithTasks();
+    const full = runCli(['context', '--project', project, '--json']);
+    assert.equal(full.status, 0, full.stderr);
+    const parsed = JSON.parse(full.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.context.initialized, true);
+    assert.equal(parsed.context.openTasks[0].title, 'CLI visible task');
+    assert.ok(String(parsed.text).includes('CLI visible task'));
+
+    const capped = runCli(['context', '--project', project, '--json', '--max-tasks', '1']);
+    assert.equal(capped.status, 0, capped.stderr);
+    const cappedParsed = JSON.parse(capped.stdout);
+    assert.equal(cappedParsed.context.openTasks.length, 1);
+    assert.ok(!String(cappedParsed.text).includes('Second CLI task'), 'capped text must omit tasks beyond maxTasks');
+  });
+
+  test('context on a missing project exits 1 with a gentle-mcp: error, and a bad --max-tasks value is rejected', () => {
+    const { base } = sandbox();
+    const missing = runCli(['context', '--project', join(base, 'does-not-exist')]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /^gentle-mcp: /m);
+
+    const { project } = projectWithTasks();
+    const bad = runCli(['context', '--project', project, '--max-tasks', 'abc']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /^gentle-mcp: .*max-tasks/);
   });
 });
 

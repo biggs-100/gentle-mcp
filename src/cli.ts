@@ -4,17 +4,20 @@ import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
 import { setupHost, uninstallHost, type SetupHost, type SetupOptions } from './server/setup.js';
+import { buildContext, defaultCatalogLoader } from './server/skills.js';
 
 interface Flags {
   project?: string;
   config?: string;
   pluginsDir?: string;
   entrypoint?: string;
+  maxTasks?: string;
+  json: boolean;
   dryRun: boolean;
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false };
+  const flags: Flags = { dryRun: false, json: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -39,13 +42,19 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
       case '--dry-run':
         flags.dryRun = true;
         break;
+      case '--json':
+        flags.json = true;
+        break;
+      case '--max-tasks':
+        flags.maxTasks = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--dry-run]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -72,6 +81,25 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;
   }
+  if (command === 'context') {
+    let maxTasks: number | undefined;
+    if (flags.maxTasks !== undefined) {
+      maxTasks = Number(flags.maxTasks);
+      if (!Number.isInteger(maxTasks) || maxTasks < 0) {
+        throw new Error(`--max-tasks must be a non-negative integer, got ${JSON.stringify(flags.maxTasks)}`);
+      }
+    }
+    const { context, text } = buildContext(new JsonStateStore(), defaultCatalogLoader, {
+      projectRoot: projectPath,
+      maxTasks,
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ ok: true, context, text }, null, 2)}\n`);
+    } else {
+      process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+    }
+    return;
+  }
   if (command === 'status') {
     const state = new JsonStateStore().load(projectPath);
     const summary = state === null
@@ -86,7 +114,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context)`);
 }
 
 main().catch((error: unknown) => {

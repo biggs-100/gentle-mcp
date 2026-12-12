@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
@@ -70,6 +70,8 @@ describe('MCP server over stdio', () => {
       'server instructions must carry the exact canonical health payload',
     );
     assert.match(instructions!, /task_create/, 'server instructions must point multi-step work at the task tools');
+    assert.match(instructions!, /skills_list/, 'server instructions must name the skills_list tool');
+    assert.match(instructions!, /context_get/, 'server instructions must name the context_get tool');
   });
 
   test('tools/list contains health and calling it returns ok', async () => {
@@ -151,6 +153,8 @@ describe('OpenCode plugin', () => {
       'OpenCode instructions must carry the exact canonical health payload',
     );
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /task_create/, 'OpenCode instructions must point multi-step work at the task tools');
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /skills_list/, 'OpenCode instructions must name the skills_list tool');
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /context_get/, 'OpenCode instructions must name the context_get tool');
   });
 
   test('config hook with a pre-populated config preserves other servers and replaces only the stale gentle-mcp entry', async () => {
@@ -458,6 +462,224 @@ describe('workflow task tools over stdio', () => {
     assert.equal(flow.attached.result?.structuredContent?.ok, false);
     assert.match(String(flow.attached.parsed?.error), /escapes project root/);
     assert.deepEqual(flow.fetched.parsed.task.evidence, [], 'an escaping file ref must record no evidence');
+  });
+});
+
+// Generic stdio session: sends arbitrary JSON-RPC requests after initialize
+// and returns the raw responses, so protocol errors stay visible.
+async function runGenericSession(
+  requests: Array<{ method: string; params: unknown }>,
+): Promise<{ initialize: RpcResponse; responses: RpcResponse[] }> {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    let nextId = 1;
+    const send = (method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        const id = nextId++;
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 15_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    const initialize = await send('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const responses: RpcResponse[] = [];
+    for (const request of requests) responses.push(await send(request.method, request.params));
+    return { initialize, responses };
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+function parsedTool(response: RpcResponse): any {
+  const text = response.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
+  return text ? JSON.parse(text) : undefined;
+}
+
+function runHook(script: string, payload: unknown): Promise<{ status: number | null; stdout: string }> {
+  return new Promise((resolvePromise) => {
+    const child = execFile(process.execPath, [script], { timeout: 20_000 }, (error, stdout) => {
+      resolvePromise({ status: error ? (typeof (error as any).code === 'number' ? (error as any).code : 1) : 0, stdout: String(stdout ?? '') });
+    });
+    child.stdin?.end(`${JSON.stringify(payload)}\n`);
+  });
+}
+
+describe('skills tools over stdio', () => {
+  test('skills_list returns the canonical workflow skill with resource digests matching file bytes', async () => {
+    const project = tempProject();
+    const [res] = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'skills_list', arguments: { projectPath: project } } },
+    ])).responses;
+    const parsed = parsedTool(res);
+    assert.equal(parsed?.ok, true, JSON.stringify(res.result));
+    assert.equal(parsed.ttlMs, 300000);
+    assert.equal(parsed.cacheScope, 'public');
+    const workflow = (parsed.skills as any[]).find((s) => s.name === 'workflow');
+    assert.ok(workflow, `skills: ${JSON.stringify(parsed.skills)}`);
+    assert.equal(workflow.uri, 'skill://workflow/SKILL.md');
+    const transitions = readFileSync(join(root, 'skills', 'workflow', 'references', 'transitions.md'));
+    const entry = (workflow.resources as any[]).find((r) => r.uri === 'skill://workflow/references/transitions.md');
+    assert.ok(entry, `resources: ${JSON.stringify(workflow.resources)}`);
+    assert.equal(entry.digest, `sha256:${createHash('sha256').update(transitions).digest('hex')}`);
+    assert.equal(entry.size, transitions.byteLength);
+  });
+
+  test('skills_get finds a project-local skill and reports an unknown name as structured ok:false', async () => {
+    const project = tempProject();
+    const localDir = join(project, '.agents', 'skills', 'local-thing');
+    mkdirSync(localDir, { recursive: true });
+    writeFileSync(join(localDir, 'SKILL.md'), '---\nname: local-thing\ndescription: Local only.\n---\n\nBody.\n');
+    const [found, missing] = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'skills_get', arguments: { name: 'local-thing', projectPath: project } } },
+      { method: 'tools/call', params: { name: 'skills_get', arguments: { name: 'no-such-skill', projectPath: project } } },
+    ])).responses;
+    assert.equal(parsedTool(found)?.ok, true, JSON.stringify(found.result));
+    assert.equal(parsedTool(found).skill.name, 'local-thing');
+    assert.equal(missing.result?.isError, true, JSON.stringify(missing.result));
+    assert.equal(parsedTool(missing)?.ok, false);
+    assert.match(String(parsedTool(missing)?.error), /no-such-skill/);
+  });
+});
+
+describe('skills resources and protocol extension over stdio', () => {
+  test('initialize advertises the io.modelcontextprotocol/skills extension capability', async () => {
+    const { initialize } = await runGenericSession([]);
+    const extensions = initialize.result?.capabilities?.extensions;
+    assert.ok(extensions && typeof extensions === 'object', JSON.stringify(initialize.result?.capabilities));
+    assert.ok('io.modelcontextprotocol/skills' in extensions, `capabilities: ${JSON.stringify(initialize.result?.capabilities)}`);
+  });
+
+  test('skills/list and skills/get protocol methods return the workflow entry', async () => {
+    const { responses } = await runGenericSession([
+      { method: 'skills/list', params: {} },
+      { method: 'skills/get', params: { uri: 'skill://workflow/SKILL.md' } },
+    ]);
+    const [list, get] = responses;
+    assert.equal(list.error, undefined, JSON.stringify(list));
+    const listed = (list.result?.skills ?? []).find((s: any) => s.frontmatter?.name === 'workflow');
+    assert.ok(listed, `skills/list result: ${JSON.stringify(list.result)}`);
+    assert.equal(listed.uri, 'skill://workflow/SKILL.md');
+    assert.equal(get.error, undefined, JSON.stringify(get));
+    assert.equal(get.result?.skill?.frontmatter?.name, 'workflow');
+    assert.ok(
+      (get.result?.skill?.resources ?? []).some((r: any) => r.uri === 'skill://workflow/references/transitions.md'),
+      `skills/get resources: ${JSON.stringify(get.result?.skill?.resources)}`,
+    );
+  });
+
+  test('resources/read skill://workflow/SKILL.md returns the markdown text with text/markdown mime', async () => {
+    const { responses } = await runGenericSession([
+      { method: 'resources/read', params: { uri: 'skill://workflow/SKILL.md' } },
+    ]);
+    const [res] = responses;
+    assert.equal(res.error, undefined, JSON.stringify(res));
+    const content = res.result?.contents?.[0];
+    assert.equal(content?.mimeType, 'text/markdown', JSON.stringify(res.result));
+    assert.match(String(content?.text), /name: workflow/);
+    assert.match(String(content?.text), /# Workflow/);
+  });
+
+  test('resources/read for an unknown skill or file returns a proper MCP error', async () => {
+    const { responses } = await runGenericSession([
+      { method: 'resources/read', params: { uri: 'skill://nope/SKILL.md' } },
+      { method: 'resources/read', params: { uri: 'skill://workflow/references/nope.md' } },
+    ]);
+    for (const res of responses) {
+      assert.ok(res.error, `expected a JSON-RPC error, got: ${JSON.stringify(res)}`);
+    }
+  });
+});
+
+describe('context_get tool over stdio', () => {
+  test('context_get on an uninitialized project reports initialized=false and creates no state file', async () => {
+    const project = tempProject();
+    const [res] = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'context_get', arguments: { projectPath: project } } },
+    ])).responses;
+    const parsed = parsedTool(res);
+    assert.equal(parsed?.ok, true, JSON.stringify(res.result));
+    assert.equal(parsed.context.initialized, false);
+    assert.deepEqual(parsed.context.openTasks, []);
+    assert.deepEqual(parsed.context.setups, []);
+    assert.ok(parsed.context.skills.some((s: any) => s.name === 'workflow'));
+    assert.equal(typeof parsed.text, 'string');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'context_get must not create state');
+  });
+
+  test('context_get text contains an open task title, respects budgetChars, and caps tasks with maxTasks', async () => {
+    const project = tempProject();
+    await callMcpTools([
+      { name: 'task_create', args: { projectPath: project, title: 'First open task' } },
+      { name: 'task_create', args: { projectPath: project, title: 'Second open task' } },
+      { name: 'task_create', args: { projectPath: project, title: 'Third open task' } },
+    ]);
+    const [full, tiny, capped] = (await runGenericSession([
+      { method: 'tools/call', params: { name: 'context_get', arguments: { projectPath: project } } },
+      { method: 'tools/call', params: { name: 'context_get', arguments: { projectPath: project, budgetChars: 80 } } },
+      { method: 'tools/call', params: { name: 'context_get', arguments: { projectPath: project, maxTasks: 1 } } },
+    ])).responses.map(parsedTool);
+    assert.equal(full?.ok, true);
+    assert.equal(full.context.initialized, true);
+    assert.equal(full.context.openTasks.length, 3);
+    assert.ok(String(full.text).includes('First open task'), `text: ${full.text}`);
+    assert.ok((full.text as string).length <= 6000, 'default budget is 6000 chars');
+    assert.equal(tiny?.ok, true);
+    assert.ok((tiny.text as string).length <= 80, `tiny-budget text length ${String(tiny.text).length} must be <= 80`);
+    assert.equal(capped?.ok, true);
+    assert.equal(capped.context.openTasks.length, 1);
+    assert.equal(capped.context.openTasks[0].title, 'First open task');
+    assert.ok(String(capped.text).includes('First open task'));
+    assert.ok(!String(capped.text).includes('Third open task'), 'maxTasks cap must also bound the rendered text');
+  });
+});
+
+describe('SessionStart hook context injection', () => {
+  test('hook with cwd of a project with an open task injects the static notice plus that task', async () => {
+    const project = tempProject();
+    await callMcpTools([{ name: 'task_create', args: { projectPath: project, title: 'Hook visible task' } }]);
+    const script = join(root, 'plugins', 'claude-code', 'hooks', 'session-start.mjs');
+    const { status, stdout } = await runHook(script, { cwd: project });
+    assert.equal(status, 0, stdout);
+    const parsed = JSON.parse(stdout) as any;
+    const context = String(parsed.hookSpecificOutput?.additionalContext ?? '');
+    assert.ok(context.includes('{"status":"ok","service":"gentle-mcp"}'), 'static health payload must be present');
+    assert.ok(context.includes('Hook visible task'), `additionalContext must contain the open task title: ${context}`);
+  });
+
+  test('hook copied alone to a temp plugin layout (no dist) still exits 0 with only the static notice', async () => {
+    const project = tempProject();
+    await callMcpTools([{ name: 'task_create', args: { projectPath: project, title: 'Hook hidden task' } }]);
+    const layout = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-hook-')), 'plugins', 'claude-code', 'hooks');
+    mkdirSync(layout, { recursive: true });
+    const copied = join(layout, 'session-start.mjs');
+    copyFileSync(join(root, 'plugins', 'claude-code', 'hooks', 'session-start.mjs'), copied);
+    const { status, stdout } = await runHook(copied, { cwd: project });
+    assert.equal(status, 0, stdout);
+    const parsed = JSON.parse(stdout) as any;
+    const context = String(parsed.hookSpecificOutput?.additionalContext ?? '');
+    assert.ok(context.includes('{"status":"ok","service":"gentle-mcp"}'), 'static health payload must survive CLI failure');
+    assert.ok(!context.includes('Hook hidden task'), 'failed CLI context must fall back to the static notice only');
   });
 });
 
