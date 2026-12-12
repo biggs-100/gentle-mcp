@@ -304,7 +304,7 @@ in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
 **npm (post-publish).** v1.0.0 is shaped for publishing (`bin`:
 `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`, `skills`,
 `README.md`, `LICENSE`) but has not been published yet. Once it is,
-`npx gentle-mcp setup claude --register-engram` (or `setup opencode`)
+`npx gentle-mcp-server setup claude --register-engram` (or `setup opencode`)
 registers both servers without a checkout. Do not treat that command as
 available before the publish actually happens.
 
