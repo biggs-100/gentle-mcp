@@ -8,7 +8,7 @@ R1 · "Harden setup rollback, Windows shim spawning, and require file evidence f
 ## Done when
 
 ## Steps
-- [ ] T1 · Harden setup rollback, Windows shim spawning, and require file evidence for done   R1
+- [x] T1 · Harden setup rollback, Windows shim spawning, and require file evidence for done   R1 · tree:856aa0ed10e1589419741501ef1ae8a5569500d6
 
 ## History
 L1 · "Harden setup rollback, Windows shim spawning, and require file evidence for done"
