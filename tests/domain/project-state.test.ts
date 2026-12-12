@@ -24,6 +24,7 @@ describe('project state', () => {
       createdAt: CREATED,
       setups: {},
       tasks: [],
+      reviews: [],
     });
   });
 

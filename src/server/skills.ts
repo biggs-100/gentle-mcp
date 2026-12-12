@@ -39,12 +39,23 @@ export interface OpenTaskSummary {
   evidenceCount: number;
 }
 
+export interface OpenReviewSummary {
+  id: string;
+  status: 'capturing' | 'verdict_ready';
+  filesChangedCount: number;
+}
+
 export interface ProjectContext {
   initialized: boolean;
   openTasks: OpenTaskSummary[];
+  openReviews: OpenReviewSummary[];
+  openReviewsTotal: number;
+  openReviewsTruncated: boolean;
   setups: string[];
   skills: Array<{ name: string; description: string }>;
 }
+
+const MAX_OPEN_REVIEWS = 10;
 
 export interface BuildContextOptions {
   projectRoot: string;
@@ -81,6 +92,14 @@ function renderText(context: ProjectContext, maxTasks: number, budget: number): 
           (task) =>
             `- [${task.status}] ${truncate(task.title, titleMax)} (evidence: ${task.evidenceCount})`,
         ),
+      ...(context.openReviewsTotal > 0
+        ? [
+            `open reviews (${context.openReviewsTotal}):`,
+            ...context.openReviews.map(
+              (review) => `- [${review.status}] ${review.id} (files changed: ${review.filesChangedCount})`,
+            ),
+          ]
+        : []),
       'skills:',
       ...context.skills.map((skill) => `- ${skill.name}: ${truncate(skill.description, descriptionMax)}`),
     ];
@@ -131,6 +150,16 @@ export function buildContext(
       status: task.status,
       evidenceCount: task.evidence.length,
     }));
+  const allOpenReviews = (state?.reviews ?? []).filter(
+    (review) => review.status === 'capturing' || review.status === 'verdict_ready',
+  );
+  const openReviewsTotal = allOpenReviews.length;
+  const openReviews: OpenReviewSummary[] = allOpenReviews.slice(0, MAX_OPEN_REVIEWS).map((review) => ({
+    id: review.id,
+    // Narrowed by the filter above to the two open statuses.
+    status: review.status as OpenReviewSummary['status'],
+    filesChangedCount: review.filesChanged.length,
+  }));
   const setups = state
     ? (['claude', 'opencode'] as const).filter((host) => state.setups[host] !== undefined)
     : [];
@@ -141,6 +170,9 @@ export function buildContext(
   const context: ProjectContext = {
     initialized: state !== null,
     openTasks,
+    openReviews,
+    openReviewsTotal,
+    openReviewsTruncated: openReviewsTotal > MAX_OPEN_REVIEWS,
     setups: [...setups],
     skills,
   };

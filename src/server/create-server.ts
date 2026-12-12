@@ -15,6 +15,7 @@ import {
   defaultCatalogLoader,
   type CatalogLoader,
 } from './skills.js';
+import { createReviewService } from './review.js';
 import { createTaskService } from './tasks.js';
 
 /** Short instructions advertised at initialize time; hosts keep them in context. */
@@ -117,11 +118,70 @@ const contextOutputSchema = z.union([
           evidenceCount: z.number(),
         }),
       ),
+      openReviews: z.array(
+        z.object({
+          id: z.string(),
+          status: z.enum(['capturing', 'verdict_ready']),
+          filesChangedCount: z.number(),
+        }),
+      ),
+      openReviewsTotal: z.number(),
+      openReviewsTruncated: z.boolean(),
       setups: z.array(z.string()),
       skills: z.array(z.object({ name: z.string(), description: z.string() })),
     }),
     text: z.string(),
   }),
+  toolErrorSchema,
+]);
+const reviewLensSchema = z.enum(['risk', 'readability', 'reliability', 'resilience']);
+const findingSeveritySchema = z.enum(['blocker', 'warning', 'suggestion']);
+const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'acknowledged']);
+const reviewFindingSchema = z.object({
+  lens: reviewLensSchema,
+  severity: findingSeveritySchema,
+  path: z.string().optional(),
+  line: z.number().int().optional(),
+  message: z.string(),
+  recordedAt: z.string(),
+});
+const reviewSchema = z.object({
+  id: z.string(),
+  taskId: z.string().optional(),
+  baseRef: z.string(),
+  diffSha256: z.string(),
+  filesChanged: z.array(z.string()),
+  findings: z.array(reviewFindingSchema),
+  status: reviewStatusSchema,
+  verdict: z.enum(['approved', 'changes_requested']).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  acknowledgedAt: z.string().optional(),
+  ackBy: z.string().optional(),
+});
+const reviewSummarySchema = z.object({
+  id: z.string(),
+  taskId: z.string().optional(),
+  status: reviewStatusSchema,
+  verdict: z.enum(['approved', 'changes_requested']).optional(),
+  baseRef: z.string(),
+  diffSha256: z.string(),
+  filesChanged: z.array(z.string()),
+  filesChangedCount: z.number(),
+  findingsCount: z.number(),
+  capturedLenses: z.array(reviewLensSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  acknowledgedAt: z.string().optional(),
+  ackBy: z.string().optional(),
+});
+const reviewOutputSchema = z.union([z.object({ ok: z.literal(true), review: reviewSchema }), toolErrorSchema]);
+const reviewStartOutputSchema = z.union([
+  z.object({ ok: z.literal(true), review: reviewSummarySchema }),
+  toolErrorSchema,
+]);
+const reviewListOutputSchema = z.union([
+  z.object({ ok: z.literal(true), reviews: z.array(reviewSummarySchema) }),
   toolErrorSchema,
 ]);
 const taskOutputSchema = z.union([z.object({ ok: z.literal(true), task: taskSchema }), toolErrorSchema]);
@@ -155,6 +215,7 @@ export function createServer(
   catalogLoader: CatalogLoader = defaultCatalogLoader,
 ): McpServer {
   const tasks = createTaskService(store);
+  const reviews = createReviewService(store);
   const skills = createSkillService(catalogLoader);
   const server = new McpServer(
     { name: 'gentle-mcp', version: '0.1.0' },
@@ -321,6 +382,146 @@ export function createServer(
       try {
         return success({
           task: tasks.attachEvidence(resolve(projectPath ?? process.cwd()), taskId, { kind, ref, summary }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_start',
+    {
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD) and fingerprint it. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        taskId: z.string().optional(),
+        baseRef: z.string().optional(),
+      }),
+      outputSchema: reviewStartOutputSchema,
+    },
+    async ({ projectPath, taskId, baseRef }) => {
+      try {
+        return success({
+          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_capture',
+    {
+      description: 'Capture one review finding for a lens (risk, readability, reliability, resilience), in a separate pass per lens. Only valid while the review is capturing; findings are append-only.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        lens: reviewLensSchema,
+        severity: findingSeveritySchema,
+        path: z.string().optional(),
+        line: z.number().int().optional(),
+        message: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, lens, severity, path, line, message }) => {
+      try {
+        return success({
+          review: reviews.capture(resolve(projectPath ?? process.cwd()), reviewId, {
+            lens,
+            severity,
+            path,
+            line,
+            message,
+          }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_seal',
+    {
+      description: 'Seal a review: requires at least one finding per lens and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any blocker makes the verdict changes_requested, otherwise approved.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId }) => {
+      try {
+        return success({ review: await reviews.seal(resolve(projectPath ?? process.cwd()), reviewId) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_ack',
+    {
+      description: 'Acknowledge a sealed review verdict, recording the outcome (and optional ackBy). This records the review outcome only; it does not fix code and does not transition any linked task.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        by: z.string().optional(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, by }) => {
+      try {
+        return success({ review: reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, by) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_get',
+    {
+      description: 'Fetch one review in full, including its findings. Read-only.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId }) => {
+      try {
+        return success({ review: reviews.get(resolve(projectPath ?? process.cwd()), reviewId) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_list',
+    {
+      description: 'List review summaries, optionally filtered by status and/or taskId. Read-only.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        status: reviewStatusSchema.optional(),
+        taskId: z.string().optional(),
+      }),
+      outputSchema: reviewListOutputSchema,
+    },
+    async ({ projectPath, status, taskId }) => {
+      try {
+        return success({
+          reviews: reviews.list(resolve(projectPath ?? process.cwd()), { status, taskId }),
         });
       } catch (error) {
         return failure(error);

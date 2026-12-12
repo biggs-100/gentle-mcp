@@ -7,7 +7,8 @@ export const GENTLE_MCP_INSTRUCTIONS =
   'Call the `health` tool (no arguments) whenever you need to confirm gentle-mcp is reachable; ' +
   'it returns {"status":"ok","service":"gentle-mcp"}. ' +
   'For multi-step work, follow the workflow skill and its task tools: `task_create` first, attach evidence, then transition to done. ' +
-  'Call `skills_list` to browse the served skills and `context_get` for open tasks and project context.';
+  'Call `skills_list` to browse the served skills and `context_get` for open tasks and project context. ' +
+  'Before marking work done, review the diff with `review_start`/`review_capture`/`review_seal`/`review_ack`.';
 
 /**
  * Placeholder rewritten by `gentle-mcp setup opencode` when it copies this

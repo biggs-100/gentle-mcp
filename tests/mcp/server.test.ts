@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const readJson = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8')) as Record<string, any>;
@@ -72,12 +73,16 @@ describe('MCP server over stdio', () => {
     assert.match(instructions!, /task_create/, 'server instructions must point multi-step work at the task tools');
     assert.match(instructions!, /skills_list/, 'server instructions must name the skills_list tool');
     assert.match(instructions!, /context_get/, 'server instructions must name the context_get tool');
+    assert.match(instructions!, /review_start/, 'server instructions must name the review tools before done');
   });
 
   test('tools/list contains health and calling it returns ok', async () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
+    for (const tool of ['review_start', 'review_capture', 'review_seal', 'review_ack', 'review_get', 'review_list']) {
+      assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
+    }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
     const text = call.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
     assert.equal(typeof text, 'string', `expected a text block, got: ${JSON.stringify(call.result)}`);
@@ -155,6 +160,7 @@ describe('OpenCode plugin', () => {
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /task_create/, 'OpenCode instructions must point multi-step work at the task tools');
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /skills_list/, 'OpenCode instructions must name the skills_list tool');
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /context_get/, 'OpenCode instructions must name the context_get tool');
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /review_start/, 'OpenCode instructions must name the review tools before done');
   });
 
   test('config hook with a pre-populated config preserves other servers and replaces only the stale gentle-mcp entry', async () => {
@@ -683,12 +689,409 @@ describe('SessionStart hook context injection', () => {
   });
 });
 
-describe('workflow skill copies', () => {
-  test('Claude plugin copies of the workflow skill are byte-identical to the canonical files', () => {
-    for (const rel of ['SKILL.md', join('references', 'transitions.md')]) {
-      const canonical = readFileSync(join(root, 'skills', 'workflow', rel));
-      const copy = readFileSync(join(root, 'plugins', 'claude-code', 'skills', 'workflow', rel));
-      assert.ok(copy.equals(canonical), `${rel} differs between canonical skill and Claude plugin copy`);
+const execFileAsync = promisify(execFile);
+
+async function git(cwd: string, ...args: string[]): Promise<void> {
+  await execFileAsync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+}
+
+async function tempGitProject(): Promise<string> {
+  const project = tempProject();
+  await git(project, 'init', '-q');
+  await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+  await git(project, 'config', 'user.name', 'gentle-mcp test');
+  await git(project, 'config', 'commit.gpgsign', 'false');
+  writeFileSync(join(project, 'app.txt'), 'v1\n');
+  await git(project, 'add', '.');
+  await git(project, 'commit', '-q', '-m', 'initial');
+  return project;
+}
+
+// Interactive review session: unlike runGenericSession, each call is issued
+// after the caller has read the previous parsed result (the review id).
+async function withReviewSession<T>(fn: (call: (name: string, args: Record<string, unknown>) => Promise<any>) => Promise<T>): Promise<T> {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  let nextId = 1;
+  try {
+    const pending = new Map<number, (msg: RpcResponse) => void>();
+    let buffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const msg = JSON.parse(line) as RpcResponse;
+          if (typeof msg.id === 'number') pending.get(msg.id)?.(msg);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    const send = (method: string, params: unknown) =>
+      new Promise<RpcResponse>((resolvePromise, reject) => {
+        const id = nextId++;
+        pending.set(id, resolvePromise);
+        setTimeout(() => reject(new Error(`timeout waiting for ${method}`)), 30_000).unref();
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    await send('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await send('tools/call', { name, arguments: args });
+      const text = res.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
+      return { result: res.result, parsed: text ? JSON.parse(text) : undefined };
+    };
+    return await fn(call);
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+async function captureAllLenses(
+  call: (name: string, args: Record<string, unknown>) => Promise<any>,
+  project: string,
+  reviewId: string,
+  blockerLens = 'risk',
+): Promise<void> {
+  for (const lens of ['risk', 'readability', 'reliability', 'resilience']) {
+    const captured = await call('review_capture', {
+      projectPath: project,
+      reviewId,
+      lens,
+      severity: lens === blockerLens ? 'blocker' : 'warning',
+      path: 'app.txt',
+      line: 1,
+      message: `${lens} pass complete`,
+    });
+    assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+  }
+}
+
+describe('review tools over stdio', () => {
+  test('review flow: start captures the modified file, a blocker seals changes_requested, ack is terminal', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      const created = await call('task_create', { projectPath: project, title: 'Reviewable change' });
+      const taskId = created.parsed?.task?.id as string;
+      assert.equal(typeof taskId, 'string', JSON.stringify(created.result));
+
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project, taskId });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      assert.equal(started.parsed.review.status, 'capturing');
+      assert.match(String(started.parsed.review.diffSha256), /^[0-9a-f]{64}$/);
+      assert.deepEqual(started.parsed.review.filesChanged, ['app.txt']);
+      assert.equal(started.parsed.review.filesChangedCount, 1);
+
+      await captureAllLenses(call, project, reviewId);
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.status, 'verdict_ready');
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+
+      const lateCapture = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'too late',
+      });
+      assert.equal(lateCapture.result?.isError, true, JSON.stringify(lateCapture.result));
+      assert.equal(lateCapture.parsed?.ok, false);
+      assert.match(String(lateCapture.parsed?.error), /cannot capture findings/);
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed.review.status, 'acknowledged');
+      assert.equal(acked.parsed.review.ackBy, 'reviewer');
+      assert.equal(typeof acked.parsed.review.acknowledgedAt, 'string');
+
+      const secondAck = await call('review_ack', { projectPath: project, reviewId });
+      assert.equal(secondAck.result?.isError, true, JSON.stringify(secondAck.result));
+      assert.equal(secondAck.parsed?.ok, false);
+      assert.match(String(secondAck.parsed?.error), /cannot acknowledge/);
+
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed?.ok, true, JSON.stringify(fetched.result));
+      assert.equal(fetched.parsed.review.findings.length, 4);
+      assert.equal(fetched.parsed.review.verdict, 'changes_requested');
+      assert.equal(fetched.parsed.review.status, 'acknowledged');
+
+      const byTask = await call('review_list', { projectPath: project, taskId });
+      assert.equal(byTask.parsed?.ok, true, JSON.stringify(byTask.result));
+      assert.deepEqual(byTask.parsed.reviews.map((r: any) => r.id), [reviewId]);
+      const otherTask = await call('review_list', { projectPath: project, taskId: 'no-such-task' });
+      assert.deepEqual(otherTask.parsed.reviews, []);
+    });
+  });
+
+  test('sealing with missing lenses fails ok:false naming the missing lenses', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'risk pass complete',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.result?.isError, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed?.ok, false);
+      assert.match(String(sealed.parsed?.error), /missing lenses: readability, reliability, resilience/);
+    });
+  });
+
+  test('sealing after the diff moved fails ok:false as stale', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'no-blocker');
+
+      writeFileSync(join(project, 'app.txt'), 'v3 moved after capture\n');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.result?.isError, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed?.ok, false);
+      assert.match(String(sealed.parsed?.error), /review is stale: diff changed since capture/);
+    });
+  });
+
+  test('context_get surfaces an open review in the structured context and text within budget', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+
+      const context = await call('context_get', { projectPath: project, budgetChars: 2000 });
+      assert.equal(context.parsed?.ok, true, JSON.stringify(context.result));
+      assert.deepEqual(context.parsed.context.openReviews, [
+        { id: reviewId, status: 'capturing', filesChangedCount: 1 },
+      ]);
+      assert.equal(context.parsed.context.openReviewsTotal, 1);
+      assert.equal(context.parsed.context.openReviewsTruncated, false);
+      assert.ok(String(context.parsed.text).includes(reviewId), `text: ${context.parsed.text}`);
+      assert.ok(String(context.parsed.text).includes('open reviews'), `text: ${context.parsed.text}`);
+      assert.ok((context.parsed.text as string).length <= 2000, 'open review must stay within the context budget');
+    });
+  });
+
+  test('context_get structuredContent carries openReviewsTotal and openReviewsTruncated for more than ten open reviews', async () => {
+    // The advertised output schema must declare both fields, or clients
+    // validating structuredContent against it strip them on receipt.
+    const [listRes] = (await runGenericSession([{ method: 'tools/list', params: {} }])).responses;
+    const contextTool = (listRes.result?.tools ?? []).find((tool: any) => tool.name === 'context_get');
+    assert.ok(contextTool, `tools/list must include context_get: ${JSON.stringify(listRes.result)}`);
+    assert.match(JSON.stringify(contextTool.outputSchema ?? {}), /openReviewsTotal/);
+    assert.match(JSON.stringify(contextTool.outputSchema ?? {}), /openReviewsTruncated/);
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      for (let index = 0; index < 12; index += 1) {
+        const started = await call('review_start', { projectPath: project });
+        assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      }
+
+      const context = await call('context_get', { projectPath: project, budgetChars: 20_000 });
+      assert.equal(context.parsed?.ok, true, JSON.stringify(context.result));
+      // Text mirror control: the fields exist in the rendered payload.
+      assert.equal(context.parsed.context.openReviewsTotal, 12);
+      assert.equal(context.parsed.context.openReviewsTruncated, true);
+      // The structured side must carry them too; an outputSchema omitting
+      // them strips them on the wire even though the text mirror keeps them.
+      const structured = context.result?.structuredContent?.context;
+      assert.equal(structured?.openReviews.length, 10);
+      assert.equal(structured?.openReviewsTotal, 12);
+      assert.equal(structured?.openReviewsTruncated, true);
+    });
+  });
+});
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function tempUnbornGitProject(): Promise<string> {
+  const project = tempProject();
+  await git(project, 'init', '-q');
+  await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+  await git(project, 'config', 'user.name', 'gentle-mcp test');
+  await git(project, 'config', 'commit.gpgsign', 'false');
+  writeFileSync(join(project, 'staged.txt'), 'staged v1\n');
+  await git(project, 'add', 'staged.txt');
+  return project;
+}
+
+describe('review service races and unborn HEAD (built dist services)', () => {
+  const NOW = '2026-01-01T00:00:00.000Z';
+  const SHA = 'a'.repeat(64);
+  const LENSES = ['risk', 'readability', 'reliability', 'resilience'];
+
+  test('start race: a task created while capture is pending survives alongside the new review', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { createTaskService } = (await import('../../dist/server/tasks.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = tempProject();
+    const store = new JsonStateStore();
+    const tasks = createTaskService(store, { newId: () => 'task-race-1', now: () => NOW });
+    const gate = deferred<any>();
+    const reviews = createReviewService(store, {
+      newId: () => 'review-race-1',
+      now: () => NOW,
+      captureDiff: async () => gate.promise,
+    });
+    const startPromise = reviews.start(project, {});
+    tasks.create(project, { title: 'Concurrent task' });
+    gate.resolve({ diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' });
+    const summary = await startPromise;
+    assert.equal(summary.id, 'review-race-1');
+    const reloaded = store.load(project);
+    assert.deepEqual(reloaded.tasks.map((task: any) => task.id), ['task-race-1']);
+    assert.deepEqual(reloaded.reviews.map((review: any) => review.id), ['review-race-1']);
+  });
+
+  test('seal race: a blocker captured during seal recapture is present and forces changes_requested', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = tempProject();
+    const store = new JsonStateStore();
+    const sealGate = deferred<any>();
+    let captureCalls = 0;
+    const reviews = createReviewService(store, {
+      newId: () => 'review-seal-race-1',
+      now: () => NOW,
+      captureDiff: async () => {
+        captureCalls += 1;
+        if (captureCalls === 1) return { diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' };
+        return sealGate.promise;
+      },
+    });
+    const started = await reviews.start(project, {});
+    for (const lens of LENSES) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    }
+    const sealPromise = reviews.seal(project, started.id);
+    reviews.capture(project, started.id, { lens: 'risk', severity: 'blocker', message: 'late blocker during seal' });
+    sealGate.resolve({ diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' });
+    const sealed = await sealPromise;
+    assert.equal(sealed.verdict, 'changes_requested');
+    assert.ok(
+      sealed.findings.some((finding: any) => finding.severity === 'blocker' && finding.message === 'late blocker during seal'),
+      `findings: ${JSON.stringify(sealed.findings)}`,
+    );
+    const reloaded = store.load(project).reviews[0];
+    assert.equal(reloaded.verdict, 'changes_requested');
+    assert.equal(reloaded.findings.length, 5);
+  });
+
+  test('unborn HEAD review seals through the service with an empty stored baseRef', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = await tempUnbornGitProject();
+    const reviews = createReviewService(new JsonStateStore());
+    const started = await reviews.start(project, {});
+    assert.equal(started.baseRef, '');
+    assert.deepEqual(started.filesChanged, ['staged.txt'], 'unchanged staged content must be fingerprinted at start');
+    for (const lens of LENSES) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    }
+    const sealed = await reviews.seal(project, started.id);
+    assert.equal(sealed.status, 'verdict_ready');
+    assert.equal(sealed.verdict, 'approved');
+    assert.equal(sealed.baseRef, '');
+  });
+
+  test('unborn HEAD seal reports stale when the staged file is edited after capture', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = await tempUnbornGitProject();
+    const reviews = createReviewService(new JsonStateStore());
+    const started = await reviews.start(project, {});
+    for (const lens of LENSES) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    }
+    writeFileSync(join(project, 'staged.txt'), 'staged v2 edited\n');
+    await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
+  });
+
+  test('unborn HEAD seal reports stale when changed content is re-staged after capture', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = await tempUnbornGitProject();
+    const reviews = createReviewService(new JsonStateStore());
+    const started = await reviews.start(project, {});
+    assert.equal(started.baseRef, '');
+    for (const lens of LENSES) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    }
+    writeFileSync(join(project, 'staged.txt'), 'staged v2 restaged\n');
+    await git(project, 'add', 'staged.txt');
+    await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
+  });
+
+  test('context totals: more than ten open reviews carry the full total, truncated flag, and rendered total count', async () => {
+    const { buildContext } = (await import('../../dist/server/skills.js')) as any;
+    const { createReview } = (await import('../../dist/domain/review.js')) as any;
+    const reviews = Array.from({ length: 12 }, (_, index) =>
+      createReview({ id: `r-${index}`, baseRef: 'HEAD', diffSha256: SHA, filesChanged: ['app.txt'], now: NOW }),
+    );
+    const state = {
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews,
+    };
+    const store = { load: () => state, save: () => undefined };
+    const loader = () => ({ entries: [], readSkillFile: () => '' });
+    const { context, text } = buildContext(store, loader, { projectRoot: '/work/p', budgetChars: 20_000 });
+    assert.equal(context.openReviews.length, 10);
+    assert.equal(context.openReviewsTotal, 12);
+    assert.equal(context.openReviewsTruncated, true);
+    assert.ok(String(text).includes('open reviews (12):'), `text: ${text}`);
+  });
+});
+
+describe('canonical skill copies', () => {
+  function walkFiles(dir: string, base = dir): string[] {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) return walkFiles(full, base);
+      return entry.isFile() ? [full.slice(base.length + 1)] : [];
+    });
+  }
+
+  test('every canonical skill under skills/ is byte-identical to its Claude plugin copy', () => {
+    const names = readdirSync(join(root, 'skills'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    assert.ok(names.includes('workflow') && names.includes('review'), `canonical skills: ${JSON.stringify(names)}`);
+    for (const name of names) {
+      const canonicalDir = join(root, 'skills', name);
+      const copyDir = join(root, 'plugins', 'claude-code', 'skills', name);
+      const canonicalFiles = walkFiles(canonicalDir).sort();
+      assert.deepEqual(walkFiles(copyDir).sort(), canonicalFiles, `${name}: Claude plugin copy file list differs`);
+      for (const rel of canonicalFiles) {
+        const canonical = readFileSync(join(canonicalDir, rel));
+        const copy = readFileSync(join(copyDir, rel));
+        assert.ok(copy.equals(canonical), `${name}/${rel} differs between canonical skill and Claude plugin copy`);
+      }
     }
   });
 });

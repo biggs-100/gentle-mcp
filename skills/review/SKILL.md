@@ -1,0 +1,45 @@
+---
+name: review
+description: Use before marking work done or committing, or when asked to review my diff or check this change. Start a gentle-mcp lite review first to fingerprint the diff, capture findings per lens in four separate passes, seal for a deterministic verdict, and acknowledge the outcome before closing the work.
+---
+
+# Review
+
+A lite review checks the working-tree diff through four lenses — risk,
+readability, reliability, resilience — and ends in a deterministic verdict:
+`changes_requested` when any blocker was captured, otherwise `approved`.
+The server enforces the state machine; the findings are yours.
+
+## Procedure
+
+1. Start the review FIRST, before you fix anything:
+   `review_start` (pass `taskId` when the diff belongs to a task, and
+   `baseRef` when the base is not `HEAD`). Starting captures the diff
+   fingerprint (`diffSha256`) and the changed-file list. Fixing code before
+   starting means the review describes a diff that no longer exists.
+2. Capture findings with `review_capture` in four separate passes — one
+   pass per lens, in the order risk, readability, reliability, resilience.
+   Work each lens on its own before moving on; consult
+   `references/lenses.md` for the short checklist per lens. Record a finding
+   for every pass even when the lens is clean (severity `suggestion` with a
+   short "no issue found" message is fine): sealing requires at least one
+   captured finding per lens.
+3. Seal with `review_seal` only when all four lenses are captured. Sealing
+   re-checks the diff fingerprint and computes the verdict.
+4. Acknowledge with `review_ack` (pass `by` when you can name the reviewer).
+   Acknowledging records the outcome; it does not fix code and does not
+   transition any linked task.
+
+## Rules
+
+- If `review_seal` says the review is stale, the diff moved since capture:
+  start a NEW review and capture fresh findings. Never edit findings on a
+  sealed review — findings are append-only while capturing and frozen once
+  sealed.
+- A missing-lens seal failure names the lenses still needed; capture those
+  passes and seal again.
+- `changes_requested` means at least one blocker: fix the code, then start
+  a new review over the fixed diff. Ack only records that the outcome was
+  seen.
+- Link the review to its task with `taskId` at `review_start` when there is
+  one, so `review_list` filtered by task tells the whole story.

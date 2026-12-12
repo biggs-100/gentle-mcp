@@ -3,21 +3,25 @@
 An engineering environment — memory, workflow, and evidence — built MCP-first
 for Claude Code and OpenCode from day one.
 
-This repository currently holds **Slice 3**: the registration/setup core,
-the workflow surface, and skills served over MCP. The MCP server exposes
-`health`, `project_init`, `setup_status`, the evidence-gated task tools
-(`task_create`, `task_list`, `task_get`, `task_transition`,
-`task_attach_evidence`), and the skill/context tools (`skills_list`,
+This repository currently holds **Slice 4**: the registration/setup core,
+the workflow surface, skills served over MCP, and lite review. The MCP
+server exposes `health`, `project_init`, `setup_status`, the
+evidence-gated task tools (`task_create`, `task_list`, `task_get`,
+`task_transition`, `task_attach_evidence`), the lite review tools
+(`review_start`, `review_capture`, `review_seal`, `review_ack`,
+`review_get`, `review_list`), and the skill/context tools (`skills_list`,
 `skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
 (`skills/list`, `skills/get`, `skill://` resources); injects a short
 "always available" notice through each host's native channel; and keeps
-per-project state — including workflow tasks — in `.gentle-mcp/state.json`
-(see `docs/decisions/0002-json-state-store.md`,
-`docs/decisions/0003-workflow-tasks.md`, and
-`docs/decisions/0004-skills-over-mcp.md`). A CLI (`dist/cli.js`) registers
+per-project state — including workflow tasks and reviews — in
+`.gentle-mcp/state.json` (see `docs/decisions/0002-json-state-store.md`,
+`docs/decisions/0003-workflow-tasks.md`,
+`docs/decisions/0004-skills-over-mcp.md`, and
+`docs/decisions/0005-lite-review.md`). A CLI (`dist/cli.js`) registers
 or removes gentle-mcp in a host's user config idempotently, prints project
-context (`context`), and `setup opencode` also installs the canonical
-workflow skill. Memory is built on top of this setup core in later slices.
+context (`context`), and `setup opencode` also installs every canonical
+skill (workflow and review). Memory is built on top of this setup core in
+later slices.
 
 ## Prerequisites
 
@@ -61,6 +65,28 @@ text). A transition `reason` (max 500 chars) is stored as `lastReason`.
 Domain/service errors return `isError: true` with
 `structuredContent: { ok: false, error }`.
 
+Review tools (lite review, ADR 0005): `review_start {projectPath?,
+taskId?, baseRef?}` captures the working-tree diff against `baseRef`
+(default `HEAD`) via `git diff --binary` plus untracked file contents,
+fingerprints it as `diffSha256`, and returns a summary (status, hash,
+changed files); it auto-initializes state and an optional `taskId` must
+exist. `review_capture {reviewId, lens, severity, path?, line?, message}`
+appends one finding (lens: risk/readability/reliability/resilience;
+finding paths must be relative with no `..`). `review_seal {reviewId}`
+requires at least one finding per lens and re-checks the fingerprint:
+incomplete fails naming the missing lenses, a moved diff fails with
+`review is stale: diff changed since capture` — start a new review then,
+never edit findings. Any blocker yields verdict `changes_requested`,
+otherwise `approved`. `review_ack {reviewId, by?}` records the outcome
+only (it does not fix code or transition the linked task); `review_get`
+returns the full review and `review_list {status?, taskId?}` summaries.
+gentle-mcp's own `.gentle-mcp` state is excluded from the fingerprint, so
+capturing findings never invalidates the review; ignored files are likewise
+excluded via git's own rules (`ls-files --exclude-standard`), so they never
+move the fingerprint. This is a
+server-enforced state machine only — no candidate freeze, receipts, or
+authority burn, and findings are self-reported (see ADR 0005).
+
 Skills tools: `skills_list {projectPath?}` returns the served catalog —
 canonical package skills (`skills/`) merged with project-local
 `<projectPath>/.agents/skills/` — as `{name, description, uri, resources:
@@ -68,7 +94,10 @@ canonical package skills (`skills/`) merged with project-local
 bytes), with `ttlMs: 300000` and `cacheScope: "public"`. `skills_get
 {name, projectPath?}` returns one entry or a structured `ok:false` error.
 `context_get {projectPath?, maxTasks?, budgetChars?}` returns
-`{initialized, openTasks, setups, skills}` plus a compact deterministic
+`{initialized, openTasks, openReviews, openReviewsTotal, openReviewsTruncated, setups, skills}` (openReviews are
+capturing/verdict_ready reviews, at most 10 listed with the full count in
+`openReviewsTotal`, rendered as an `open reviews` section in
+the text only when any exist) plus a compact deterministic
 `text` rendering of the same (default budget 6000 chars, hard cap 20000;
 `maxTasks` defaults to 10). All three are read-only. The same catalog is
 also served on the wire: the server declares the
@@ -100,6 +129,20 @@ skills under `.agents/skills/<name>/` — they join the served catalog under
 the same rules (frontmatter `name` must equal the directory name, `.md`
 files only, confined reads).
 
+## Review skill
+
+The canonical review skill lives in `skills/review/` (`SKILL.md` plus
+`references/lenses.md`: one short checklist per lens). Its procedure:
+start the review BEFORE fixing code (the start captures the diff hash),
+capture findings in four separate passes (risk, readability, reliability,
+resilience), seal only when every lens is captured, restart as a new
+review when the seal reports the diff moved — never edit findings — and
+acknowledge last, since ack records the outcome and fixes nothing. Like
+the workflow skill, it is byte-identical under
+`plugins/claude-code/skills/review/` (the copy test now covers every
+canonical skill generically), served live over MCP, and installed by
+`setup opencode` together with the other canonical skills.
+
 ## How each host loads it
 
 ### Claude Code
@@ -115,7 +158,8 @@ The plugin envelope lives in `plugins/claude-code/`:
   `node <repo>/dist/cli.js context --project <cwd>` (5 s timeout). On any
   failure — missing build, bad project, timeout — it emits only the static
   notice and still exits 0, so the hook never fails the session.
-- `skills/workflow/` — byte-identical copy of the canonical workflow skill.
+- `skills/workflow/` and `skills/review/` — byte-identical copies of the
+  canonical skills.
 
 Build first (`npm run build`), then install `plugins/claude-code/` as a
 Claude Code plugin (e.g. via `--plugin-dir` for a local smoke test).
@@ -187,11 +231,15 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   entrypoint substituted for the `__GENTLE_MCP_ENTRYPOINT__` token.
   `uninstall opencode` removes that copy only if it still embeds our
   entrypoint; a modified/foreign file is left in place and reported as kept.
-- **Workflow skill copy (OpenCode).** `setup opencode` also copies
-  `skills/workflow/` (`SKILL.md` + `references/transitions.md`) byte-for-byte
-  into `<configDir>/skills/workflow`. `uninstall opencode` removes that copy
-  only as a whole when every file is still byte-identical to canonical; if
-  any file differs, every file is left in place and reported as `workflowSkillKept`.
+- **Skill copies (OpenCode).** `setup opencode` also copies every canonical
+  skill under `skills/` (each `SKILL.md` + `references/` files — currently
+  `workflow` and `review`) byte-for-byte into `<configDir>/skills/<name>/`
+  (or under the `skillsDir` setup option, which denotes the skills root). `uninstall opencode` removes each skill copy only as a
+  whole when every file of that skill is still byte-identical to canonical;
+  if any file of a skill differs, that skill's files are all left in place
+  (other untouched skills are still removed). Results report
+  `skillsRemoved`/`skillsKept` name lists plus the backward-compatible
+  `workflowSkillRemoved`/`workflowSkillKept` booleans.
 - **Uninstall** removes only our config entry and our host record from state
   (never creates state); uninstalling an absent registration is a no-op
   success.
@@ -236,3 +284,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   over MCP (tools, SEP-2640 protocol extension, `skill://` resources), the
   CLI `context` command, and SessionStart context injection with static
   fallback.
+- `docs/decisions/0005-lite-review.md` - ADR: lite review with diff
+  capture, four lenses, a deterministic verdict and acknowledgement — a
+  server-enforced state machine only, with no freeze/authority/burn
+  guarantees — plus the generalized setup skill copy.

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,6 +46,9 @@ export interface SetupResult {
   workflowSkillPaths?: string[];
   workflowSkillRemoved?: boolean;
   workflowSkillKept?: boolean;
+  skillPaths?: string[];
+  skillsRemoved?: string[];
+  skillsKept?: string[];
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
@@ -112,28 +115,60 @@ interface PluginPlan {
   changed: boolean;
 }
 
-interface WorkflowSkillPlan {
+interface SkillFilePlan {
+  skill: string;
   destPath: string;
   desired: string;
   previous?: string;
   changed: boolean;
 }
 
+function referenceRelPaths(skillDir: string): string[] {
+  const referencesDir = join(skillDir, 'references');
+  if (!existsSync(referencesDir)) return [];
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      if (entry.isDirectory()) walk(join(dir, entry.name));
+      else if (entry.isFile()) out.push(join('references', dir.slice(referencesDir.length + 1), entry.name));
+    }
+  };
+  walk(referencesDir);
+  return out.sort();
+}
+
 /**
- * The canonical workflow skill, copied byte-for-byte by `setup opencode`
- * into `<configDir>/skills/workflow` (or the explicit skillsDir override).
+ * Every canonical skill under the package `skills/` directory, copied
+ * byte-for-byte by `setup opencode` into `<skillsRoot>/<name>/`, where the
+ * skills root is `<configDir>/skills` by default or the explicit `skillsDir`
+ * override (which keeps meaning the skills root, with one subdir per skill).
+ * Each skill contributes its `SKILL.md` plus every file under `references/`.
  * Repo root is two levels up from dist/server/setup.js (or src/server/setup.ts).
  */
-function planWorkflowSkill(opts: SetupOptions, configPath: string): WorkflowSkillPlan[] {
-  const skillsDir = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills', 'workflow'));
+function planSkills(opts: SetupOptions, configPath: string): SkillFilePlan[] {
+  const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const relPaths = ['SKILL.md', join('references', 'transitions.md')];
-  return relPaths.map((rel) => {
-    const desired = readFileSync(join(repoRoot, 'skills', 'workflow', rel), 'utf8');
-    const destPath = join(skillsDir, rel);
-    const previous = existsSync(destPath) ? readFileSync(destPath, 'utf8') : undefined;
-    return { destPath, desired, previous, changed: previous !== desired };
-  });
+  const canonicalRoot = join(repoRoot, 'skills');
+  const names = existsSync(canonicalRoot)
+    ? readdirSync(canonicalRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+        .map((entry) => entry.name)
+        .sort()
+    : [];
+  const plans: SkillFilePlan[] = [];
+  for (const skill of names) {
+    const skillDir = join(canonicalRoot, skill);
+    for (const rel of ['SKILL.md', ...referenceRelPaths(skillDir)]) {
+      const desired = readFileSync(join(skillDir, rel), 'utf8');
+      const destPath = join(skillsRoot, skill, rel);
+      const previous = existsSync(destPath) ? readFileSync(destPath, 'utf8') : undefined;
+      plans.push({ skill, destPath, desired, previous, changed: previous !== desired });
+    }
+  }
+  return plans;
 }
 
 function planPlugin(opts: SetupOptions, entrypoint: string): PluginPlan {
@@ -162,7 +197,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   const currentState = store.load(projectRoot); // validates the project root before any write
   const plan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
   const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
-  const skillPlan = host === 'opencode' ? planWorkflowSkill(opts, configPath) : [];
+  const skillPlan = host === 'opencode' ? planSkills(opts, configPath) : [];
   const changed = plan.changed || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
 
   if (opts.dryRun) {
@@ -173,7 +208,12 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       changed,
       dryRun: true,
       pluginPath: plugin?.pluginPath,
-      ...(host === 'opencode' ? { workflowSkillPaths: skillPlan.map((file) => file.destPath) } : {}),
+      ...(host === 'opencode'
+        ? {
+            workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
+            skillPaths: skillPlan.map((file) => file.destPath),
+          }
+        : {}),
     };
   }
 
@@ -224,7 +264,12 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     dryRun: false,
     backupPath,
     pluginPath: plugin?.pluginPath,
-    ...(host === 'opencode' ? { workflowSkillPaths: skillPlan.map((file) => file.destPath) } : {}),
+    ...(host === 'opencode'
+      ? {
+          workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
+          skillPaths: skillPlan.map((file) => file.destPath),
+        }
+      : {}),
   };
 }
 
@@ -254,24 +299,41 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     }
   }
 
-  // Workflow skill copies are removed all-or-nothing: only when every
-  // existing file is byte-identical to canonical. If any file differs, every
-  // file is kept and reported, never a half-removed skill.
+  // Copied skills are removed per skill, all-or-nothing: a skill's existing
+  // files are removed only when every one is byte-identical to canonical. If
+  // any file of that skill differs, every file of that skill is kept and
+  // reported, never a half-removed skill; other untouched skills still go.
   let workflowSkillPaths: string[] | undefined;
   let workflowSkillRemoved = false;
   let workflowSkillKept = false;
+  let skillsRemoved: string[] = [];
+  let skillsKept: string[] = [];
   const skillRemovals: string[] = [];
   if (host === 'opencode') {
-    const skillPlan = planWorkflowSkill(opts, configPath);
-    workflowSkillPaths = skillPlan.map((file) => file.destPath);
-    const existingFiles = skillPlan.filter((file) => existsSync(file.destPath));
-    const allIdentical = existingFiles.every((file) => readFileSync(file.destPath, 'utf8') === file.desired);
-    if (existingFiles.length > 0 && !allIdentical) workflowSkillKept = true;
-    if (allIdentical) skillRemovals.push(...existingFiles.map((file) => file.destPath));
-    workflowSkillRemoved = skillRemovals.length > 0;
+    const skillPlan = planSkills(opts, configPath);
+    workflowSkillPaths = skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath);
+    const bySkill = new Map<string, SkillFilePlan[]>();
+    for (const file of skillPlan) {
+      const group = bySkill.get(file.skill) ?? [];
+      group.push(file);
+      bySkill.set(file.skill, group);
+    }
+    for (const [skill, files] of bySkill) {
+      const existingFiles = files.filter((file) => existsSync(file.destPath));
+      if (existingFiles.length === 0) continue;
+      const allIdentical = existingFiles.every((file) => readFileSync(file.destPath, 'utf8') === file.desired);
+      if (allIdentical) {
+        skillRemovals.push(...existingFiles.map((file) => file.destPath));
+        skillsRemoved.push(skill);
+      } else {
+        skillsKept.push(skill);
+      }
+    }
+    workflowSkillRemoved = skillsRemoved.includes('workflow');
+    workflowSkillKept = skillsKept.includes('workflow');
   }
 
-  const changed = plan.changed || pluginRemoved || workflowSkillRemoved;
+  const changed = plan.changed || pluginRemoved || skillRemovals.length > 0;
   if (opts.dryRun) {
     return {
       host,
@@ -283,7 +345,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       pluginRemoved: false,
       pluginKept,
       ...(host === 'opencode'
-        ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept }
+        ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
     };
   }
@@ -309,7 +371,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     pluginPath,
     pluginRemoved,
     pluginKept,
-    ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept } : {}),
+    ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
   };
 }
 
@@ -376,7 +438,7 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       const list = await send(2, 'tools/list', {});
       const names = ((list.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
-      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'skills_list', 'skills_get', 'context_get']) {
+      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'review_start', 'review_capture', 'review_seal', 'review_ack', 'review_get', 'review_list', 'skills_list', 'skills_get', 'context_get']) {
         if (!names.includes(required)) throw fail(`tools/list missing ${required}: ${JSON.stringify(names)}`);
       }
       // Verification stops at tools/list: calling project_init here would create

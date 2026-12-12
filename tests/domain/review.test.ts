@@ -1,0 +1,391 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdirSync, mkdtempSync, truncateSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, test } from 'node:test';
+import { promisify } from 'node:util';
+
+import { captureDiff } from '../../src/adapters/git-diff.ts';
+import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
+import {
+  acknowledgeReview,
+  captureFinding,
+  capturedLenses,
+  createReview,
+  sealReview,
+  validateReviewShape,
+  verdictFor,
+  type Finding,
+  type Review,
+  type ReviewLens,
+} from '../../src/domain/review.ts';
+
+const NOW = '2026-01-01T00:00:00.000Z';
+const LATER = '2026-01-01T01:00:00.000Z';
+const EVEN_LATER = '2026-01-01T02:00:00.000Z';
+const SHA = 'a'.repeat(64);
+
+function finding(lens: ReviewLens, overrides: Partial<Finding> = {}): Finding {
+  return {
+    lens,
+    severity: 'warning',
+    message: `${lens} looks fine`,
+    recordedAt: NOW,
+    ...overrides,
+  };
+}
+
+function baseReview(): Review {
+  return createReview({
+    id: 'r-1',
+    taskId: 't-1',
+    baseRef: 'HEAD',
+    diffSha256: SHA,
+    filesChanged: ['src/app.ts'],
+    now: NOW,
+  });
+}
+
+function reviewWithAllLenses(blockerLens?: ReviewLens): Review {
+  let review = baseReview();
+  for (const lens of ['risk', 'readability', 'reliability', 'resilience'] as ReviewLens[]) {
+    review = captureFinding(
+      review,
+      finding(lens, lens === blockerLens ? { severity: 'blocker' } : {}),
+      LATER,
+    );
+  }
+  return review;
+}
+
+describe('review aggregate', () => {
+  test('createReview defaults to capturing with no findings, verdict or ack fields', () => {
+    const review = baseReview();
+    assert.equal(review.status, 'capturing');
+    assert.deepEqual(review.findings, []);
+    assert.equal(review.verdict, undefined);
+    assert.equal(review.acknowledgedAt, undefined);
+    assert.equal(review.createdAt, NOW);
+    assert.equal(review.updatedAt, NOW);
+    assert.equal(review.taskId, 't-1');
+    assert.deepEqual(review.filesChanged, ['src/app.ts']);
+  });
+
+  test('createReview accepts an empty baseRef for the unborn-HEAD index mode and it round-trips persisted shape', () => {
+    const review = createReview({ id: 'r-unborn', baseRef: '', diffSha256: SHA, filesChanged: [], now: NOW });
+    assert.equal(review.baseRef, '');
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.equal(persisted.reviews[0].baseRef, '');
+  });
+
+  test('captureFinding appends immutably and bumps updatedAt without mutating the source review', () => {
+    const before = baseReview();
+    const after = captureFinding(before, finding('risk', { path: 'src/app.ts', line: 12 }), LATER);
+    assert.equal(before.findings.length, 0);
+    assert.equal(before.updatedAt, NOW);
+    assert.equal(after.findings.length, 1);
+    assert.equal(after.findings[0].path, 'src/app.ts');
+    assert.equal(after.findings[0].line, 12);
+    assert.equal(after.updatedAt, LATER);
+    assert.notEqual(after, before);
+    assert.notEqual(after.findings, before.findings);
+  });
+
+  test('capturedLenses returns the sorted unique lenses present in findings', () => {
+    let review = baseReview();
+    review = captureFinding(review, finding('risk'), LATER);
+    review = captureFinding(review, finding('risk', { severity: 'suggestion' }), LATER);
+    review = captureFinding(review, finding('readability'), LATER);
+    assert.deepEqual(capturedLenses(review), ['readability', 'risk']);
+  });
+
+  test('captureFinding rejects findings on a sealed review', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    assert.throws(() => captureFinding(sealed, finding('risk'), EVEN_LATER), /cannot capture findings on a verdict_ready review/);
+  });
+
+  test('captureFinding rejects findings on an acknowledged review', () => {
+    const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: 'ada' });
+    assert.throws(() => captureFinding(acked, finding('risk'), EVEN_LATER), /cannot capture findings on a acknowledged review/);
+  });
+
+  test('verdictFor rejects an incomplete review listing every missing lens', () => {
+    const partial = captureFinding(baseReview(), finding('risk'), LATER);
+    assert.throws(
+      () => verdictFor(partial),
+      /review is incomplete: missing lenses: readability, reliability, resilience/,
+    );
+  });
+
+  test('verdictFor is changes_requested when any lens recorded a blocker', () => {
+    assert.equal(verdictFor(reviewWithAllLenses('reliability')), 'changes_requested');
+  });
+
+  test('verdictFor is approved when no blocker was recorded', () => {
+    assert.equal(verdictFor(reviewWithAllLenses()), 'approved');
+  });
+
+  test('sealReview moves capturing to verdict_ready with the computed verdict', () => {
+    const sealed = sealReview(reviewWithAllLenses('risk'), LATER);
+    assert.equal(sealed.status, 'verdict_ready');
+    assert.equal(sealed.verdict, 'changes_requested');
+    assert.equal(sealed.updatedAt, LATER);
+    assert.equal(sealed.findings.length, 4);
+  });
+
+  test('sealReview rejects a second seal', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    assert.throws(() => sealReview(sealed, EVEN_LATER), /cannot seal a verdict_ready review/);
+  });
+
+  test('acknowledgeReview rejects a review that was never sealed', () => {
+    assert.throws(
+      () => acknowledgeReview(baseReview(), { now: LATER }),
+      /cannot acknowledge a capturing review/,
+    );
+  });
+
+  test('acknowledgeReview records ackBy and acknowledgedAt on a sealed review', () => {
+    const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: '  ada  ' });
+    assert.equal(acked.status, 'acknowledged');
+    assert.equal(acked.ackBy, 'ada');
+    assert.equal(acked.acknowledgedAt, EVEN_LATER);
+    assert.equal(acked.verdict, 'approved');
+  });
+
+  test('acknowledgeReview rejects a second acknowledgement', () => {
+    const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER });
+    assert.throws(() => acknowledgeReview(acked, { now: EVEN_LATER }), /cannot acknowledge a acknowledged review/);
+  });
+
+  test('captureFinding rejects traversal, absolute and backslash paths', () => {
+    for (const path of ['../outside.ts', 'src/../../outside.ts', '/abs.ts', 'src\\win.ts']) {
+      assert.throws(
+        () => captureFinding(baseReview(), finding('risk', { path }), LATER),
+        /invalid finding path/,
+        `path ${path} must reject`,
+      );
+    }
+  });
+
+  test('captureFinding rejects line 0 and non-integer lines', () => {
+    for (const line of [0, -1, 1.5]) {
+      assert.throws(() => captureFinding(baseReview(), finding('risk', { line }), LATER), /invalid finding line/);
+    }
+  });
+
+  test('captureFinding rejects empty, whitespace-only and overlong messages', () => {
+    for (const message of ['', '   ', 'x'.repeat(2001)]) {
+      assert.throws(() => captureFinding(baseReview(), finding('risk', { message }), LATER), /invalid finding message/);
+    }
+    const ok = captureFinding(baseReview(), finding('risk', { message: 'x'.repeat(2000) }), LATER);
+    assert.equal(ok.findings[0].message.length, 2000);
+  });
+
+  test('validateReviewShape accepts a domain review and rejects a broken persisted shape', () => {
+    const review = sealReview(reviewWithAllLenses(), LATER);
+    assert.deepEqual(validateReviewShape(review), review);
+    assert.throws(() => validateReviewShape({ ...review, status: 'bogus' }), /invalid review shape/);
+    assert.throws(() => validateReviewShape({ ...review, diffSha256: 'nope' }), /invalid review shape/);
+    assert.throws(
+      () => validateReviewShape({ ...review, status: 'acknowledged' }),
+      /invalid review shape/,
+      'acknowledged without acknowledgedAt must reject',
+    );
+  });
+});
+
+describe('project state reviews field', () => {
+  const oldState = {
+    schemaVersion: 1,
+    project: { rootPath: '/work/p', name: 'p' },
+    createdAt: NOW,
+    setups: {},
+    tasks: [],
+  };
+
+  test('initialState includes an empty reviews array', () => {
+    assert.deepEqual(initialState('/work/p', NOW).reviews, []);
+  });
+
+  test('an older persisted state without reviews loads with reviews defaulting to []', () => {
+    assert.deepEqual(parseProjectState(oldState).reviews, []);
+  });
+
+  test('a persisted state with reviews roundtrips unchanged', () => {
+    const review = acknowledgeReview(sealReview(reviewWithAllLenses('risk'), LATER), { now: EVEN_LATER, by: 'ada' });
+    const state = { ...parseProjectState(oldState), reviews: [review] };
+    assert.deepEqual(parseProjectState(state), state);
+  });
+
+  test('wrong-typed reviews or entries missing required fields reject', () => {
+    assert.throws(() => parseProjectState({ ...oldState, reviews: 'nope' }), /invalid gentle-mcp state/);
+    assert.throws(() => parseProjectState({ ...oldState, reviews: [{ id: 'r-1' }] }), /invalid gentle-mcp state/);
+  });
+});
+
+const execFileAsync = promisify(execFile);
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  return String(stdout);
+}
+
+async function tempGitRepo(): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-review-git-'));
+  await git(root, 'init', '-q');
+  await git(root, 'config', 'user.email', 'test@gentle-mcp.local');
+  await git(root, 'config', 'user.name', 'gentle-mcp test');
+  await git(root, 'config', 'commit.gpgsign', 'false');
+  writeFileSync(join(root, 'tracked.txt'), 'one\n');
+  await git(root, 'add', '.');
+  await git(root, 'commit', '-q', '-m', 'initial');
+  return root;
+}
+
+describe('git diff capture adapter', () => {
+  test('a clean tree captures a stable hash and no changed files', async () => {
+    const root = await tempGitRepo();
+    const first = await captureDiff(root);
+    const second = await captureDiff(root);
+    assert.match(first.diffSha256, /^[0-9a-f]{64}$/);
+    assert.equal(first.diffSha256, second.diffSha256);
+    assert.deepEqual(first.filesChanged, []);
+    assert.equal(first.baseRef, 'HEAD');
+  });
+
+  test('a modified tracked file changes the hash and appears in filesChanged', async () => {
+    const root = await tempGitRepo();
+    const clean = await captureDiff(root);
+    writeFileSync(join(root, 'tracked.txt'), 'two\n');
+    const dirty = await captureDiff(root);
+    assert.notEqual(dirty.diffSha256, clean.diffSha256);
+    assert.deepEqual(dirty.filesChanged, ['tracked.txt']);
+  });
+
+  test('an untracked file is included and its content affects the hash', async () => {
+    const root = await tempGitRepo();
+    const clean = await captureDiff(root);
+    writeFileSync(join(root, 'new-file.txt'), 'draft\n');
+    const withNew = await captureDiff(root);
+    assert.notEqual(withNew.diffSha256, clean.diffSha256);
+    assert.deepEqual(withNew.filesChanged, ['new-file.txt']);
+    writeFileSync(join(root, 'new-file.txt'), 'draft v2\n');
+    const edited = await captureDiff(root);
+    assert.notEqual(edited.diffSha256, withNew.diffSha256);
+    assert.deepEqual(edited.filesChanged, ['new-file.txt']);
+  });
+
+  test('a non-git directory is rejected as not a git repository', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-review-nogit-'));
+    await assert.rejects(() => captureDiff(root), /not a git repository/);
+  });
+
+  test('an explicit baseRef commit is used as the diff base', async () => {
+    const root = await tempGitRepo();
+    writeFileSync(join(root, 'tracked.txt'), 'two\n');
+    await git(root, 'add', '.');
+    await git(root, 'commit', '-q', '-m', 'second');
+    writeFileSync(join(root, 'tracked.txt'), 'three\n');
+    const fromParent = await captureDiff(root, 'HEAD~1');
+    assert.equal(fromParent.baseRef, 'HEAD~1');
+    assert.deepEqual(fromParent.filesChanged, ['tracked.txt']);
+    const fromHead = await captureDiff(root);
+    assert.notEqual(fromParent.diffSha256, fromHead.diffSha256);
+  });
+
+  test('a diff larger than the 8 MiB cap is rejected', async () => {
+    const root = await tempGitRepo();
+    const big = join(root, 'big.bin');
+    writeFileSync(big, '');
+    truncateSync(big, 8 * 1024 * 1024 + 1);
+    await assert.rejects(() => captureDiff(root), /diff too large/);
+  });
+
+  test('an untracked non-ASCII filename appears under its real name and its bytes affect the hash', async () => {
+    const root = await tempGitRepo();
+    writeFileSync(join(root, 'café.md'), 'draft\n');
+    const first = await captureDiff(root);
+    assert.deepEqual(first.filesChanged, ['café.md']);
+    writeFileSync(join(root, 'café.md'), 'draft v2\n');
+    const edited = await captureDiff(root);
+    assert.deepEqual(edited.filesChanged, ['café.md']);
+    assert.notEqual(edited.diffSha256, first.diffSha256);
+  });
+
+  test('a tracked non-ASCII filename appears in filesChanged unquoted', async () => {
+    const root = await tempGitRepo();
+    writeFileSync(join(root, 'café-tracked.txt'), 'one\n');
+    await git(root, 'add', 'café-tracked.txt');
+    await git(root, 'commit', '-q', '-m', 'add café file');
+    writeFileSync(join(root, 'café-tracked.txt'), 'two\n');
+    const captured = await captureDiff(root);
+    assert.deepEqual(captured.filesChanged, ['café-tracked.txt']);
+  });
+
+  test('an ignored file inside an untracked directory is excluded from filesChanged and the hash', async () => {
+    const root = await tempGitRepo();
+    writeFileSync(join(root, '.gitignore'), 'ignored.log\n');
+    mkdirSync(join(root, 'newdir'));
+    writeFileSync(join(root, 'newdir', 'keep.txt'), 'keep\n');
+    writeFileSync(join(root, 'newdir', 'ignored.log'), 'ignored v1\n');
+    const first = await captureDiff(root);
+    assert.ok(first.filesChanged.includes('newdir/keep.txt'), `filesChanged: ${JSON.stringify(first.filesChanged)}`);
+    assert.ok(!first.filesChanged.includes('newdir/ignored.log'), `filesChanged: ${JSON.stringify(first.filesChanged)}`);
+    writeFileSync(join(root, 'newdir', 'ignored.log'), 'ignored v2\n');
+    const edited = await captureDiff(root);
+    assert.equal(edited.diffSha256, first.diffSha256, 'editing only an ignored file must not move the fingerprint');
+  });
+
+  test('untracked files that cumulatively exceed the cap are rejected before the hash completes', async () => {
+    const root = await tempGitRepo();
+    for (const name of ['big-a.bin', 'big-b.bin']) {
+      const file = join(root, name);
+      writeFileSync(file, '');
+      truncateSync(file, 5 * 1024 * 1024);
+    }
+    await assert.rejects(() => captureDiff(root), /diff too large: .* \(cap is 8 MiB\)/);
+  });
+
+  test('an unborn HEAD capture fingerprints staged content plus the worktree delta under the empty baseRef', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-review-unborn-'));
+    await git(root, 'init', '-q');
+    await git(root, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(root, 'config', 'user.name', 'gentle-mcp test');
+    writeFileSync(join(root, 'staged.txt'), 'staged v1\n');
+    await git(root, 'add', 'staged.txt');
+    const captured = await captureDiff(root);
+    assert.equal(captured.baseRef, '');
+    assert.deepEqual(captured.filesChanged, ['staged.txt'], 'staged-only content must appear in filesChanged');
+    assert.notEqual(
+      captured.diffSha256,
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      'staged-only content must not hash as an empty buffer',
+    );
+    const recaptured = await captureDiff(root, captured.baseRef);
+    assert.equal(recaptured.baseRef, '');
+    assert.equal(recaptured.diffSha256, captured.diffSha256);
+    assert.deepEqual(recaptured.filesChanged, ['staged.txt']);
+    // Unstaged modification of the staged file moves the fingerprint.
+    writeFileSync(join(root, 'staged.txt'), 'staged v2 edited\n');
+    const unstaged = await captureDiff(root, captured.baseRef);
+    assert.notEqual(unstaged.diffSha256, captured.diffSha256);
+    assert.deepEqual(unstaged.filesChanged, ['staged.txt']);
+    // Re-staging the edited content (worktree == index again) must still move
+    // the fingerprint, because the index-vs-empty-tree half changed.
+    await git(root, 'add', 'staged.txt');
+    const restaged = await captureDiff(root, captured.baseRef);
+    assert.notEqual(restaged.diffSha256, captured.diffSha256, 're-staged content must change the hash');
+    assert.notEqual(restaged.diffSha256, unstaged.diffSha256);
+    assert.deepEqual(restaged.filesChanged, ['staged.txt']);
+  });
+});

@@ -178,13 +178,18 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
       'copied plugin must register the exact absolute entrypoint at runtime',
     );
 
-    // setup opencode also installs the workflow skill next to the config
-    // (<configDir>/skills/workflow), byte-identical to the canonical files.
-    const skillDir = join(base, 'skills', 'workflow');
-    for (const rel of ['SKILL.md', join('references', 'transitions.md')]) {
-      const copiedSkill = readFileSync(join(skillDir, rel));
-      const canonical = readFileSync(join(root, 'skills', 'workflow', rel));
-      assert.ok(copiedSkill.equals(canonical), `${rel} copied by setup opencode must match the canonical skill bytes`);
+    // setup opencode also installs every canonical skill next to the config
+    // (<configDir>/skills/<name>), byte-identical to the canonical files.
+    for (const [name, rels] of [
+      ['workflow', ['SKILL.md', join('references', 'transitions.md')]],
+      ['review', ['SKILL.md', join('references', 'lenses.md')]],
+    ] as const) {
+      const skillDir = join(base, 'skills', name);
+      for (const rel of rels) {
+        const copiedSkill = readFileSync(join(skillDir, rel));
+        const canonical = readFileSync(join(root, 'skills', name, rel));
+        assert.ok(copiedSkill.equals(canonical), `${name}/${rel} copied by setup opencode must match the canonical skill bytes`);
+      }
     }
 
     const bytesAfterFirst = readFileSync(config);
@@ -235,9 +240,13 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     assert.equal(existsSync(join(pluginsDir, 'gentle-mcp.ts')), false, 'copied plugin must be removed');
     assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'byte-identical copied workflow skill must be removed');
     assert.equal(existsSync(join(base, 'skills', 'workflow', 'references', 'transitions.md')), false, 'byte-identical copied transitions reference must be removed');
+    assert.equal(existsSync(join(base, 'skills', 'review', 'SKILL.md')), false, 'byte-identical copied review skill must be removed');
+    assert.equal(existsSync(join(base, 'skills', 'review', 'references', 'lenses.md')), false, 'byte-identical copied lenses reference must be removed');
     const out = JSON.parse(res.stdout);
     assert.equal(out.workflowSkillRemoved, true, 'a fully byte-identical skill copy must be reported removed');
     assert.equal(out.workflowSkillKept, false, 'a fully byte-identical skill copy must not be reported kept');
+    assert.deepEqual([...out.skillsRemoved].sort(), ['review', 'workflow']);
+    assert.deepEqual(out.skillsKept, []);
   });
 
   test('dry-run writes nothing: no config change, no backup, no plugin, no state', () => {
@@ -259,6 +268,7 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     assert.equal(readFileSync(ocConfig, 'utf8'), '{"mcp":{}}\n');
     assert.equal(existsSync(join(pluginsDir, 'gentle-mcp.ts')), false);
     assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'dry-run must not copy the workflow skill');
+    assert.equal(existsSync(join(base, 'skills', 'review', 'SKILL.md')), false, 'dry-run must not copy the review skill');
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
   });
 
@@ -316,6 +326,16 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
       false,
       'failed verification must roll back the copied workflow transitions.md',
     );
+    assert.equal(
+      existsSync(join(base, 'skills', 'review', 'SKILL.md')),
+      false,
+      'failed verification must roll back the copied review SKILL.md',
+    );
+    assert.equal(
+      existsSync(join(base, 'skills', 'review', 'references', 'lenses.md')),
+      false,
+      'failed verification must roll back the copied review lenses.md',
+    );
   });
 
   test('verifyEntrypoint proves the tool surface without creating project state', async () => {
@@ -369,10 +389,38 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     );
   });
 
-  test('setupHost honours the skillsDir override for the opencode workflow skill copy', async () => {
+  test('uninstall opencode keeps only the modified skill copy whole and removes the byte-identical one', () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
-    const skillsDir = join(base, 'elsewhere', 'workflow');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const reviewSkillPath = join(base, 'skills', 'review', 'SKILL.md');
+    const reviewLensesPath = join(base, 'skills', 'review', 'references', 'lenses.md');
+    const canonicalLenses = readFileSync(join(root, 'skills', 'review', 'references', 'lenses.md'), 'utf8');
+    writeFileSync(reviewSkillPath, 'modified by the user\n');
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.skillsKept, ['review']);
+    assert.deepEqual(out.skillsRemoved, ['workflow']);
+    assert.equal(out.workflowSkillRemoved, true);
+    assert.equal(out.workflowSkillKept, false);
+    assert.equal(readFileSync(reviewSkillPath, 'utf8'), 'modified by the user\n', 'a modified skill copy must survive uninstall');
+    assert.equal(
+      readFileSync(reviewLensesPath, 'utf8'),
+      canonicalLenses,
+      'the byte-identical lenses.md must survive when SKILL.md was modified (all-or-nothing per skill)',
+    );
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'the untouched workflow skill is still removed');
+  });
+
+  test('setupHost honours the skillsDir override as the skills root for every canonical skill copy', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const skillsDir = join(base, 'elsewhere');
     writeFileSync(config, '{"mcp":{}}\n');
     const result = await setupHost('opencode', {
       projectPath: project,
@@ -383,12 +431,15 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
       dryRun: false,
     });
     assert.equal(result.host, 'opencode');
-    const copied = readFileSync(join(skillsDir, 'SKILL.md'));
+    const copied = readFileSync(join(skillsDir, 'workflow', 'SKILL.md'));
     const canonical = readFileSync(join(root, 'skills', 'workflow', 'SKILL.md'));
     assert.ok(copied.equals(canonical), 'skillsDir override copy must match the canonical skill bytes');
+    const copiedReview = readFileSync(join(skillsDir, 'review', 'SKILL.md'));
+    const canonicalReview = readFileSync(join(root, 'skills', 'review', 'SKILL.md'));
+    assert.ok(copiedReview.equals(canonicalReview), 'skillsDir override must also copy the review skill under the same root');
     assert.deepEqual(
       [...(result.workflowSkillPaths ?? [])].sort(),
-      [join(skillsDir, 'SKILL.md'), join(skillsDir, 'references', 'transitions.md')].sort(),
+      [join(skillsDir, 'workflow', 'SKILL.md'), join(skillsDir, 'workflow', 'references', 'transitions.md')].sort(),
     );
   });
 });

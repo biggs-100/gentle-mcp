@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 
+import type { Review } from './review.js';
 import type { Task } from './task.js';
 
 export type HostKind = 'claude' | 'opencode';
@@ -16,10 +17,19 @@ export interface ProjectState {
   readonly createdAt: string;
   readonly setups: { readonly claude?: HostSetupRecord; readonly opencode?: HostSetupRecord };
   readonly tasks: readonly Task[];
+  readonly reviews: readonly Review[];
 }
 
 function cloneTasks(tasks: readonly Task[]): Task[] {
   return tasks.map((task) => ({ ...task, evidence: task.evidence.map((item) => ({ ...item })) }));
+}
+
+function cloneReviews(reviews: readonly Review[]): Review[] {
+  return reviews.map((review) => ({
+    ...review,
+    filesChanged: [...review.filesChanged],
+    findings: review.findings.map((finding) => ({ ...finding })),
+  }));
 }
 
 export function initialState(rootPath: string, createdAt: string): ProjectState {
@@ -29,6 +39,7 @@ export function initialState(rootPath: string, createdAt: string): ProjectState 
     createdAt,
     setups: {},
     tasks: [],
+    reviews: [],
   };
 }
 
@@ -37,18 +48,41 @@ export function withSetup(state: ProjectState, host: HostKind, record: HostSetup
     ...state,
     project: { ...state.project },
     setups: { ...state.setups, [host]: { ...record } },
-    tasks: cloneTasks(state.tasks ?? []),
+    tasks: cloneTasks(state.tasks),
+    reviews: cloneReviews(state.reviews),
   };
 }
 
 export function withoutSetup(state: ProjectState, host: HostKind): ProjectState {
   const setups = { ...state.setups };
   delete setups[host];
-  return { ...state, project: { ...state.project }, setups, tasks: cloneTasks(state.tasks ?? []) };
+  return {
+    ...state,
+    project: { ...state.project },
+    setups,
+    tasks: cloneTasks(state.tasks),
+    reviews: cloneReviews(state.reviews),
+  };
 }
 
 export function withTasks(state: ProjectState, tasks: readonly Task[]): ProjectState {
-  return { ...state, project: { ...state.project }, setups: { ...state.setups }, tasks: cloneTasks(tasks) };
+  return {
+    ...state,
+    project: { ...state.project },
+    setups: { ...state.setups },
+    tasks: cloneTasks(tasks),
+    reviews: cloneReviews(state.reviews),
+  };
+}
+
+export function withReviews(state: ProjectState, reviews: readonly Review[]): ProjectState {
+  return {
+    ...state,
+    project: { ...state.project },
+    setups: { ...state.setups },
+    tasks: cloneTasks(state.tasks),
+    reviews: cloneReviews(reviews),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -113,6 +147,104 @@ function parseTasks(value: unknown): Task[] {
   });
 }
 
+const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience']);
+const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
+const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'acknowledged']);
+const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
+
+/**
+ * Validate persisted review entries. The narrow checks are duplicated here
+ * exactly like parseTasks — including finding-field rules (message length,
+ * path and line) and the sha256 digest check, not field presence alone —
+ * because the tests import this module as .ts, where a runtime sibling
+ * import of `./review.js` cannot resolve; review.ts exports the same narrow
+ * rules as validateReviewShape for compiled callers, and tests pin both
+ * sides so they cannot drift apart silently. A state file written before
+ * reviews existed has no `reviews` key at all and loads as an empty list
+ * (additive, no version bump), exactly like `tasks`.
+ */
+function parseReviews(value: unknown): Review[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw invalid('reviews must be an array');
+  return value.map((entry, index) => {
+    const at = `reviews[${index}]`;
+    if (!isRecord(entry)) throw invalid(`${at} must be an object`);
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) throw invalid(`${at}.id must be a non-empty string`);
+    if (entry.taskId !== undefined && (typeof entry.taskId !== 'string' || entry.taskId.trim().length === 0)) {
+      throw invalid(`${at}.taskId must be a non-empty string`);
+    }
+    if (typeof entry.baseRef !== 'string' || (entry.baseRef.trim().length === 0 && entry.baseRef !== '')) throw invalid(`${at}.baseRef must be a string`);
+    if (typeof entry.diffSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.diffSha256)) {
+      throw invalid(`${at}.diffSha256 must be a 64-character hex digest`);
+    }
+    if (!Array.isArray(entry.filesChanged) || entry.filesChanged.some((file) => typeof file !== 'string')) {
+      throw invalid(`${at}.filesChanged must be an array of strings`);
+    }
+    if (typeof entry.status !== 'string' || !REVIEW_STATUSES.has(entry.status)) throw invalid(`${at}.status is invalid`);
+    if (entry.verdict !== undefined && (typeof entry.verdict !== 'string' || !REVIEW_VERDICTS.has(entry.verdict))) {
+      throw invalid(`${at}.verdict is invalid`);
+    }
+    if (typeof entry.createdAt !== 'string' || entry.createdAt.length === 0) throw invalid(`${at}.createdAt must be a non-empty string`);
+    if (typeof entry.updatedAt !== 'string' || entry.updatedAt.length === 0) throw invalid(`${at}.updatedAt must be a non-empty string`);
+    if (entry.acknowledgedAt !== undefined && typeof entry.acknowledgedAt !== 'string') throw invalid(`${at}.acknowledgedAt must be a string`);
+    if (entry.ackBy !== undefined && (typeof entry.ackBy !== 'string' || entry.ackBy.length > 200)) {
+      throw invalid(`${at}.ackBy must be a string of at most 200 characters`);
+    }
+    if ((entry.status === 'verdict_ready' || entry.status === 'acknowledged') && entry.verdict === undefined) {
+      throw invalid(`${at}.verdict is required once a review is sealed`);
+    }
+    if (entry.status === 'acknowledged' && typeof entry.acknowledgedAt !== 'string') {
+      throw invalid(`${at}.acknowledgedAt is required once a review is acknowledged`);
+    }
+    if (!Array.isArray(entry.findings)) throw invalid(`${at}.findings must be an array`);
+    const findings = entry.findings.map((item, itemIndex) => {
+      const itemAt = `${at}.findings[${itemIndex}]`;
+      if (!isRecord(item)) throw invalid(`${itemAt} must be an object`);
+      if (typeof item.lens !== 'string' || !REVIEW_LENSES.has(item.lens)) throw invalid(`${itemAt}.lens is invalid`);
+      if (typeof item.severity !== 'string' || !FINDING_SEVERITIES.has(item.severity)) throw invalid(`${itemAt}.severity is invalid`);
+      if (typeof item.message !== 'string' || item.message.trim().length < 1 || item.message.trim().length > 2000) {
+        throw invalid(`${itemAt}.message must be a string of 1..2000 trimmed characters`);
+      }
+      if (
+        item.path !== undefined &&
+        (typeof item.path !== 'string' ||
+          item.path.trim().length === 0 ||
+          item.path.startsWith('/') ||
+          item.path.includes('\\') ||
+          item.path.split('/').includes('..'))
+      ) {
+        throw invalid(`${itemAt}.path must be a relative path with no leading /, no backslash and no .. segments`);
+      }
+      if (item.line !== undefined && (typeof item.line !== 'number' || !Number.isInteger(item.line) || item.line < 1)) {
+        throw invalid(`${itemAt}.line must be an integer >= 1`);
+      }
+      if (typeof item.recordedAt !== 'string' || item.recordedAt.length === 0) throw invalid(`${itemAt}.recordedAt must be a non-empty string`);
+      return {
+        lens: item.lens as Review['findings'][number]['lens'],
+        severity: item.severity as Review['findings'][number]['severity'],
+        ...(item.path !== undefined ? { path: item.path as string } : {}),
+        ...(item.line !== undefined ? { line: item.line as number } : {}),
+        message: item.message,
+        recordedAt: item.recordedAt,
+      };
+    });
+    return {
+      id: entry.id,
+      ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
+      baseRef: entry.baseRef,
+      diffSha256: entry.diffSha256,
+      filesChanged: [...(entry.filesChanged as string[])],
+      findings,
+      status: entry.status as Review['status'],
+      ...(entry.verdict !== undefined ? { verdict: entry.verdict as Review['verdict'] } : {}),
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+      ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),
+      ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+    };
+  });
+}
+
 function parseRecord(value: unknown, host: string): HostSetupRecord {
   if (!isRecord(value)) throw invalid(`setups.${host} must be an object`);
   const { configPath, entrypoint, registeredAt } = value;
@@ -140,5 +272,6 @@ export function parseProjectState(value: unknown): ProjectState {
     createdAt: value.createdAt,
     setups,
     tasks: parseTasks(value.tasks),
+    reviews: parseReviews(value.reviews),
   };
 }
