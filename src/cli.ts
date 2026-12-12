@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
-import { setupHost, uninstallHost, type SetupHost, type SetupOptions } from './server/setup.js';
+import { resolveOnPath, setupHost, uninstallHost, type SetupHost, type SetupOptions } from './server/setup.js';
 import { buildContext, defaultCatalogLoader } from './server/skills.js';
 
 interface Flags {
@@ -12,12 +12,72 @@ interface Flags {
   pluginsDir?: string;
   entrypoint?: string;
   maxTasks?: string;
+  engramBin?: string;
+  registerEngram: boolean;
   json: boolean;
   dryRun: boolean;
 }
 
+/**
+ * Tokenize a command template (`--engram-bin`) respecting single/double
+ * quotes and backslash escapes, enough for paths with spaces. A backslash
+ * escapes only `\\`, `\"`, `\'` and (outside quotes) a space — other
+ * backslashes stay literal so Windows paths survive untouched.
+ */
+function parseCommandTemplate(template: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let quote: string | null = null;
+  let started = false;
+  const push = () => {
+    if (started) tokens.push(current);
+    current = '';
+    started = false;
+  };
+  for (let i = 0; i < template.length; i++) {
+    const ch = template[i];
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < template.length && (template[i + 1] === quote || template[i + 1] === '\\')) {
+        current += template[++i];
+        started = true;
+      } else if (ch === quote) {
+        quote = null;
+        started = true;
+      } else {
+        current += ch;
+        started = true;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (ch === ' ' || ch === '\t') {
+      push();
+    } else if (ch === '\\' && i + 1 < template.length && (template[i + 1] === ' ' || template[i + 1] === '\\' || template[i + 1] === '"' || template[i + 1] === "'")) {
+      current += template[++i];
+      started = true;
+    } else {
+      current += ch;
+      started = true;
+    }
+  }
+  if (quote !== null) throw new Error('invalid --engram-bin template: unterminated quote');
+  push();
+  return tokens;
+}
+
+/** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
+function defaultEngramCommand(): string[] {
+  const resolved = resolveOnPath('engram');
+  if (resolved === null) {
+    throw new Error('engram binary not found on PATH; install Engram or pass --engram-bin');
+  }
+  return [resolved, 'mcp'];
+}
+
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false, json: false };
+  const flags: Flags = { dryRun: false, json: false, registerEngram: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -48,13 +108,19 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
       case '--max-tasks':
         flags.maxTasks = value();
         break;
+      case '--register-engram':
+        flags.registerEngram = true;
+        break;
+      case '--engram-bin':
+        flags.engramBin = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -77,6 +143,16 @@ async function main(): Promise<void> {
 
   if (command === 'setup' || command === 'uninstall') {
     const kind = requireHost(host);
+    if (command === 'setup') {
+      // --engram-bin implies registration. Resolution/parsing happens here,
+      // before setupHost touches anything, so a missing binary fails clean.
+      const registerEngram = flags.registerEngram || flags.engramBin !== undefined;
+      if (registerEngram) {
+        opts.registerEngram = true;
+        opts.engramCommand = flags.engramBin !== undefined ? parseCommandTemplate(flags.engramBin) : defaultEngramCommand();
+        if (opts.engramCommand.length === 0) throw new Error('invalid --engram-bin template: empty command');
+      }
+    }
     const result = command === 'setup' ? await setupHost(kind, opts) : await uninstallHost(kind, opts);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;

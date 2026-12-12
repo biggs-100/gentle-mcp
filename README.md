@@ -3,8 +3,10 @@
 An engineering environment — memory, workflow, and evidence — built MCP-first
 for Claude Code and OpenCode from day one.
 
-This repository currently holds **Slice 4**: the registration/setup core,
-the workflow surface, skills served over MCP, and lite review. The MCP
+This repository holds **v1.0.0 (Slice 5)**: the registration/setup core,
+the workflow surface, skills served over MCP, lite review, Engram
+registration, offline skill-triggering evals, and npm/marketplace
+distribution. The MCP
 server exposes `health`, `project_init`, `setup_status`, the
 evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 `task_transition`, `task_attach_evidence`), the lite review tools
@@ -16,24 +18,30 @@ evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 per-project state — including workflow tasks and reviews — in
 `.gentle-mcp/state.json` (see `docs/decisions/0002-json-state-store.md`,
 `docs/decisions/0003-workflow-tasks.md`,
-`docs/decisions/0004-skills-over-mcp.md`, and
-`docs/decisions/0005-lite-review.md`). A CLI (`dist/cli.js`) registers
+`docs/decisions/0004-skills-over-mcp.md`,
+`docs/decisions/0005-lite-review.md`, and
+`docs/decisions/0006-engram-and-distribution.md`). A CLI (`dist/cli.js`) registers
 or removes gentle-mcp in a host's user config idempotently, prints project
 context (`context`), and `setup opencode` also installs every canonical
-skill (workflow and review). Memory is built on top of this setup core in
-later slices.
+skill (workflow and review). `setup --register-engram` additionally
+registers the separately installed Engram MCP server — the memory provider
+(`mem_save`/`mem_search`) — in the same single-backup transaction.
 
 ## Prerequisites
 
 - Node.js >= 22.18.0 (developed and verified on Node 24; the `.ts` test files rely on Node's default type stripping, stable from 22.18)
 - npm
+- Engram (only for `--register-engram`): the `engram` binary on PATH (its MCP entry is `engram mcp`), or pass `--engram-bin` with a full command template. Tests never use the real binary — they pass a fake through `--engram-bin`.
 
 ## Build and test
 
 ```sh
 npm install
 npm run build   # tsc: src/** -> dist/ (entrypoint: dist/index.js)
-npm test        # build + full suite (domain, purity guard, stdio subprocess, both host envelopes)
+npm run build:plugin   # esbuild: src/index.ts -> plugins/claude-code/server-bundle.mjs (committed marketplace bundle)
+npm test        # build + full suite (domain, purity guard, stdio subprocess, both host envelopes, engram setup, eval gate, pack/marketplace)
+npm run eval:skills   # offline skill-triggering proxy over evals/skill-triggering.json (not a live-model eval)
+npm pack --dry-run    # preview the published file list (dist, plugins, skills, README, LICENSE)
 ```
 
 ## The server
@@ -150,8 +158,11 @@ canonical skill generically), served live over MCP, and installed by
 The plugin envelope lives in `plugins/claude-code/`:
 
 - `.claude-plugin/plugin.json` — plugin manifest (`gentle-mcp`).
-- `.mcp.json` — registers the server as `node ${CLAUDE_PLUGIN_ROOT}/../../dist/index.js`
-  (the plugin sits inside this repo, so the built entrypoint is two levels up).
+- `.mcp.json` — registers the server as `node ${CLAUDE_PLUGIN_ROOT}/server-bundle.mjs`,
+  a committed, self-contained esbuild bundle of `src/index.ts` (regenerate with
+  `npm run build:plugin`; a freshness test pins it byte-for-byte against a rebuild).
+  A marketplace clone has no `dist/` build step, so the bundle — not the gitignored
+  `dist/index.js` — is what the plugin launches.
 - `hooks/hooks.json` + `hooks/session-start.mjs` — a Node SessionStart hook
   (no bash/jq) emitting `additionalContext` that names gentle-mcp and `health`,
   plus the project's `context` text (open tasks, served skills) obtained from
@@ -161,7 +172,11 @@ The plugin envelope lives in `plugins/claude-code/`:
 - `skills/workflow/` and `skills/review/` — byte-identical copies of the
   canonical skills.
 
-Build first (`npm run build`), then install `plugins/claude-code/` as a
+The committed bundle means a marketplace clone works without a build step for
+the MCP server itself. The dynamic SessionStart context is the exception: it
+needs a repo checkout build (`npm run build`, so `dist/cli.js` exists) and
+otherwise falls back to the static notice. From a checkout, build first
+(`npm run build`), then install `plugins/claude-code/` as a
 Claude Code plugin (e.g. via `--plugin-dir` for a local smoke test).
 **Limitation:** loading the Claude plugin package itself is manual - install
 this repository as a Claude Code plugin/marketplace plugin; there is no
@@ -197,6 +212,7 @@ After `npm run build`, `node dist/cli.js` manages the registration:
 
 ```sh
 node dist/cli.js setup claude      # merge our MCP entry into the Claude user config
+node dist/cli.js setup claude --register-engram   # same, plus register Engram for memory
 node dist/cli.js setup opencode    # merge into the OpenCode config + copy the plugin
 node dist/cli.js uninstall claude  # remove only our entry
 node dist/cli.js uninstall opencode
@@ -207,7 +223,12 @@ node dist/cli.js context --json    # same, as structured JSON; --max-tasks N cap
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
 `--plugins-dir DIR`, `--entrypoint FILE` (default: this build's
-`dist/index.js`), `--dry-run`. The defaults are `~/.claude.json` (or
+`dist/index.js`), `--dry-run`, `--register-engram`, and
+`--engram-bin "<command template>"` (e.g. `node "/abs/fake.mjs" mcp`;
+implies `--register-engram`). With `--register-engram` and no template,
+`engram` is resolved on PATH and recorded as `[resolvedPath, "mcp"]`; if it
+cannot be resolved, setup fails before any write with `gentle-mcp: engram
+binary not found on PATH; install Engram or pass --engram-bin`. The defaults are `~/.claude.json` (or
 `$CLAUDE_CONFIG_PATH`) for Claude and `~/.config/opencode/opencode.json` (or
 `$OPENCODE_CONFIG`) plus `~/.config/opencode/plugins` for OpenCode.
 
@@ -243,8 +264,62 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 - **Uninstall** removes only our config entry and our host record from state
   (never creates state); uninstalling an absent registration is a no-op
   success.
+- **Engram registration (`--register-engram`).** Both entries merge into one
+  plan — one backup, one atomic write. After gentle-mcp verifies, Engram is
+  spawned over stdio and must answer `initialize` and list `mem_save`; any
+  failure restores the original config bytes. Only then is
+  `setups.<host>.engram` recorded in state. An unresolvable binary fails
+  before any backup/write/state. `uninstall` removes the `engram` entry
+  only when state recorded it for that host; a hand-added entry survives.
 - **`--dry-run`** reports what would change and writes nothing: no config
-  change, no backup, no plugin copy, no skill copy, no state.
+  change, no backup, no plugin copy, no skill copy, no state (with
+  `--register-engram` it plans both entries).
+
+## Distribution
+
+**Build from this repo (today).** Clone, `npm install && npm run build`,
+then either `node dist/cli.js setup claude|opencode` (optionally
+`--register-engram`) or load the host plugin from the checkout (Claude Code
+plugin at `plugins/claude-code/`, OpenCode plugin at
+`plugins/opencode/gentle-mcp.ts`).
+
+**Claude Code marketplace.** The repo root carries
+`.claude-plugin/marketplace.json` publishing `./plugins/claude-code` as
+`gentle-mcp@1.0.0`:
+
+```sh
+claude plugin marketplace add /path/to/gentle-mcp   # or this repo's git origin
+claude plugin install gentle-mcp@gentle-mcp
+```
+
+The plugin bundle (`plugins/claude-code/server-bundle.mjs`) is committed, so
+the marketplace install starts the MCP server with no build step. Only the
+dynamic SessionStart context needs a repo checkout build (`npm run build`);
+without one the hook still exits 0 with the static notice. Regenerate the
+bundle after touching `src/` with `npm run build:plugin` — a freshness test
+in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
+
+**npm (post-publish).** v1.0.0 is shaped for publishing (`bin`:
+`gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`, `skills`,
+`README.md`, `LICENSE`) but has not been published yet. Once it is,
+`npx gentle-mcp setup claude --register-engram` (or `setup opencode`)
+registers both servers without a checkout. Do not treat that command as
+available before the publish actually happens.
+
+## Done-when completeness matrix
+
+Brief criteria (`brief.md` → "Done when": v1 usable on both hosts) mapped to
+where each is satisfied and how it is proven:
+
+| Criterion | Satisfied by | Proven by |
+| --- | --- | --- |
+| Setup works on Claude Code and OpenCode | `setup`/`uninstall` CLI, host plugin envelopes | `tests/setup/cli.test.ts`, `tests/mcp/server.test.ts` |
+| Memory via registered Engram | `setup --register-engram` (single transaction, `mem_save` verified, recorded in state) | Fake-Engram CLI tests in `tests/setup/cli.test.ts`; state tests in `tests/domain/project-state.test.ts` |
+| Workflow tasks with verifiable evidence | `task_*` tools, evidence gate, `workflow` skill | `tests/domain/task.test.ts`, stdio flow in `tests/mcp/server.test.ts` |
+| Server-side lite review | `review_*` tools, four lenses, deterministic verdict, `review` skill | `tests/domain/review.test.ts`, stdio flow in `tests/mcp/server.test.ts` |
+| MCP-served skills | `skills_list`/`skills_get`/`context_get`, SEP-2640 protocol surface, `skill://` resources | `tests/domain/skill-registry.test.ts`, `tests/mcp/server.test.ts` |
+| Green skill-triggering evals | `evals/skill-triggering.json` + pure matcher + `npm run eval:skills` (offline proxy, not a live-model eval) | `tests/domain/skill-triggering.test.ts` (inside `npm test`), `npm run eval:skills` exit 0 |
+| Real-host smoke (plugins loaded in a genuine Claude Code / OpenCode session, `health` called there) | **Remaining manual gate — not claimed done** | Human run only (`docs/birth-decisions.md`, decision 8); listed under Honest limitations |
 
 ## Honest limitations
 
@@ -253,9 +328,10 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   and driving the OpenCode transform), but nobody has yet loaded the plugins
   in a genuine Claude Code / OpenCode session and called `health` there.
   That is a named human gate (`docs/birth-decisions.md`, decision 8).
-- Memory features do not exist yet - they are deliberately not stubbed,
-  faked, or silently degraded. Workflow tasks with evidence gating now
-  exist (above); memory builds on this setup core in a later slice.
+- gentle-mcp stores no memory of its own and does not stub or fake any:
+  memory is the separately registered Engram MCP (`mem_save`/`mem_search`),
+  present only when `setup --register-engram` registered it (see ADR 0006).
+  Without that flag there are no memory tools, by design.
 - The Claude plugin package load is manual/marketplace from this repo (see
   the Claude Code section); `setup claude` registers only the MCP server in
   the user config and does not install the plugin or its SessionStart hook.
@@ -288,3 +364,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   capture, four lenses, a deterministic verdict and acknowledgement — a
   server-enforced state machine only, with no freeze/authority/burn
   guarantees — plus the generalized setup skill copy.
+- `docs/decisions/0006-engram-and-distribution.md` - ADR: Engram registered
+  by setup in one verified transaction, offline skill-triggering evals
+  (an honestly labeled proxy, not a live-model eval), and npm/marketplace
+  distribution v1.

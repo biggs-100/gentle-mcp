@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { setupHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { initialState, withTasks } from '../../src/domain/project-state.ts';
+import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
 import { createTask } from '../../src/domain/task.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -441,5 +442,235 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
       [...(result.workflowSkillPaths ?? [])].sort(),
       [join(skillsDir, 'workflow', 'SKILL.md'), join(skillsDir, 'workflow', 'references', 'transitions.md')].sort(),
     );
+  });
+});
+
+describe('generic setup-plan merge/remove (engram-ready, gentle-mcp wrappers stay green above)', () => {
+  test('mergeServerEntry for claude preserves others, never mutates input, and is idempotent', () => {
+    const input = { theme: 'dark', mcpServers: { other: { command: 'other', args: [] }, 'gentle-mcp': { command: 'node' } } };
+    const before = JSON.stringify(input);
+    const entry = { type: 'stdio', command: 'engram', args: ['mcp'] };
+    const { config, changed } = mergeServerEntry(input, 'claude', 'engram', entry);
+    assert.equal(changed, true);
+    assert.equal(JSON.stringify(input), before);
+    assert.deepEqual((config.mcpServers as any).other, { command: 'other', args: [] });
+    assert.deepEqual((config.mcpServers as any)['gentle-mcp'], { command: 'node' });
+    assert.deepEqual((config.mcpServers as any).engram, entry);
+    const again = mergeServerEntry(config, 'claude', 'engram', entry);
+    assert.equal(again.changed, false);
+    assert.deepEqual(again.config, config);
+  });
+
+  test('mergeServerEntry for opencode preserves others and removeServerEntry deletes only the named key', () => {
+    const input = { mcp: { other: { type: 'local', command: ['x'], enabled: true } } };
+    const entry = { type: 'local', command: ['engram', 'mcp'], enabled: true };
+    const merged = mergeServerEntry(input, 'opencode', 'engram', entry);
+    assert.equal(merged.changed, true);
+    assert.deepEqual((merged.config.mcp as any).engram, entry);
+    assert.equal(mergeServerEntry(merged.config, 'opencode', 'engram', entry).changed, false);
+    const removed = removeServerEntry(merged.config, 'opencode', 'engram');
+    assert.equal(removed.changed, true);
+    assert.equal((removed.config.mcp as any).engram, undefined);
+    assert.deepEqual((removed.config.mcp as any).other, { type: 'local', command: ['x'], enabled: true });
+    assert.equal(removeServerEntry(removed.config, 'opencode', 'engram').changed, false);
+    const claudeRemoved = removeServerEntry({ mcpServers: { engram: entry, keep: { command: 'k' } } }, 'claude', 'engram');
+    assert.equal(claudeRemoved.changed, true);
+    assert.deepEqual((claudeRemoved.config.mcpServers as any).keep, { command: 'k' });
+  });
+});
+
+// Fake Engram MCP server over stdio: initialize (+ optional failure) and
+// tools/list containing mem_save. Lives in a directory with a space so the
+// --engram-bin template quoting is exercised.
+function writeFakeEngram(base: string, opts: { failInitialize?: boolean } = {}): string {
+  const dir = join(base, 'fake engram dir');
+  mkdirSync(dir, { recursive: true });
+  const fakePath = join(dir, opts.failInitialize ? 'fake-engram-fail.mjs' : 'fake-engram.mjs');
+  const initReply = opts.failInitialize
+    ? 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,error:{code:-32000,message:"fake engram initialize failed"}})+"\\n")'
+    : 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{protocolVersion:"2025-06-18",capabilities:{tools:{}},serverInfo:{name:"fake-engram",version:"0.0.0"}}})+"\\n")';
+  writeFileSync(fakePath, [
+    'let buffer = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", (chunk) => {',
+    '  buffer += chunk;',
+    '  let nl = buffer.indexOf("\\n");',
+    '  while (nl >= 0) {',
+    '    const line = buffer.slice(0, nl).trim(); buffer = buffer.slice(nl + 1);',
+    '    if (line) { try { handle(JSON.parse(line)); } catch {} }',
+    '    nl = buffer.indexOf("\\n");',
+    '  }',
+    '});',
+    'function handle(msg) {',
+    '  if (msg.method === "initialize") { ' + initReply + ' }',
+    '  else if (msg.method === "tools/list") { process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{tools:[{name:"mem_save"},{name:"mem_search"}]}})+"\\n"); }',
+    '  else if (msg.method === "tools/call") { process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{content:[{type:"text",text:"{}"}]}})+"\\n"); }',
+    '}',
+    '',
+  ].join('\n'));
+  return fakePath;
+}
+
+const engramTemplate = (fakePath: string) => `"${process.execPath}" "${fakePath}" mcp`;
+
+describe('CLI setup --register-engram (fake Engram through --engram-bin)', () => {
+  test('setup claude --register-engram writes both entries in one backup transaction, idempotent on rerun', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'other', args: [] } } }, null, 2) + '\n');
+    const args = ['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)];
+
+    const first = runCli(args);
+    assert.equal(first.status, 0, first.stderr);
+    const parsed = readJson(config);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other', args: [] });
+    assert.equal(parsed.mcpServers['gentle-mcp'].type, 'stdio');
+    assert.deepEqual(parsed.mcpServers.engram, { type: 'stdio', command: process.execPath, args: [fakePath, 'mcp'] });
+    assert.equal(backupsFor(config).length, 1, 'both entries must land under a single backup');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.claude.engram.command, [process.execPath, fakePath, 'mcp']);
+    assert.equal(typeof state.setups.claude.engram.registeredAt, 'string');
+
+    const bytesAfterFirst = readFileSync(config);
+    const second = runCli(args);
+    assert.equal(second.status, 0, second.stderr);
+    assert.ok(readFileSync(config).equals(bytesAfterFirst), 'second engram setup must not rewrite identical config');
+    assert.equal(backupsFor(config).length, 1, 'second engram setup must not create another backup');
+  });
+
+  test('setup opencode --register-engram writes the local engram entry alongside gentle-mcp', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'opencode.json');
+    writeFileSync(config, JSON.stringify({ mcp: { other: { type: 'local', command: ['other'], enabled: true } } }, null, 2) + '\n');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'), '--register-engram', '--engram-bin', engramTemplate(fakePath)]);
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = readJson(config);
+    assert.deepEqual(parsed.mcp.engram, { type: 'local', command: [process.execPath, fakePath, 'mcp'], enabled: true });
+    assert.equal(parsed.mcp['gentle-mcp'].type, 'local');
+    assert.equal(backupsFor(config).length, 1);
+  });
+
+  test('uninstall removes the engram entry only when state recorded it for that host', () => {
+    // Recorded: setup registered engram, uninstall removes both entries.
+    const a = sandbox();
+    const fakePath = writeFakeEngram(a.base);
+    const configA = join(a.base, 'claude.json');
+    writeFileSync(configA, '{"mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', a.project, '--config', configA, '--register-engram', '--engram-bin', engramTemplate(fakePath)]).status, 0);
+    const unA = runCli(['uninstall', 'claude', '--project', a.project, '--config', configA]);
+    assert.equal(unA.status, 0, unA.stderr);
+    const parsedA = readJson(configA);
+    assert.equal(parsedA.mcpServers.engram, undefined, 'recorded engram entry must be removed on uninstall');
+    assert.equal(parsedA.mcpServers['gentle-mcp'], undefined);
+    assert.equal(JSON.parse(unA.stdout).engramRemoved, true, 'a recorded engram entry deleted by this uninstall must report engramRemoved=true');
+    assert.equal(readJson(join(a.project, '.gentle-mcp', 'state.json')).setups.claude, undefined);
+
+    // Not recorded: a hand-added engram entry survives uninstall untouched.
+    const b = sandbox();
+    const configB = join(b.base, 'claude.json');
+    writeFileSync(configB, '{"mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', b.project, '--config', configB]).status, 0);
+    const withManual = readJson(configB);
+    withManual.mcpServers.engram = { type: 'stdio', command: 'someone-elses-engram', args: ['mcp'] };
+    writeFileSync(configB, JSON.stringify(withManual, null, 2) + '\n');
+    assert.equal(runCli(['uninstall', 'claude', '--project', b.project, '--config', configB]).status, 0);
+    const parsedB = readJson(configB);
+    assert.deepEqual(parsedB.mcpServers.engram, { type: 'stdio', command: 'someone-elses-engram', args: ['mcp'] }, 'unrecorded engram entry must survive uninstall');
+    assert.equal(parsedB.mcpServers['gentle-mcp'], undefined);
+  });
+
+  test('uninstall reports engramRemoved=false when a hand-added engram entry survives (no state record)', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', project, '--config', config]).status, 0);
+    const withManual = readJson(config);
+    withManual.mcpServers.engram = { type: 'stdio', command: 'someone-elses-engram', args: ['mcp'] };
+    writeFileSync(config, JSON.stringify(withManual, null, 2) + '\n');
+    const res = runCli(['uninstall', 'claude', '--project', project, '--config', config]);
+    assert.equal(res.status, 0, res.stderr);
+    const result = JSON.parse(res.stdout);
+    assert.equal(result.engramRemoved, false, 'engramRemoved must stay false when the surviving entry was never recorded as ours');
+    assert.deepEqual(readJson(config).mcpServers.engram, { type: 'stdio', command: 'someone-elses-engram', args: ['mcp'] });
+  });
+
+  test('dry-run uninstall reports engramRemoved=false and removes nothing, even for a recorded engram entry', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)]).status, 0);
+    const before = readFileSync(config, 'utf8');
+    const res = runCli(['uninstall', 'claude', '--project', project, '--config', config, '--dry-run']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).engramRemoved, false, 'dry-run deletes nothing, so engramRemoved must be false');
+    assert.equal(readFileSync(config, 'utf8'), before, 'dry-run uninstall must not rewrite the config');
+    assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram, 'dry-run uninstall must keep the engram record');
+  });
+
+  test('plain re-setup without --register-engram preserves the recorded engram ownership, and uninstall then removes both entries', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)]).status, 0);
+    const recorded = readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram;
+    assert.deepEqual(recorded.command, [process.execPath, fakePath, 'mcp']);
+
+    const plain = runCli(['setup', 'claude', '--project', project, '--config', config]);
+    assert.equal(plain.status, 0, plain.stderr);
+    const afterPlain = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(afterPlain.setups.claude.engram, recorded, 'plain setup must neither register nor unregister Engram: the recorded ownership survives');
+    assert.deepEqual(readJson(config).mcpServers.engram, { type: 'stdio', command: process.execPath, args: [fakePath, 'mcp'] }, 'plain setup must leave the config engram entry in place');
+
+    const un = runCli(['uninstall', 'claude', '--project', project, '--config', config]);
+    assert.equal(un.status, 0, un.stderr);
+    assert.equal(JSON.parse(un.stdout).engramRemoved, true);
+    const parsed = readJson(config);
+    assert.equal(parsed.mcpServers.engram, undefined, 'uninstall after plain re-setup must still remove the recorded engram entry');
+    assert.equal(parsed.mcpServers['gentle-mcp'], undefined);
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude, undefined);
+  });
+
+  test('a fake engram failing initialize rolls the config bytes back and records nothing', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base, { failInitialize: true });
+    const config = join(base, 'claude.json');
+    const original = JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'other' } } }, null, 2) + '\n';
+    writeFileSync(config, original);
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /^gentle-mcp: /m);
+    assert.equal(readFileSync(config, 'utf8'), original, 'failed engram verification must restore the original config bytes');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'no state may be recorded after engram verify failure');
+  });
+
+  test('an unresolvable --engram-bin errors BEFORE any write: config untouched, no backup, no state', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const original = JSON.stringify({ mcpServers: { other: { command: 'other' } } }, null, 2) + '\n';
+    writeFileSync(config, original);
+    const bogus = join(base, 'no-such-dir', 'no-such-engram.exe');
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', `"${bogus}" mcp`]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /engram binary not found/);
+    assert.equal(readFileSync(config, 'utf8'), original);
+    assert.equal(backupsFor(config).length, 0, 'unresolvable engram must fail before the backup is taken');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('dry-run with --register-engram plans both entries and writes nothing', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'claude.json');
+    const original = '{"mcpServers":{}}\n';
+    writeFileSync(config, original);
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath), '--dry-run']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(config, 'utf8'), original);
+    assert.equal(backupsFor(config).length, 0);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
   });
 });

@@ -5,10 +5,16 @@ import type { Task } from './task.js';
 
 export type HostKind = 'claude' | 'opencode';
 
+export interface EngramSetupRecord {
+  readonly command: string[];
+  readonly registeredAt: string;
+}
+
 export interface HostSetupRecord {
   readonly configPath: string;
   readonly entrypoint: string;
   readonly registeredAt: string;
+  readonly engram?: EngramSetupRecord;
 }
 
 export interface ProjectState {
@@ -43,11 +49,25 @@ export function initialState(rootPath: string, createdAt: string): ProjectState 
   };
 }
 
+function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
+  return {
+    ...record,
+    ...(record.engram !== undefined
+      ? { engram: { command: [...record.engram.command], registeredAt: record.engram.registeredAt } }
+      : {}),
+  };
+}
+
 export function withSetup(state: ProjectState, host: HostKind, record: HostSetupRecord): ProjectState {
+  // A setup that does not specify an engram record neither registers nor
+  // unregisters Engram: an existing host engram record (and the ownership it
+  // proves) survives the plain re-setup untouched. Only uninstall clears it.
+  const existingEngram = state.setups[host]?.engram;
+  const merged = record.engram === undefined && existingEngram !== undefined ? { ...record, engram: existingEngram } : record;
   return {
     ...state,
     project: { ...state.project },
-    setups: { ...state.setups, [host]: { ...record } },
+    setups: { ...state.setups, [host]: cloneSetupRecord(merged) },
     tasks: cloneTasks(state.tasks),
     reviews: cloneReviews(state.reviews),
   };
@@ -251,7 +271,24 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
   if (typeof configPath !== 'string' || typeof entrypoint !== 'string' || typeof registeredAt !== 'string') {
     throw invalid(`setups.${host} needs string configPath, entrypoint and registeredAt`);
   }
-  return { configPath, entrypoint, registeredAt };
+  let engram: EngramSetupRecord | undefined;
+  if (value.engram !== undefined) {
+    const at = `setups.${host}.engram`;
+    if (!isRecord(value.engram)) throw invalid(`${at} must be an object`);
+    const { command, registeredAt: engramRegisteredAt } = value.engram;
+    if (
+      !Array.isArray(command) ||
+      command.length === 0 ||
+      command.some((token) => typeof token !== 'string' || token.length === 0)
+    ) {
+      throw invalid(`${at}.command must be a non-empty array of strings`);
+    }
+    if (typeof engramRegisteredAt !== 'string' || engramRegisteredAt.length === 0) {
+      throw invalid(`${at}.registeredAt must be a non-empty string`);
+    }
+    engram = { command: [...command], registeredAt: engramRegisteredAt };
+  }
+  return { configPath, entrypoint, registeredAt, ...(engram !== undefined ? { engram } : {}) };
 }
 
 /** Validate an untrusted parsed value into a ProjectState, or throw. Never repairs silently. */

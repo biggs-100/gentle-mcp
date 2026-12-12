@@ -43,6 +43,34 @@ describe('project state', () => {
     assert.deepEqual(Object.keys(withBoth.setups).sort(), ['claude', 'opencode']);
   });
 
+  test('withSetup records an engram registration and parseProjectState roundtrips it', () => {
+    const engramRecord: HostSetupRecord = {
+      ...RECORD,
+      engram: { command: ['/opt/engram/bin/engram', 'mcp'], registeredAt: '2026-01-03T00:00:00.000Z' },
+    };
+    const after = withSetup(initialState('/work/my-project', CREATED), 'claude', engramRecord);
+    assert.deepEqual(after.setups.claude, engramRecord);
+    assert.deepEqual(parseProjectState(after), after);
+    // Absent engram stays valid (states written before engram registration existed).
+    assert.deepEqual(parseProjectState(withSetup(initialState('/work/p', CREATED), 'claude', RECORD)).setups.claude, RECORD);
+  });
+
+  test('parseProjectState rejects a malformed engram record instead of repairing it', () => {
+    const valid = withSetup(initialState('/work/p', CREATED), 'claude', RECORD);
+    for (const engram of [
+      { command: 'engram mcp', registeredAt: '2026-01-03T00:00:00.000Z' },
+      { command: [], registeredAt: '2026-01-03T00:00:00.000Z' },
+      { command: ['engram', 42], registeredAt: '2026-01-03T00:00:00.000Z' },
+      { command: ['engram', 'mcp'], registeredAt: 42 },
+    ]) {
+      assert.throws(
+        () => parseProjectState({ ...valid, setups: { claude: { ...RECORD, engram } } }),
+        /invalid gentle-mcp state/,
+        `engram ${JSON.stringify(engram)} must reject`,
+      );
+    }
+  });
+
   test('parseProjectState accepts a valid state and rejects wrong shapes loudly', () => {
     const valid = withSetup(initialState('/work/p', CREATED), 'opencode', RECORD);
     assert.deepEqual(parseProjectState(valid), valid);

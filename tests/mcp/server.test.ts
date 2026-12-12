@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,8 +15,8 @@ const readJson = (path: string) => JSON.parse(readFileSync(join(root, path), 'ut
 type RpcResponse = { jsonrpc: string; id?: number; result?: any; error?: any };
 
 // Minimal JSON-RPC client over the real stdio transport of the built entrypoint.
-async function callOverStdio(): Promise<{ initialize: RpcResponse; list: RpcResponse; call: RpcResponse }> {
-  const child = spawn(process.execPath, [join(root, 'dist/index.js')], {
+async function callOverStdio(entrypoint: string = join(root, 'dist/index.js')): Promise<{ initialize: RpcResponse; list: RpcResponse; call: RpcResponse }> {
+  const child = spawn(process.execPath, [entrypoint], {
     cwd: root,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -97,13 +98,48 @@ describe('Claude Code plugin envelope', () => {
     assert.equal(typeof plugin.version, 'string');
   });
 
-  test('.mcp.json registers the server from the plugin root with the built dist entrypoint', () => {
+  test('.mcp.json registers the committed bundle from the plugin root, not the gitignored dist entrypoint', () => {
     const mcp = readJson('plugins/claude-code/.mcp.json');
     const server = mcp.mcpServers?.['gentle-mcp'];
     assert.equal(server?.command, 'node');
     assert.ok(
-      (server?.args ?? []).some((arg: string) => arg.includes('${CLAUDE_PLUGIN_ROOT}') && arg.endsWith('dist/index.js')),
+      (server?.args ?? []).some((arg: string) => arg.includes('${CLAUDE_PLUGIN_ROOT}') && arg.endsWith('server-bundle.mjs')),
       `args: ${JSON.stringify(server?.args)}`,
+    );
+    assert.ok(
+      !(server?.args ?? []).some((arg: string) => arg.includes('dist/')),
+      `marketplace clones have no dist build step, so args must not reference dist/: ${JSON.stringify(server?.args)}`,
+    );
+  });
+
+  test('committed server-bundle.mjs runs the MCP server standalone over stdio', async () => {
+    const bundle = join(root, 'plugins/claude-code/server-bundle.mjs');
+    assert.ok(existsSync(bundle), `committed bundle missing: ${bundle}`);
+    const { initialize, list } = await callOverStdio(bundle);
+    assert.ok(initialize.result, `bundle initialize failed: ${JSON.stringify(initialize)}`);
+    const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
+    for (const required of ['health', 'project_init', 'setup_status', 'skills_list', 'context_get', 'review_start']) {
+      assert.ok(names.includes(required), `bundle tools/list must include ${required}: ${JSON.stringify(names)}`);
+    }
+  });
+
+  test('server-bundle.mjs is byte-identical to a fresh esbuild rebuild with the build:plugin invocation', () => {
+    const committedPath = join(root, 'plugins/claude-code/server-bundle.mjs');
+    assert.ok(existsSync(committedPath), `committed bundle missing: ${committedPath}`);
+    const require = createRequire(import.meta.url);
+    const esbuildBin = join(dirname(require.resolve('esbuild/package.json')), 'bin', 'esbuild');
+    const tempOut = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-bundle-')), 'server-bundle.mjs');
+    const res = spawnSync(
+      process.execPath,
+      [esbuildBin, 'src/index.ts', '--bundle', '--platform=node', '--format=esm', '--minify', `--outfile=${tempOut}`],
+      { cwd: root, encoding: 'utf8', timeout: 120_000 },
+    );
+    assert.equal(res.status, 0, `esbuild rebuild failed: ${res.stderr ?? ''}\n${res.stdout ?? ''}`);
+    const committed = readFileSync(committedPath);
+    const rebuilt = readFileSync(tempOut);
+    assert.ok(
+      committed.equals(rebuilt),
+      `committed bundle (${committed.byteLength} bytes, sha256 ${createHash('sha256').update(committed).digest('hex')}) is stale vs a fresh rebuild (${rebuilt.byteLength} bytes, sha256 ${createHash('sha256').update(rebuilt).digest('hex')}); run npm run build:plugin`,
     );
   });
 
@@ -161,6 +197,8 @@ describe('OpenCode plugin', () => {
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /skills_list/, 'OpenCode instructions must name the skills_list tool');
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /context_get/, 'OpenCode instructions must name the context_get tool');
     assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /review_start/, 'OpenCode instructions must name the review tools before done');
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /Engram/, 'OpenCode instructions must name the separately registered Engram MCP for memory');
+    assert.match(plugin.GENTLE_MCP_INSTRUCTIONS as string, /mem_save/, 'OpenCode instructions must name the Engram mem_save/mem_search tools');
   });
 
   test('config hook with a pre-populated config preserves other servers and replaces only the stale gentle-mcp entry', async () => {
@@ -200,6 +238,52 @@ describe('toolchain floor', () => {
   test('package.json engines require Node >=22.18 so .ts tests run with default type stripping', () => {
     const pkg = readJson('package.json');
     assert.equal((pkg.engines as any)?.node, '>=22.18.0');
+  });
+});
+
+describe('distribution v1', () => {
+  test('.claude-plugin/marketplace.json and the plugin manifest sync name/version with package.json', () => {
+    const pkg = readJson('package.json');
+    assert.equal(pkg.version, '1.0.0');
+    assert.equal(pkg.private, false);
+    const marketplace = readJson('.claude-plugin/marketplace.json') as any;
+    assert.equal(marketplace.name, 'gentle-mcp');
+    assert.equal(typeof marketplace.owner?.name, 'string');
+    const entry = (marketplace.plugins as any[])?.find((p) => p.name === 'gentle-mcp');
+    assert.ok(entry, `marketplace plugins: ${JSON.stringify(marketplace.plugins)}`);
+    assert.equal(entry.version, pkg.version, 'marketplace plugin version must sync with package.json');
+    assert.equal(entry.source, './plugins/claude-code');
+    const pluginPath = join(root, entry.source, '.claude-plugin', 'plugin.json');
+    assert.ok(existsSync(pluginPath), `marketplace source path must exist with a plugin.json: ${pluginPath}`);
+    const plugin = JSON.parse(readFileSync(pluginPath, 'utf8')) as any;
+    assert.equal(plugin.name, 'gentle-mcp');
+    assert.equal(plugin.version, pkg.version, 'plugin.json version must sync with package.json');
+  });
+
+  test('npm pack --dry-run ships dist, plugins and skills, and excludes src, tests, node_modules and odd', () => {
+    const npmCli = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const res = spawnSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(res.status, 0, `${res.stderr ?? ''}\n${res.stdout ?? ''}`);
+    const stdout = String(res.stdout ?? '');
+    const parsed = JSON.parse(stdout.slice(stdout.indexOf('['))) as Array<{ files: Array<{ path: string }> }>;
+    const files = (parsed[0]?.files ?? []).map((f) => f.path.replaceAll('\\', '/'));
+    assert.ok(files.length > 0, 'npm pack must list files');
+    for (const required of [
+      'dist/cli.js',
+      'dist/index.js',
+      'plugins/claude-code/.claude-plugin/plugin.json',
+      'plugins/claude-code/server-bundle.mjs',
+      'plugins/opencode/gentle-mcp.ts',
+      'skills/workflow/SKILL.md',
+      'skills/review/SKILL.md',
+      'README.md',
+      'LICENSE',
+    ]) {
+      assert.ok(files.includes(required), `pack must include ${required}; got: ${JSON.stringify(files)}`);
+    }
+    for (const bannedPrefix of ['src/', 'tests/', 'node_modules/', 'odd/']) {
+      assert.ok(!files.some((f) => f.startsWith(bannedPrefix)), `pack must exclude ${bannedPrefix}; got: ${JSON.stringify(files.filter((f) => f.startsWith(bannedPrefix)))}`);
+    }
   });
 });
 

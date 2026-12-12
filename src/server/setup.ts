@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
@@ -14,8 +14,10 @@ import {
 import {
   mergeClaudeConfig,
   mergeOpenCodeConfig,
+  mergeServerEntry,
   removeClaudeEntry,
   removeOpenCodeEntry,
+  removeServerEntry,
   type ConfigObject,
 } from '../domain/setup-plan.js';
 import type { StateStore } from '../ports/state-store.js';
@@ -31,6 +33,10 @@ export interface SetupOptions {
   dryRun: boolean;
   now?: Date;
   store?: StateStore;
+  /** Register the separately installed Engram MCP server alongside gentle-mcp. */
+  registerEngram?: boolean;
+  /** Full engram command template tokens (`[binary, "mcp"]`); resolved by the CLI. */
+  engramCommand?: string[];
 }
 
 export interface SetupResult {
@@ -49,6 +55,8 @@ export interface SetupResult {
   skillPaths?: string[];
   skillsRemoved?: string[];
   skillsKept?: string[];
+  engramCommand?: string[];
+  engramRemoved?: boolean;
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
@@ -60,6 +68,58 @@ export function defaultConfigPath(host: SetupHost): string {
 
 export function defaultPluginsDir(): string {
   return join(homedir(), '.config', 'opencode', 'plugins');
+}
+
+/**
+ * Resolve a bare command name on PATH (PATHEXT-aware on win32), or a path
+ * containing separators when it exists as a file. Returns null when nothing
+ * resolvable is found — callers fail BEFORE any write in that case.
+ */
+export function resolveOnPath(name: string): string | null {
+  const isFile = (candidate: string): boolean => {
+    try {
+      return existsSync(candidate) && statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (name.includes('/') || name.includes('\\')) {
+    const candidate = isAbsolute(name) ? name : resolve(name);
+    return isFile(candidate) ? candidate : null;
+  }
+  const extensions = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
+    : [''];
+  const lower = name.toLowerCase();
+  const suffixes = extensions.some((ext) => lower.endsWith(ext.toLowerCase())) ? [''] : extensions;
+  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
+    for (const suffix of suffixes) {
+      const candidate = join(dir, name + suffix);
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate an engram command template and prove its binary resolves, before
+ * setup takes a backup or writes anything. Returns the tokens unchanged
+ * (the recorded command is exactly what the user asked to register).
+ */
+function assertEngramCommandResolvable(tokens: string[] | undefined): string[] {
+  if (!tokens || tokens.length === 0 || tokens.some((t) => typeof t !== 'string' || t.length === 0)) {
+    throw new Error('engram command must be a non-empty command template; pass --register-engram with a resolvable engram binary');
+  }
+  if (resolveOnPath(tokens[0]) === null) {
+    throw new Error(`engram binary not found: ${tokens[0]}`);
+  }
+  return [...tokens];
+}
+
+function engramEntryFor(host: SetupHost, tokens: readonly string[]): ConfigObject {
+  return host === 'claude'
+    ? { type: 'stdio', command: tokens[0], args: [...tokens.slice(1)] }
+    : { type: 'local', command: [...tokens], enabled: true };
 }
 
 function backupPathFor(configPath: string, nowIso: string): string {
@@ -193,12 +253,22 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   const entrypoint = resolve(opts.entrypoint);
   const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
 
+  // Engram preflight happens before any backup/write/state: an unresolvable
+  // binary must leave the machine exactly as it was.
+  const engramCommand = opts.registerEngram ? assertEngramCommandResolvable(opts.engramCommand) : undefined;
+
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot); // validates the project root before any write
-  const plan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
+  const gentlePlan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
+  // Both entries merge into ONE plan, so setup takes one backup and one
+  // atomic write for the whole transaction.
+  const plan = engramCommand !== undefined
+    ? mergeServerEntry(gentlePlan.config, host, 'engram', engramEntryFor(host, engramCommand))
+    : gentlePlan;
+  const configChanged = gentlePlan.changed || plan.changed;
   const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
   const skillPlan = host === 'opencode' ? planSkills(opts, configPath) : [];
-  const changed = plan.changed || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
+  const changed = configChanged || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
 
   if (opts.dryRun) {
     return {
@@ -208,6 +278,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       changed,
       dryRun: true,
       pluginPath: plugin?.pluginPath,
+      ...(engramCommand !== undefined ? { engramCommand } : {}),
       ...(host === 'opencode'
         ? {
             workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
@@ -218,7 +289,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   }
 
   let backupPath: string | undefined;
-  if (plan.changed) {
+  if (configChanged) {
     if (existing.exists) {
       backupPath = backupPathFor(configPath, nowIso);
       copyFileSync(configPath, backupPath);
@@ -232,9 +303,10 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
 
   try {
     await verifyEntrypoint(entrypoint, projectRoot);
+    if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
   } catch (error) {
     // Roll back every byte this call touched, then fail loud.
-    if (plan.changed) {
+    if (configChanged) {
       if (existing.exists && existing.raw !== undefined) atomicWrite(configPath, existing.raw);
       else if (existsSync(configPath)) unlinkSync(configPath);
     }
@@ -250,10 +322,12 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     throw error;
   }
 
+  // The engram record lands in state only after BOTH verifications passed.
   const next = withSetup(currentState ?? initialState(projectRoot, nowIso), host, {
     configPath,
     entrypoint,
     registeredAt: nowIso,
+    ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
   });
   store.save(projectRoot, next);
   return {
@@ -264,6 +338,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     dryRun: false,
     backupPath,
     pluginPath: plugin?.pluginPath,
+    ...(engramCommand !== undefined ? { engramCommand } : {}),
     ...(host === 'opencode'
       ? {
           workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
@@ -282,7 +357,20 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot);
-  const plan = host === 'claude' ? removeClaudeEntry(existing.config) : removeOpenCodeEntry(existing.config);
+  const gentleRemoval = host === 'claude' ? removeClaudeEntry(existing.config) : removeOpenCodeEntry(existing.config);
+  // The engram entry comes out only when state recorded that WE registered
+  // it for this host; a hand-added engram entry is someone else's config.
+  const hasEngramRecord = currentState?.setups[host]?.engram !== undefined;
+  const engramRemoval = hasEngramRecord
+    ? removeServerEntry(gentleRemoval.config, host, 'engram')
+    : gentleRemoval;
+  const plan = engramRemoval;
+  const configChanged = gentleRemoval.changed || engramRemoval.changed;
+  // Single meaning in every mode: true only when a recorded engram entry
+  // was actually deleted from the config in this run. Without a record the
+  // entry is untouched (false); the dry-run branch below also reports false
+  // because nothing is deleted there.
+  const engramRemoved = hasEngramRecord && engramRemoval.changed;
 
   let pluginPath: string | undefined;
   let pluginRemoved = false;
@@ -333,7 +421,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     workflowSkillKept = skillsKept.includes('workflow');
   }
 
-  const changed = plan.changed || pluginRemoved || skillRemovals.length > 0;
+  const changed = configChanged || pluginRemoved || skillRemovals.length > 0;
   if (opts.dryRun) {
     return {
       host,
@@ -344,6 +432,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       pluginPath,
       pluginRemoved: false,
       pluginKept,
+      engramRemoved: false,
       ...(host === 'opencode'
         ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
@@ -351,7 +440,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   }
 
   let backupPath: string | undefined;
-  if (plan.changed) {
+  if (configChanged) {
     if (existing.exists) {
       backupPath = backupPathFor(configPath, nowIso);
       copyFileSync(configPath, backupPath);
@@ -371,13 +460,14 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     pluginPath,
     pluginRemoved,
     pluginKept,
+    engramRemoved,
     ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
   };
 }
 
-/** Spawn the built server and prove the full tool surface over stdio JSON-RPC. Always kills the child. */
-export async function verifyEntrypoint(entrypoint: string, projectPath: string = process.cwd()): Promise<void> {
-  const child = spawn(process.execPath, [resolve(entrypoint)], {
+/** Spawn a command and prove initialize + required tools over stdio JSON-RPC. Always kills the child. */
+async function verifyStdioCommand(tokens: readonly string[], requiredTools: readonly string[], label: string, projectPath: string): Promise<void> {
+  const child = spawn(tokens[0], [...tokens.slice(1)], {
     cwd: resolve(projectPath),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -409,7 +499,7 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
     }
   });
 
-  const fail = (message: string) => new Error(`entrypoint verification failed: ${message}${stderr.trim() ? ` (${stderr.trim()})` : ''}`);
+  const fail = (message: string) => new Error(`${label} verification failed: ${message}${stderr.trim() ? ` (${stderr.trim()})` : ''}`);
   let settled = false;
   const timer = setTimeout(() => {
     if (!settled) {
@@ -438,7 +528,7 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
       const list = await send(2, 'tools/list', {});
       const names = ((list.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
-      for (const required of ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'review_start', 'review_capture', 'review_seal', 'review_ack', 'review_get', 'review_list', 'skills_list', 'skills_get', 'context_get']) {
+      for (const required of requiredTools) {
         if (!names.includes(required)) throw fail(`tools/list missing ${required}: ${JSON.stringify(names)}`);
       }
       // Verification stops at tools/list: calling project_init here would create
@@ -451,4 +541,19 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
     child.stdin.end();
     child.kill('SIGKILL');
   }
+}
+
+/** Spawn the built server and prove the full tool surface over stdio JSON-RPC. Always kills the child. */
+export async function verifyEntrypoint(entrypoint: string, projectPath: string = process.cwd()): Promise<void> {
+  await verifyStdioCommand(
+    [process.execPath, resolve(entrypoint)],
+    ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'review_start', 'review_capture', 'review_seal', 'review_ack', 'review_get', 'review_list', 'skills_list', 'skills_get', 'context_get'],
+    'entrypoint',
+    projectPath,
+  );
+}
+
+/** Spawn the engram command template and prove it answers initialize and lists mem_save. Always kills the child. */
+export async function verifyEngramCommand(tokens: readonly string[], projectPath: string = process.cwd()): Promise<void> {
+  await verifyStdioCommand(tokens, ['mem_save'], 'engram', projectPath);
 }

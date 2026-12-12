@@ -1,0 +1,14 @@
+[
+  { "id": "workflow-feature-plan", "prompt": "Plan the multi-step feature implementation and track it with verifiable evidence", "expected": "workflow" },
+  { "id": "workflow-task-evidence", "prompt": "Create a task per deliverable behavior, record blockers, and attach evidence before marking done", "expected": "workflow" },
+  { "id": "workflow-planning-tracking", "prompt": "I need planning and tracking for implementation work that needs evidence", "expected": "workflow" },
+  { "id": "workflow-blockers", "prompt": "Track this feature work: create tasks, attach evidence, record blockers instead of working silently", "expected": "workflow" },
+  { "id": "review-diff-commit", "prompt": "Review my diff before I commit this change", "expected": "review" },
+  { "id": "review-diff-findings", "prompt": "Check this diff and capture findings per lens before sealing", "expected": "review" },
+  { "id": "review-fingerprint-seal", "prompt": "Start a lite review to fingerprint the diff, seal for a verdict, and acknowledge the outcome", "expected": "review" },
+  { "id": "review-before-done", "prompt": "Before marking work done or committing, review the changes and check risk findings", "expected": "review" },
+  { "id": "null-translation", "prompt": "Translate this sentence into French for me please", "expected": null },
+  { "id": "null-meeting-time", "prompt": "What time is the meeting tomorrow morning?", "expected": null },
+  { "id": "null-haiku", "prompt": "Write a haiku about autumn leaves and ocean waves", "expected": null },
+  { "id": "null-photosynthesis", "prompt": "Explain photosynthesis to a ten year old", "expected": null }
+]

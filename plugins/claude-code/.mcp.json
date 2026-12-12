@@ -2,7 +2,7 @@
   "mcpServers": {
     "gentle-mcp": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/../../dist/index.js"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/server-bundle.mjs"]
     }
   }
 }

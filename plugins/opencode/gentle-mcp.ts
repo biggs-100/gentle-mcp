@@ -8,7 +8,8 @@ export const GENTLE_MCP_INSTRUCTIONS =
   'it returns {"status":"ok","service":"gentle-mcp"}. ' +
   'For multi-step work, follow the workflow skill and its task tools: `task_create` first, attach evidence, then transition to done. ' +
   'Call `skills_list` to browse the served skills and `context_get` for open tasks and project context. ' +
-  'Before marking work done, review the diff with `review_start`/`review_capture`/`review_seal`/`review_ack`.';
+  'Before marking work done, review the diff with `review_start`/`review_capture`/`review_seal`/`review_ack`. ' +
+  'Memory is provided by the separately registered Engram MCP (`mem_save`/`mem_search`) when setup registered it.';
 
 /**
  * Placeholder rewritten by `gentle-mcp setup opencode` when it copies this
