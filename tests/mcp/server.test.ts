@@ -266,9 +266,12 @@ describe('distribution v1', () => {
     const res = spawnSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120_000 });
     assert.equal(res.status, 0, `${res.stderr ?? ''}\n${res.stdout ?? ''}`);
     const stdout = String(res.stdout ?? '');
-    // Newer npm may print notices after the JSON array (including brackets);
+    // Newer npm may print notices after the JSON (including brackets);
     // extract the first complete JSON value by bracket depth, string-aware.
-    const start = stdout.indexOf('[');
+    // npm <=11 prints an array of pack entries; npm 12 prints an object
+    // keyed by package name. Accept both shapes.
+    const starts = [stdout.indexOf('['), stdout.indexOf('{')].filter((i) => i >= 0);
+    const start = Math.min(...starts);
     let depth = 0;
     let end = -1;
     let inString = false;
@@ -288,9 +291,12 @@ describe('distribution v1', () => {
         if (depth === 0) { end = i; break; }
       }
     }
-    assert.ok(end > start, 'npm pack --json output must contain a complete JSON array');
-    const parsed = JSON.parse(stdout.slice(start, end + 1)) as Array<{ files: Array<{ path: string }> }>;
-    const files = (parsed[0]?.files ?? []).map((f) => f.path.replaceAll('\\', '/'));
+    assert.ok(end > start, 'npm pack --json output must contain a complete JSON value');
+    const parsed = JSON.parse(stdout.slice(start, end + 1)) as
+      | Array<{ files: Array<{ path: string }> }>
+      | Record<string, { files: Array<{ path: string }> }>;
+    const entry = Array.isArray(parsed) ? parsed[0] : (parsed['gentle-mcp-server'] ?? Object.values(parsed)[0]);
+    const files = (entry?.files ?? []).map((f) => f.path.replaceAll('\\', '/'));
     assert.ok(files.length > 0, 'npm pack must list files');
     for (const required of [
       'dist/cli.js',
