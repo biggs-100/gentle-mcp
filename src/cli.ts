@@ -15,6 +15,10 @@ interface Flags {
   engramBin?: string;
   registerEngram: boolean;
   skipEngramPlugin: boolean;
+  codegraphBin?: string;
+  registerCodegraph: boolean;
+  context7Url?: string;
+  registerContext7: boolean;
   json: boolean;
   dryRun: boolean;
 }
@@ -68,6 +72,15 @@ function parseCommandTemplate(template: string): string[] {
   return tokens;
 }
 
+/** Default codegraph template: the `codegraph` binary resolved on PATH, plus `serve --mcp`. Throws before any write when absent. */
+function defaultCodegraphCommand(): string[] {
+  const resolved = resolveOnPath('codegraph');
+  if (resolved === null) {
+    throw new Error('codegraph binary not found on PATH; install CodeGraph or pass --codegraph-bin');
+  }
+  return [resolved, 'serve', '--mcp'];
+}
+
 /** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
 function defaultEngramCommand(): string[] {
   const resolved = resolveOnPath('engram');
@@ -78,7 +91,7 @@ function defaultEngramCommand(): string[] {
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false, json: false, registerEngram: false, skipEngramPlugin: false };
+  const flags: Flags = { dryRun: false, json: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -118,13 +131,25 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
       case '--skip-engram-plugin':
         flags.skipEngramPlugin = true;
         break;
+      case '--register-codegraph':
+        flags.registerCodegraph = true;
+        break;
+      case '--codegraph-bin':
+        flags.codegraphBin = value();
+        break;
+      case '--register-context7':
+        flags.registerContext7 = true;
+        break;
+      case '--context7-url':
+        flags.context7Url = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -156,6 +181,16 @@ async function main(): Promise<void> {
         if (flags.skipEngramPlugin) opts.engramPluginSetup = false;
         opts.engramCommand = flags.engramBin !== undefined ? parseCommandTemplate(flags.engramBin) : defaultEngramCommand();
         if (opts.engramCommand.length === 0) throw new Error('invalid --engram-bin template: empty command');
+      }
+      const registerCodegraph = flags.registerCodegraph || flags.codegraphBin !== undefined;
+      if (registerCodegraph) {
+        opts.registerCodegraph = true;
+        opts.codegraphCommand = flags.codegraphBin !== undefined ? parseCommandTemplate(flags.codegraphBin) : defaultCodegraphCommand();
+        if (opts.codegraphCommand.length === 0) throw new Error('invalid --codegraph-bin template: empty command');
+      }
+      if (flags.registerContext7 || flags.context7Url !== undefined) {
+        opts.registerContext7 = true;
+        if (flags.context7Url !== undefined) opts.context7Url = flags.context7Url;
       }
     }
     const result = command === 'setup' ? await setupHost(kind, opts) : await uninstallHost(kind, opts);

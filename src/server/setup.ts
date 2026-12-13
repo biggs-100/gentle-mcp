@@ -44,6 +44,14 @@ export interface SetupOptions {
    * server only.
    */
   engramPluginSetup?: boolean;
+  /** Register the separately installed CodeGraph MCP server (`codegraph serve --mcp`). */
+  registerCodegraph?: boolean;
+  /** Full codegraph command template tokens; resolved by the CLI. */
+  codegraphCommand?: string[];
+  /** Register the hosted Context7 MCP server (remote HTTP, no local binary). */
+  registerContext7?: boolean;
+  /** Context7 endpoint URL; defaults to https://mcp.context7.com/mcp. */
+  context7Url?: string;
 }
 
 export interface SetupResult {
@@ -66,9 +74,14 @@ export interface SetupResult {
   engramRemoved?: boolean;
   /** True when this run installed (or, on dry-run, would install) Engram's host plugin via `engram setup`. */
   engramPluginSetup?: boolean;
+  codegraphCommand?: string[];
+  context7Url?: string;
+  codegraphRemoved?: boolean;
+  context7Removed?: boolean;
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
+const DEFAULT_CONTEXT7_URL = 'https://mcp.context7.com/mcp';
 
 export function defaultConfigPath(host: SetupHost): string {
   if (host === 'claude') return process.env.CLAUDE_CONFIG_PATH ?? join(homedir(), '.claude.json');
@@ -129,6 +142,34 @@ function engramEntryFor(host: SetupHost, tokens: readonly string[]): ConfigObjec
   return host === 'claude'
     ? { type: 'stdio', command: tokens[0], args: [...tokens.slice(1)] }
     : { type: 'local', command: [...tokens], enabled: true };
+}
+
+function assertCodegraphCommandResolvable(tokens: string[] | undefined): string[] {
+  if (!tokens || tokens.length === 0 || tokens.some((t) => typeof t !== 'string' || t.length === 0)) {
+    throw new Error('codegraph command must be a non-empty command template; pass --register-codegraph with a resolvable codegraph binary');
+  }
+  if (resolveOnPath(tokens[0]) === null) {
+    throw new Error(`codegraph binary not found: ${tokens[0]}`);
+  }
+  return [...tokens];
+}
+
+function context7EntryFor(host: SetupHost, url: string): ConfigObject {
+  return host === 'claude' ? { type: 'http', url } : { type: 'remote', url, enabled: true };
+}
+
+function assertContext7Url(value: string | undefined): string {
+  const url = value ?? DEFAULT_CONTEXT7_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`invalid context7 url: ${url}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`invalid context7 url: ${url} (must be http or https)`);
+  }
+  return url;
 }
 
 function backupPathFor(configPath: string, nowIso: string): string {
@@ -312,6 +353,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   // Engram preflight happens before any backup/write/state: an unresolvable
   // binary must leave the machine exactly as it was.
   const engramCommand = opts.registerEngram ? assertEngramCommandResolvable(opts.engramCommand) : undefined;
+  const codegraphCommand = opts.registerCodegraph ? assertCodegraphCommandResolvable(opts.codegraphCommand) : undefined;
+  const context7Url = opts.registerContext7 ? assertContext7Url(opts.context7Url) : undefined;
   const runPluginSetup = engramCommand !== undefined && opts.engramPluginSetup !== false;
   const pluginSetupTokens = runPluginSetup ? engramSetupTokens(engramCommand, host) : undefined;
 
@@ -320,10 +363,20 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   const gentlePlan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
   // Both entries merge into ONE plan, so setup takes one backup and one
   // atomic write for the whole transaction.
-  const plan = engramCommand !== undefined
-    ? mergeServerEntry(gentlePlan.config, host, 'engram', engramEntryFor(host, engramCommand))
-    : gentlePlan;
-  const configChanged = gentlePlan.changed || plan.changed;
+  let plan = gentlePlan;
+  let configChanged = gentlePlan.changed;
+  if (engramCommand !== undefined) {
+    plan = mergeServerEntry(plan.config, host, 'engram', engramEntryFor(host, engramCommand));
+    configChanged ||= plan.changed;
+  }
+  if (codegraphCommand !== undefined) {
+    plan = mergeServerEntry(plan.config, host, 'codegraph', engramEntryFor(host, codegraphCommand));
+    configChanged ||= plan.changed;
+  }
+  if (context7Url !== undefined) {
+    plan = mergeServerEntry(plan.config, host, 'context7', context7EntryFor(host, context7Url));
+    configChanged ||= plan.changed;
+  }
   const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
   const skillPlan = host === 'opencode' ? planSkills(opts, configPath) : [];
   const changed = configChanged || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
@@ -337,6 +390,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       dryRun: true,
       pluginPath: plugin?.pluginPath,
       ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
+    ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
+    ...(context7Url !== undefined ? { context7Url } : {}),
       ...(host === 'opencode'
         ? {
             workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
@@ -377,6 +432,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
             },
           }
         : {}),
+      ...(codegraphCommand !== undefined ? { codegraph: { command: [...codegraphCommand], registeredAt: nowIso } } : {}),
+      ...(context7Url !== undefined ? { context7: { url: context7Url, registeredAt: nowIso } } : {}),
     });
     store.save(projectRoot, next);
   };
@@ -394,6 +451,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     }
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
+    if (codegraphCommand !== undefined) await verifyCodegraphCommand(codegraphCommand, projectRoot);
+    if (context7Url !== undefined) await verifyContext7Command(context7Url);
     if (runPluginSetup) await runEngramPluginSetup(pluginSetupTokens!, projectRoot);
     if (store.withLock) store.withLock(projectRoot, saveRecord);
     else saveRecord();
@@ -424,6 +483,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     backupPath,
     pluginPath: plugin?.pluginPath,
     ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
+    ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
+    ...(context7Url !== undefined ? { context7Url } : {}),
     ...(host === 'opencode'
       ? {
           workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
@@ -443,19 +504,26 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot);
   const gentleRemoval = host === 'claude' ? removeClaudeEntry(existing.config) : removeOpenCodeEntry(existing.config);
-  // The engram entry comes out only when state recorded that WE registered
-  // it for this host; a hand-added engram entry is someone else's config.
-  const hasEngramRecord = currentState?.setups[host]?.engram !== undefined;
-  const engramRemoval = hasEngramRecord
-    ? removeServerEntry(gentleRemoval.config, host, 'engram')
-    : gentleRemoval;
-  const plan = engramRemoval;
-  const configChanged = gentleRemoval.changed || engramRemoval.changed;
-  // Single meaning in every mode: true only when a recorded engram entry
-  // was actually deleted from the config in this run. Without a record the
-  // entry is untouched (false); the dry-run branch below also reports false
-  // because nothing is deleted there.
-  const engramRemoved = hasEngramRecord && engramRemoval.changed;
+  // External entries come out only when state recorded that WE registered
+  // them for this host; a hand-added entry is someone else's config. Each
+  // removal chains onto the previous plan so one write removes them all.
+  let plan = gentleRemoval;
+  let configChanged = gentleRemoval.changed;
+  let engramRemoved = false;
+  let codegraphRemoved = false;
+  let context7Removed = false;
+  for (const name of ['engram', 'codegraph', 'context7'] as const) {
+    const recorded = currentState?.setups[host]?.[name] !== undefined;
+    if (!recorded) continue;
+    const removal = removeServerEntry(plan.config, host, name);
+    plan = removal;
+    configChanged ||= removal.changed;
+    // Single meaning in every mode: true only when a recorded entry was
+    // actually deleted in this run (dry-run reports false below).
+    if (name === 'engram') engramRemoved = removal.changed;
+    if (name === 'codegraph') codegraphRemoved = removal.changed;
+    if (name === 'context7') context7Removed = removal.changed;
+  }
 
   let pluginPath: string | undefined;
   let pluginRemoved = false;
@@ -522,6 +590,8 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       pluginRemoved: false,
       pluginKept,
       engramRemoved: false,
+      codegraphRemoved: false,
+      context7Removed: false,
       ...(host === 'opencode'
         ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
@@ -574,6 +644,8 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     pluginRemoved,
     pluginKept,
     engramRemoved,
+    codegraphRemoved,
+    context7Removed,
     ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
   };
 }
@@ -609,7 +681,13 @@ function spawnVerifyCommand(tokens: readonly string[], options: SpawnOptions): C
 }
 
 /** Spawn a command and prove initialize + required tools over stdio JSON-RPC. Always kills the child. */
-async function verifyStdioCommand(tokens: readonly string[], requiredTools: readonly string[], label: string, projectPath: string): Promise<void> {
+async function verifyStdioCommand(
+  tokens: readonly string[],
+  requiredTools: readonly string[],
+  label: string,
+  projectPath: string,
+  anyToolPattern?: RegExp,
+): Promise<void> {
   const child = spawnVerifyCommand(tokens, {
     cwd: resolve(projectPath),
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -674,6 +752,9 @@ async function verifyStdioCommand(tokens: readonly string[], requiredTools: read
       for (const required of requiredTools) {
         if (!names.includes(required)) throw fail(`tools/list missing ${required}: ${JSON.stringify(names)}`);
       }
+      if (anyToolPattern && !names.some((name) => anyToolPattern.test(name))) {
+        throw fail(`tools/list has no tool matching ${anyToolPattern}: ${JSON.stringify(names)}`);
+      }
       // Verification stops at tools/list: calling project_init here would create
       // project state as a side effect, before setup has decided to record it.
     })();
@@ -699,4 +780,93 @@ export async function verifyEntrypoint(entrypoint: string, projectPath: string =
 /** Spawn the engram command template and prove it answers initialize and lists mem_save. Always kills the child. */
 export async function verifyEngramCommand(tokens: readonly string[], projectPath: string = process.cwd()): Promise<void> {
   await verifyStdioCommand(tokens, ['mem_save'], 'engram', projectPath);
+}
+
+/** Spawn the codegraph command template and prove it answers initialize and exposes a codegraph_* tool. Always kills the child. */
+export async function verifyCodegraphCommand(tokens: readonly string[], projectPath: string = process.cwd()): Promise<void> {
+  await verifyStdioCommand(tokens, [], 'codegraph', projectPath, /^codegraph_/);
+}
+
+interface RpcEnvelope {
+  id?: number;
+  result?: any;
+  error?: any;
+}
+
+function parseRpcMessages(text: string): RpcEnvelope[] {
+  const messages: RpcEnvelope[] = [];
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      messages.push(JSON.parse(trimmed) as RpcEnvelope);
+      return messages;
+    } catch {
+      // Fall through to SSE line parsing.
+    }
+  }
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice('data:'.length).trim();
+    if (!payload || payload === '[DONE]') continue;
+    try {
+      messages.push(JSON.parse(payload) as RpcEnvelope);
+    } catch {
+      // Non-JSON SSE data keeps the call from matching; timeout decides.
+    }
+  }
+  return messages;
+}
+
+/**
+ * Prove a remote MCP endpoint (Context7) over Streamable HTTP: initialize,
+ * notifications/initialized, then tools/list must contain
+ * `resolve-library-id`. Handles both plain JSON and SSE-framed responses.
+ */
+export async function verifyContext7Command(url: string): Promise<void> {
+  const fail = (message: string) => new Error(`context7 verification failed: ${message}`);
+  let sessionId: string | undefined;
+  const post = async (body: unknown): Promise<RpcEnvelope | undefined> => {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (error) {
+      throw fail(error instanceof Error ? error.message : String(error));
+    }
+    const sid = response.headers.get('mcp-session-id');
+    if (sid) sessionId = sid;
+    const text = await response.text();
+    if (!response.ok) throw fail(`HTTP ${response.status} from ${url}: ${text.slice(0, 300)}`);
+    const id = (body as RpcEnvelope).id;
+    if (id === undefined) return undefined;
+    const message = parseRpcMessages(text).find((candidate) => candidate.id === id);
+    if (!message) throw fail(`no answer for ${JSON.stringify(body)}`);
+    if (message.error) throw fail(`answered ${JSON.stringify(message.error)}`);
+    return message;
+  };
+  const initialize = await post({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'gentle-mcp-verify', version: '0.0.0' },
+    },
+  });
+  if (!initialize?.result) throw fail('initialize answered without a result');
+  await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  const names = ((list?.result?.tools ?? []) as Array<{ name: string }>).map((tool) => tool.name);
+  if (!names.includes('resolve-library-id')) {
+    throw fail(`tools/list missing resolve-library-id: ${JSON.stringify(names)}`);
+  }
 }

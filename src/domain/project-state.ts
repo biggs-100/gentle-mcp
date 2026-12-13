@@ -12,11 +12,20 @@ export interface EngramSetupRecord {
   readonly pluginSetupCommand?: string[];
 }
 
+/** A separately installed MCP server registered by setup (stdio command or remote URL). */
+export interface ExternalServerRecord {
+  readonly command?: string[];
+  readonly url?: string;
+  readonly registeredAt: string;
+}
+
 export interface HostSetupRecord {
   readonly configPath: string;
   readonly entrypoint: string;
   readonly registeredAt: string;
   readonly engram?: EngramSetupRecord;
+  readonly codegraph?: ExternalServerRecord;
+  readonly context7?: ExternalServerRecord;
 }
 
 export interface ProjectState {
@@ -51,6 +60,14 @@ export function initialState(rootPath: string, createdAt: string): ProjectState 
   };
 }
 
+function cloneExternal(record: ExternalServerRecord): ExternalServerRecord {
+  return {
+    ...(record.command !== undefined ? { command: [...record.command] } : {}),
+    ...(record.url !== undefined ? { url: record.url } : {}),
+    registeredAt: record.registeredAt,
+  };
+}
+
 function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
   return {
     ...record,
@@ -66,6 +83,8 @@ function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
           },
         }
       : {}),
+    ...(record.codegraph !== undefined ? { codegraph: cloneExternal(record.codegraph) } : {}),
+    ...(record.context7 !== undefined ? { context7: cloneExternal(record.context7) } : {}),
   };
 }
 
@@ -73,8 +92,13 @@ export function withSetup(state: ProjectState, host: HostKind, record: HostSetup
   // A setup that does not specify an engram record neither registers nor
   // unregisters Engram: an existing host engram record (and the ownership it
   // proves) survives the plain re-setup untouched. Only uninstall clears it.
-  const existingEngram = state.setups[host]?.engram;
-  const merged = record.engram === undefined && existingEngram !== undefined ? { ...record, engram: existingEngram } : record;
+  const existing = state.setups[host];
+  const merged: HostSetupRecord = {
+    ...record,
+    ...(record.engram === undefined && existing?.engram !== undefined ? { engram: existing.engram } : {}),
+    ...(record.codegraph === undefined && existing?.codegraph !== undefined ? { codegraph: existing.codegraph } : {}),
+    ...(record.context7 === undefined && existing?.context7 !== undefined ? { context7: existing.context7 } : {}),
+  };
   return {
     ...state,
     project: { ...state.project },
@@ -278,6 +302,37 @@ function parseReviews(value: unknown): Review[] {
   });
 }
 
+function parseExternalServer(value: unknown, at: string): ExternalServerRecord {
+  if (!isRecord(value)) throw invalid(`${at} must be an object`);
+  const { command, url, registeredAt } = value;
+  if (typeof registeredAt !== 'string' || registeredAt.length === 0) {
+    throw invalid(`${at}.registeredAt must be a non-empty string`);
+  }
+  if (command !== undefined && url !== undefined) {
+    throw invalid(`${at} must carry either command or url, not both`);
+  }
+  if (command !== undefined) {
+    if (!Array.isArray(command) || command.length === 0 || command.some((token) => typeof token !== 'string' || token.length === 0)) {
+      throw invalid(`${at}.command must be a non-empty array of strings`);
+    }
+    return { command: [...command], registeredAt };
+  }
+  if (url !== undefined) {
+    if (typeof url !== 'string' || url.length === 0) throw invalid(`${at}.url must be a non-empty string`);
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw invalid(`${at}.url must be a valid URL`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw invalid(`${at}.url must be an http(s) URL`);
+    }
+    return { url, registeredAt };
+  }
+  throw invalid(`${at} must carry either command or url`);
+}
+
 function parseRecord(value: unknown, host: string): HostSetupRecord {
   if (!isRecord(value)) throw invalid(`setups.${host} must be an object`);
   const { configPath, entrypoint, registeredAt } = value;
@@ -318,7 +373,16 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
       ...(pluginSetupCommand !== undefined ? { pluginSetupCommand: [...pluginSetupCommand] } : {}),
     };
   }
-  return { configPath, entrypoint, registeredAt, ...(engram !== undefined ? { engram } : {}) };
+  const codegraph = value.codegraph !== undefined ? parseExternalServer(value.codegraph, `setups.${host}.codegraph`) : undefined;
+  const context7 = value.context7 !== undefined ? parseExternalServer(value.context7, `setups.${host}.context7`) : undefined;
+  return {
+    configPath,
+    entrypoint,
+    registeredAt,
+    ...(engram !== undefined ? { engram } : {}),
+    ...(codegraph !== undefined ? { codegraph } : {}),
+    ...(context7 !== undefined ? { context7 } : {}),
+  };
 }
 
 /** Validate an untrusted parsed value into a ProjectState, or throw. Never repairs silently. */

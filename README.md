@@ -227,7 +227,9 @@ node dist/cli.js context --json    # same, as structured JSON; --max-tasks N cap
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
 `--plugins-dir DIR`, `--entrypoint FILE` (default: this build's
-`dist/index.js`), `--dry-run`, `--register-engram`, `--skip-engram-plugin`, and
+`dist/index.js`), `--dry-run`, `--register-engram`, `--skip-engram-plugin`,
+`--register-codegraph`, `--codegraph-bin "<template>"`, `--register-context7`,
+`--context7-url <url>`, and
 `--engram-bin "<command template>"` (e.g. `node "/abs/fake.mjs" mcp`;
 implies `--register-engram`). With `--register-engram` and no template,
 `engram` is resolved on PATH and recorded as `[resolvedPath, "mcp"]`; if it
@@ -281,6 +283,16 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   removes the `engram` entry only when state recorded it for that host; a
   hand-added entry survives (the Engram host plugin itself is left in
   place; remove it with Engram's own flow).
+- **External servers (`--register-codegraph`, `--register-context7`).**
+  CodeGraph registers as a stdio entry (`codegraph serve --mcp`, resolved
+  on PATH or via `--codegraph-bin`) and must answer `initialize` +
+  `tools/list` with a `codegraph_*` tool. Context7 registers as a remote
+  entry (`https://mcp.context7.com/mcp` by default, `--context7-url`
+  overrides) and is verified over Streamable HTTP (`resolve-library-id`
+  must be listed). Both ride the same one-backup transaction, are
+  recorded in state only after verification, survive plain re-setups,
+  and are removed by `uninstall` only when recorded. Indexing a project
+  for CodeGraph (`codegraph init`) stays the user's decision.
 - **`--dry-run`** reports what would change and writes nothing: no config
   change, no backup, no plugin copy, no skill copy, no state (with
   `--register-engram` it plans both entries).
