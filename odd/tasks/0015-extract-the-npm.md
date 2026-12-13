@@ -8,7 +8,7 @@ R1 · "Extract the npm pack JSON array by bracket depth in the pack test"
 ## Done when
 
 ## Steps
-- [ ] T1 · Extract the npm pack JSON array by bracket depth in the pack test   R1
+- [x] T1 · Extract the npm pack JSON array by bracket depth in the pack test   R1 · tree:7adb829355933605dbe7ff3cb60b9762fbc703fc
 
 ## History
 L1 · "Extract the npm pack JSON array by bracket depth in the pack test"
