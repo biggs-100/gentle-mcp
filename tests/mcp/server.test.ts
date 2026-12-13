@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_capture', 'review_seal', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_capture', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -1023,6 +1023,97 @@ describe('review tools over stdio', () => {
       const listed = await call('review_list', { projectPath: project });
       assert.equal(listed.parsed.reviews[0].burned, false);
       assert.equal(listed.parsed.reviews[0].evidenceCount, 6);
+    });
+  });
+
+  test('correction flow: addressed blocker plus editing only the cited file validates to approved and burns on ack', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      writeFileSync(join(project, 'other.txt'), 'other v1\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId);
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+      assert.equal(sealed.parsed.review.evidence.length, 6);
+
+      const correctingStarted = await call('review_correction_start', { projectPath: project, reviewId });
+      assert.equal(correctingStarted.parsed?.ok, true, JSON.stringify(correctingStarted.result));
+      assert.equal(correctingStarted.parsed.review.status, 'correcting');
+      assert.equal(correctingStarted.parsed.review.evidence.length, 7);
+      assert.equal(correctingStarted.parsed.review.evidence[6].kind, 'correction_started');
+
+      const midContext = await call('context_get', { projectPath: project });
+      assert.equal(midContext.parsed?.ok, true, JSON.stringify(midContext.result));
+      const midOpenReview = midContext.parsed.context.openReviews.find((review: any) => review.id === reviewId);
+      assert.ok(midOpenReview, `openReviews must contain the correcting review: ${JSON.stringify(midContext.parsed.context)}`);
+      assert.equal(midOpenReview.status, 'correcting');
+      assert.equal(midContext.parsed.context.openReviewsTotal, 1);
+      assert.ok(String(midContext.parsed.text).includes('[correcting]'), `text: ${midContext.parsed.text}`);
+
+      const midList = await call('review_list', { projectPath: project });
+      assert.equal(midList.parsed.reviews[0].inCorrection, true);
+      assert.equal(midList.parsed.reviews[0].correctionValidated, false);
+
+      const addressedFinding = await call('review_finding_addressed', { projectPath: project, reviewId, findingIndex: 0, by: 'fixer' });
+      assert.equal(addressedFinding.parsed?.ok, true, JSON.stringify(addressedFinding.result));
+      assert.equal(addressedFinding.parsed.review.findings[0].addressedBy, 'fixer');
+      assert.equal(typeof addressedFinding.parsed.review.findings[0].addressedAt, 'string');
+      assert.equal(addressedFinding.parsed.review.evidence[7].kind, 'finding_addressed');
+      assert.equal(addressedFinding.parsed.review.evidence[7].findingIndex, 0);
+      assert.equal(addressedFinding.parsed.review.evidence[7].attestedBy, 'fixer');
+
+      writeFileSync(join(project, 'app.txt'), 'v3 fixed\n');
+      const validated = await call('review_correction_validate', { projectPath: project, reviewId });
+      assert.equal(validated.parsed?.ok, true, JSON.stringify(validated.result));
+      assert.equal(validated.parsed.review.status, 'verdict_ready');
+      assert.equal(validated.parsed.review.verdict, 'approved');
+      assert.equal(validated.parsed.review.evidence.length, 9);
+      assert.deepEqual(
+        validated.parsed.review.evidence.map((event: any) => event.kind),
+        ['started', 'finding_captured', 'finding_captured', 'finding_captured', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated'],
+      );
+      assert.equal(validated.parsed.review.evidence[8].addressedCount, 1);
+      const appFrozenAfter = validated.parsed.review.frozenFiles.find((file: any) => file.path === 'app.txt');
+      assert.equal(appFrozenAfter.sha256, createHash('sha256').update('v3 fixed\n').digest('hex'));
+
+      const listed = await call('review_list', { projectPath: project });
+      assert.equal(listed.parsed.reviews[0].correctionValidated, true);
+      assert.equal(listed.parsed.reviews[0].inCorrection, false);
+      assert.ok(listed.parsed.reviews[0].evidenceCount > 6, 'validation must extend the evidence chain');
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed.review.status, 'acknowledged');
+      assert.equal(acked.parsed.review.evidence.length, 10);
+    });
+  });
+
+  test('correction validation rejects editing an uncited frozen file instead of the blocker-cited one', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      writeFileSync(join(project, 'other.txt'), 'other v1\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId);
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+
+      const correctingStarted = await call('review_correction_start', { projectPath: project, reviewId });
+      assert.equal(correctingStarted.parsed?.ok, true, JSON.stringify(correctingStarted.result));
+      const addressedFinding = await call('review_finding_addressed', { projectPath: project, reviewId, findingIndex: 0, by: 'fixer' });
+      assert.equal(addressedFinding.parsed?.ok, true, JSON.stringify(addressedFinding.result));
+
+      writeFileSync(join(project, 'other.txt'), 'other v2 edited instead\n');
+      const validated = await call('review_correction_validate', { projectPath: project, reviewId });
+      assert.equal(validated.result?.isError, true, JSON.stringify(validated.result));
+      assert.equal(validated.parsed?.ok, false);
+      assert.match(String(validated.parsed?.error), /outside the scope/);
+
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed.review.status, 'correcting');
     });
   });
 

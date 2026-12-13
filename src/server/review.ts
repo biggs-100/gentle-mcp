@@ -8,8 +8,12 @@ import {
   capturedLenses,
   cloneReview,
   createReview as createReviewInDomain,
+  markFindingAddressed as markFindingAddressedInDomain,
   sealReview as sealReviewInDomain,
+  startCorrection as startCorrectionInDomain,
+  validateCorrection as validateCorrectionInDomain,
   verdictFor,
+  verifyReviewEvidence,
   type Finding,
   type FindingSeverity,
   type Review,
@@ -38,6 +42,8 @@ export interface ReviewSummary {
   evidenceCount: number;
   evidenceTipHash?: string;
   burned: boolean;
+  inCorrection: boolean;
+  correctionValidated: boolean;
   capturedLenses: ReviewLens[];
   createdAt: string;
   updatedAt: string;
@@ -62,6 +68,8 @@ export function summarizeReview(review: Review): ReviewSummary {
       ? { evidenceTipHash: review.evidence[review.evidence.length - 1].hash }
       : {}),
     burned: review.status === 'acknowledged',
+    inCorrection: review.status === 'correcting',
+    correctionValidated: (review.evidence ?? []).some((event) => event.kind === 'correction_validated'),
     capturedLenses: capturedLenses(review),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
@@ -195,6 +203,59 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           throw new Error('review is stale: diff changed since capture');
         }
         const updated = sealReviewInDomain(review, now());
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    startCorrection(projectRoot: string, reviewId: string): Review {
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = startCorrectionInDomain(review, now());
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    markAddressed(
+      projectRoot: string,
+      reviewId: string,
+      input: { findingIndex: number; by: string },
+    ): Review {
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = markFindingAddressedInDomain(review, input.findingIndex, {
+          by: input.by,
+          now: now(),
+        });
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    async validateCorrection(projectRoot: string, reviewId: string): Promise<Review> {
+      const assertCorrectable = (candidate: Review): void => {
+        if (candidate.status !== 'correcting') {
+          throw new Error(`cannot validate correction on a ${candidate.status} review`);
+        }
+        if (!verifyReviewEvidence(candidate)) {
+          throw new Error('review evidence chain is broken');
+        }
+      };
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertCorrectable(before);
+      const recaptured = await captureDiff(projectRoot, before.baseRef);
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        assertCorrectable(review);
+        const updated = validateCorrectionInDomain(
+          review,
+          { diffSha256: recaptured.diffSha256, frozenFiles: recaptured.frozenFiles ?? [] },
+          now(),
+        );
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
       });

@@ -10,8 +10,9 @@ distribution. The MCP
 server exposes `health`, `project_init`, `setup_status`, the
 evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 `task_transition`, `task_attach_evidence`), the lite review tools
-(`review_start`, `review_capture`, `review_seal`, `review_ack`,
-`review_get`, `review_list`), and the skill/context tools (`skills_list`,
+(`review_start`, `review_capture`, `review_seal`,
+`review_correction_start`, `review_finding_addressed`,
+`review_correction_validate`, `review_ack`, `review_get`, `review_list`), and the skill/context tools (`skills_list`,
 `skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
 (`skills/list`, `skills/get`, `skill://` resources); injects a short
 "always available" notice through each host's native channel; and keeps
@@ -95,11 +96,24 @@ never edit findings. Any blocker yields verdict `changes_requested`,
 otherwise `approved`. `review_ack {reviewId, by?}` burns the review's
 authority terminally — only an `approved` verdict can be acknowledged,
 and acknowledging a `changes_requested` review is rejected (it records
-the outcome only; it does not fix code or transition the linked task);
-`review_get` returns the full review and `review_list {status?,
+the outcome only; it does not fix code or transition the linked task).
+A `changes_requested` review has one bounded correction round instead
+of a new review (ADR 0011): `review_correction_start {reviewId}` moves
+it to `correcting`, `review_finding_addressed {reviewId, findingIndex,
+by}` stamps each blocker as addressed, and
+`review_correction_validate {reviewId}` recaptures the diff and checks
+it against the frozen manifest — every blocker addressed, only
+blocker-cited frozen paths changed, and every cited path actually
+changed (targeted validation). Success recomputes the verdict over the
+recaptured manifest (approved once all blockers are addressed), so the
+corrected review can then be acknowledged and burned; summaries surface
+`inCorrection` and `correctionValidated`. `review_get` returns the full
+review and `review_list {status?,
 taskId?}` summaries. Every transition also appends to a hash-linked
 evidence chain (`evidence`: `started` → `finding_captured` per finding
-→ `sealed` → `acknowledged`, each event sha256-chained to its
+→ `sealed` → optional correction round (`correction_started` →
+`finding_addressed` per addressed blocker → `correction_validated`) →
+`acknowledged`, each event sha256-chained to its
 predecessor from a genesis hash), and verification also contrasts each
 event payload with the stored findings, verdict, diff and
 acknowledgement fields, so tampering with stored findings, verdict or
@@ -113,7 +127,7 @@ capturing findings never invalidates the review; ignored files are likewise
 excluded via git's own rules (`ls-files --exclude-standard`), so they never
 move the fingerprint. This is a
 server-enforced state machine plus the frozen-candidate manifest and
-the evidence chain (ADR 0005, ADR 0009, ADR 0010) — still no receipts,
+the evidence chain (ADR 0005, ADR 0009, ADR 0010, ADR 0011) — still no receipts,
 and lens independence is attested by the capturing session rather than
 proven by the server: the chain proves the internal consistency of the
 stored review, not who really ran each lens.

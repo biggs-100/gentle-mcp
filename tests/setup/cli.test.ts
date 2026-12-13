@@ -1337,6 +1337,28 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
         }),
       /reviews\[0\]\.evidence\[0\]\.hash/,
     );
+    const correctingReview = {
+      id: 'r-correcting',
+      baseRef: 'HEAD',
+      diffSha256: 'a'.repeat(64),
+      filesChanged: ['x.txt'],
+      frozenFiles: [{ path: 'x.txt', sha256: 'b'.repeat(64), size: 1, lineCount: 1 }],
+      findings: [],
+      status: 'correcting',
+      verdict: 'changes_requested',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    assert.equal(parseProjectState({ ...state, reviews: [correctingReview] }).reviews[0].status, 'correcting');
+    const { verdict: _correctingVerdict, ...correctingWithoutVerdict } = correctingReview;
+    assert.throws(
+      () => parseProjectState({ ...state, reviews: [correctingWithoutVerdict] }),
+      /correcting review must carry the changes_requested verdict/,
+    );
+    assert.throws(
+      () => parseProjectState({ ...state, reviews: [{ ...correctingReview, verdict: 'approved' }] }),
+      /correcting review must carry the changes_requested verdict/,
+    );
   });
 
   test('a codegraph server without codegraph_* tools fails verification and rolls back', () => {

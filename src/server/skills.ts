@@ -41,7 +41,7 @@ export interface OpenTaskSummary {
 
 export interface OpenReviewSummary {
   id: string;
-  status: 'capturing' | 'verdict_ready';
+  status: 'capturing' | 'verdict_ready' | 'correcting';
   filesChangedCount: number;
 }
 
@@ -151,12 +151,12 @@ export function buildContext(
       evidenceCount: task.evidence.length,
     }));
   const allOpenReviews = (state?.reviews ?? []).filter(
-    (review) => review.status === 'capturing' || review.status === 'verdict_ready',
+    (review) => review.status === 'capturing' || review.status === 'verdict_ready' || review.status === 'correcting',
   );
   const openReviewsTotal = allOpenReviews.length;
   const openReviews: OpenReviewSummary[] = allOpenReviews.slice(0, MAX_OPEN_REVIEWS).map((review) => ({
     id: review.id,
-    // Narrowed by the filter above to the two open statuses.
+    // Narrowed by the filter above to the open statuses.
     status: review.status as OpenReviewSummary['status'],
     filesChangedCount: review.filesChanged.length,
   }));

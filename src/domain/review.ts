@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 
 export type ReviewLens = 'risk' | 'readability' | 'reliability' | 'resilience';
 export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
-export type ReviewStatus = 'capturing' | 'verdict_ready' | 'acknowledged';
+export type ReviewStatus = 'capturing' | 'verdict_ready' | 'correcting' | 'acknowledged';
 export type ReviewVerdict = 'approved' | 'changes_requested';
 
 export interface FrozenFile {
@@ -20,10 +20,19 @@ export interface Finding {
   readonly line?: number;
   readonly message: string;
   readonly attestedBy?: string;
+  readonly addressedAt?: string;
+  readonly addressedBy?: string;
   readonly recordedAt: string;
 }
 
-export type ReviewEvidenceKind = 'started' | 'finding_captured' | 'sealed' | 'acknowledged';
+export type ReviewEvidenceKind =
+  | 'started'
+  | 'finding_captured'
+  | 'sealed'
+  | 'correction_started'
+  | 'finding_addressed'
+  | 'correction_validated'
+  | 'acknowledged';
 
 export interface ReviewEvidenceEvent {
   readonly seq: number;
@@ -42,6 +51,7 @@ export interface ReviewEvidenceEvent {
   readonly findingsCount?: number;
   readonly diffSha256?: string;
   readonly ackBy?: string;
+  readonly addressedCount?: number;
 }
 
 export interface Review {
@@ -63,12 +73,15 @@ export interface Review {
 
 export const REVIEW_LENSES: readonly ReviewLens[] = ['risk', 'readability', 'reliability', 'resilience'];
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ['blocker', 'warning', 'suggestion'];
-export const REVIEW_STATUSES: readonly ReviewStatus[] = ['capturing', 'verdict_ready', 'acknowledged'];
+export const REVIEW_STATUSES: readonly ReviewStatus[] = ['capturing', 'verdict_ready', 'correcting', 'acknowledged'];
 export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approved', 'changes_requested'];
 export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
   'started',
   'finding_captured',
   'sealed',
+  'correction_started',
+  'finding_addressed',
+  'correction_validated',
   'acknowledged',
 ];
 export const REVIEW_EVIDENCE_GENESIS = '0'.repeat(64);
@@ -95,7 +108,17 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.findingsCount !== undefined) payload.findingsCount = event.findingsCount;
   if (event.diffSha256 !== undefined) payload.diffSha256 = event.diffSha256;
   if (event.ackBy !== undefined) payload.ackBy = event.ackBy;
+  if (event.addressedCount !== undefined) payload.addressedCount = event.addressedCount;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/**
+ * The canonical evidence hash over the named payload fields, ignoring the
+ * stored `.hash`. The internal builder (`makeEvidenceEvent`) only ever reads
+ * those named fields, so this agrees with every legitimately built event.
+ */
+export function hashEvidenceEvent(event: ReviewEvidenceEvent): string {
+  return canonicalEvidenceHash(event);
 }
 
 function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft): ReviewEvidenceEvent {
@@ -115,6 +138,7 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.findingsCount !== undefined ? { findingsCount: draft.findingsCount } : {}),
     ...(draft.diffSha256 !== undefined ? { diffSha256: draft.diffSha256 } : {}),
     ...(draft.ackBy !== undefined ? { ackBy: draft.ackBy } : {}),
+    ...(draft.addressedCount !== undefined ? { addressedCount: draft.addressedCount } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -130,12 +154,15 @@ function appendEvidenceEvent(
 
 /**
  * Verify the hash-linked evidence chain. A missing or empty chain (a review
- * persisted before evidence existed) verifies trivially; transitions rebuild
- * such a legacy chain deterministically before appending.
+ * persisted before evidence existed) verifies trivially — except in
+ * `correcting` status, which never predates evidence: `correcting` is only
+ * entered through `startCorrection`, which seeds the chain, so an empty
+ * chain there is broken, not legacy. Transitions rebuild such a legacy
+ * (non-correcting) chain deterministically before appending.
  */
 export function verifyReviewEvidence(review: Review): boolean {
   const evidence = review.evidence ?? [];
-  if (!Array.isArray(evidence) || evidence.length === 0) return true;
+  if (!Array.isArray(evidence) || evidence.length === 0) return review.status !== 'correcting';
   for (let index = 0; index < evidence.length; index += 1) {
     const event = evidence[index];
     if (event.seq !== index) return false;
@@ -147,7 +174,7 @@ export function verifyReviewEvidence(review: Review): boolean {
   // findings, verdict, diff or ack fields leaves the hashes above intact,
   // so without these cross-checks it would pass the next transition.
   if (evidence[0].kind !== 'started') return false;
-  if (evidence[0].diffSha256 !== review.diffSha256) return false;
+  const startedEvent = evidence[0];
 
   let cursor = 1;
   const findingEvents: ReviewEvidenceEvent[] = [];
@@ -158,6 +185,21 @@ export function verifyReviewEvidence(review: Review): boolean {
   let sealedEvent: ReviewEvidenceEvent | undefined;
   if (cursor < evidence.length && evidence[cursor].kind === 'sealed') {
     sealedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  let correctionStartedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'correction_started') {
+    correctionStartedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  const addressedEvents: ReviewEvidenceEvent[] = [];
+  while (cursor < evidence.length && evidence[cursor].kind === 'finding_addressed') {
+    addressedEvents.push(evidence[cursor]);
+    cursor += 1;
+  }
+  let correctionValidatedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'correction_validated') {
+    correctionValidatedEvent = evidence[cursor];
     cursor += 1;
   }
   let acknowledgedEvent: ReviewEvidenceEvent | undefined;
@@ -181,12 +223,49 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.message !== finding.message) return false;
   }
 
+  if (startedEvent.diffSha256 !== (sealedEvent ? sealedEvent.diffSha256 : review.diffSha256)) return false;
+
   if (sealedEvent) {
-    if (sealedEvent.verdict !== review.verdict) return false;
+    if (sealedEvent.verdict !== (correctionStartedEvent ? 'changes_requested' : review.verdict)) return false;
     if (sealedEvent.findingsCount !== findings.length) return false;
-    if (sealedEvent.diffSha256 !== review.diffSha256) return false;
+    if (sealedEvent.diffSha256 !== (correctionValidatedEvent ? startedEvent.diffSha256 : review.diffSha256)) return false;
   }
   if ((review.status === 'verdict_ready' || review.status === 'acknowledged') && !sealedEvent) return false;
+
+  if (correctionStartedEvent) {
+    if (!sealedEvent) return false;
+    if (correctionStartedEvent.verdict !== 'changes_requested') return false;
+    if (correctionStartedEvent.findingsCount !== findings.length) return false;
+  }
+  if (correctionValidatedEvent && !correctionStartedEvent) return false;
+  if (addressedEvents.length > 0 && !correctionStartedEvent) return false;
+
+  const addressedIndexes = new Set<number>();
+  findings.forEach((finding, index) => {
+    if (finding.addressedBy !== undefined) addressedIndexes.add(index);
+  });
+  if (addressedEvents.length !== addressedIndexes.size) return false;
+  const seenAddressed = new Set<number>();
+  for (const event of addressedEvents) {
+    const findingIndex = event.findingIndex;
+    if (findingIndex === undefined || !addressedIndexes.has(findingIndex) || seenAddressed.has(findingIndex)) return false;
+    seenAddressed.add(findingIndex);
+    const finding = findings[findingIndex];
+    if (event.attestedBy !== finding.addressedBy) return false;
+    if (event.at !== finding.addressedAt) return false;
+  }
+
+  if (correctionValidatedEvent) {
+    if (review.status !== 'verdict_ready' && review.status !== 'acknowledged') return false;
+    if (correctionValidatedEvent.verdict !== review.verdict) return false;
+    if (correctionValidatedEvent.findingsCount !== findings.length) return false;
+    if (correctionValidatedEvent.diffSha256 !== review.diffSha256) return false;
+    const addressedBlockers = findings.filter((finding) => finding.severity === 'blocker' && finding.addressedBy !== undefined).length;
+    if (correctionValidatedEvent.addressedCount !== addressedBlockers) return false;
+  }
+  if (review.status === 'correcting' && (!correctionStartedEvent || correctionValidatedEvent)) return false;
+  if (correctionStartedEvent && !correctionValidatedEvent && review.status !== 'correcting') return false;
+  if (acknowledgedEvent && correctionStartedEvent && !correctionValidatedEvent) return false;
 
   if (acknowledgedEvent) {
     if (review.status !== 'acknowledged') return false;
@@ -238,6 +317,12 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
 
 function evidenceForTransition(review: Review): ReviewEvidenceEvent[] {
   const evidence = review.evidence ?? [];
+  // A correcting review always carries evidence (startCorrection seeds it);
+  // rebuilding an empty chain here would omit correction_started and strand
+  // the review on a chain that fails its own verification, so fail closed.
+  if ((!Array.isArray(evidence) || evidence.length === 0) && review.status === 'correcting') {
+    throw new Error('review evidence chain is broken');
+  }
   if (!Array.isArray(evidence) || evidence.length === 0) return rebuildEvidence(review);
   if (!verifyReviewEvidence(review)) throw new Error('review evidence chain is broken');
   return evidence.map((event) => ({ ...event }));
@@ -329,6 +414,19 @@ function validateFindingFields(finding: Finding, fail: (reason: string) => Error
   if (finding.attestedBy !== undefined) {
     if (typeof finding.attestedBy !== 'string' || finding.attestedBy.trim().length === 0 || finding.attestedBy.trim().length > 200) {
       throw fail('invalid finding attestedBy: must be at most 200 characters');
+    }
+  }
+  if ((finding.addressedBy === undefined) !== (finding.addressedAt === undefined)) {
+    throw fail('addressedBy and addressedAt must appear together');
+  }
+  if (finding.addressedBy !== undefined) {
+    if (typeof finding.addressedBy !== 'string' || finding.addressedBy.trim().length === 0 || finding.addressedBy.trim().length > 200) {
+      throw fail('invalid finding addressedBy: must be at most 200 characters');
+    }
+  }
+  if (finding.addressedAt !== undefined) {
+    if (typeof finding.addressedAt !== 'string' || finding.addressedAt.length === 0) {
+      throw fail('invalid finding addressedAt: must be a non-empty string');
     }
   }
   if (typeof finding.recordedAt !== 'string' || finding.recordedAt.length === 0) {
@@ -473,6 +571,177 @@ export function sealReview(review: Review, now: string): Review {
   };
 }
 
+export function startCorrection(review: Review, now: string): Review {
+  if ((review.evidence ?? []).some((event) => event.kind === 'correction_started')) {
+    throw new Error('correction round already applied to this review');
+  }
+  if (review.status !== 'verdict_ready') {
+    throw new Error(`cannot start correction on a ${review.status} review`);
+  }
+  if (review.verdict !== 'changes_requested') {
+    throw new Error('only a changes_requested verdict can enter correction');
+  }
+  // Fail fast before the round is consumed: a pathless blocker can never
+  // derive correction scope, so entering `correcting` would strand the
+  // review in a state with no exit. `validateCorrection` keeps the same
+  // check as defense-in-depth.
+  review.findings.forEach((finding, index) => {
+    if (finding.severity === 'blocker' && finding.path === undefined) {
+      throw new Error(`blocker finding ${index} cites no frozen path; correction scope cannot be derived`);
+    }
+  });
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'correction_started',
+    at: now,
+    verdict: review.verdict,
+    findingsCount: review.findings.length,
+  });
+  return {
+    ...cloneReview(review),
+    status: 'correcting',
+    evidence: [...evidence, event],
+    updatedAt: now,
+  };
+}
+
+export function markFindingAddressed(
+  review: Review,
+  findingIndex: number,
+  input: { by: string; now: string },
+): Review {
+  if (review.status !== 'correcting') {
+    throw new Error(`cannot address findings on a ${review.status} review`);
+  }
+  if (typeof input.by !== 'string' || input.by.trim().length === 0 || input.by.trim().length > 200) {
+    throw new Error('invalid finding acknowledgement: by must be at most 200 characters');
+  }
+  const by = input.by.trim();
+  if (
+    typeof findingIndex !== 'number' ||
+    !Number.isInteger(findingIndex) ||
+    findingIndex < 0 ||
+    findingIndex >= review.findings.length
+  ) {
+    throw new Error(`finding index out of range: ${findingIndex}`);
+  }
+  const target = review.findings[findingIndex];
+  if (target.severity !== 'blocker') {
+    throw new Error('only blocker findings can be addressed');
+  }
+  if (target.addressedBy !== undefined) {
+    throw new Error(`finding already addressed: ${findingIndex}`);
+  }
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'finding_addressed',
+    at: input.now,
+    findingIndex,
+    attestedBy: by,
+  });
+  return {
+    ...cloneReview(review),
+    findings: review.findings.map((finding, index) =>
+      index === findingIndex ? { ...finding, addressedAt: input.now, addressedBy: by } : { ...finding },
+    ),
+    evidence: [...evidence, event],
+    updatedAt: input.now,
+  };
+}
+
+function frozenFilesEqual(left: FrozenFile, right: FrozenFile): boolean {
+  return (
+    left.path === right.path &&
+    left.sha256 === right.sha256 &&
+    left.size === right.size &&
+    left.lineCount === right.lineCount &&
+    (left.deleted === true) === (right.deleted === true)
+  );
+}
+
+export function validateCorrection(
+  review: Review,
+  recaptured: { diffSha256: string; frozenFiles: readonly FrozenFile[] },
+  now: string,
+): Review {
+  if (review.status !== 'correcting') {
+    throw new Error(`cannot validate correction on a ${review.status} review`);
+  }
+  const evidence = evidenceForTransition(review);
+
+  const unaddressed: number[] = [];
+  review.findings.forEach((finding, index) => {
+    if (finding.severity === 'blocker' && finding.addressedBy === undefined) unaddressed.push(index);
+  });
+  if (unaddressed.length > 0) {
+    throw new Error(`unaddressed blocker findings: ${unaddressed.join(', ')}`);
+  }
+
+  const allowed: string[] = [];
+  for (let index = 0; index < review.findings.length; index += 1) {
+    const finding = review.findings[index];
+    if (finding.severity !== 'blocker') continue;
+    if (finding.path === undefined) {
+      throw new Error(`blocker finding ${index} cites no frozen path; correction scope cannot be derived`);
+    }
+    if (!allowed.includes(finding.path)) allowed.push(finding.path);
+  }
+
+  const validatedFiles = validateFrozenFiles(recaptured.frozenFiles, (reason) =>
+    new Error(`invalid correction manifest: ${reason}`),
+  );
+
+  const originalByPath = new Map((review.frozenFiles ?? []).map((file) => [file.path, file]));
+  const recapturedByPath = new Map(validatedFiles.map((file) => [file.path, file]));
+  const changed: string[] = [];
+  for (const file of validatedFiles) {
+    const original = originalByPath.get(file.path);
+    if (!original || !frozenFilesEqual(original, file)) changed.push(file.path);
+  }
+  for (const file of review.frozenFiles ?? []) {
+    if (!recapturedByPath.has(file.path)) changed.push(file.path);
+  }
+  for (const path of changed) {
+    if (!allowed.includes(path)) {
+      throw new Error(`correction changes a file outside the scope of blocker findings: ${path}`);
+    }
+  }
+  for (const path of allowed) {
+    if (!changed.includes(path)) {
+      throw new Error(`blocker-cited file unchanged by correction: ${path}`);
+    }
+  }
+
+  const verdict: ReviewVerdict = review.findings.some(
+    (finding) => finding.severity === 'blocker' && finding.addressedBy === undefined,
+  )
+    ? 'changes_requested'
+    : 'approved';
+  const addressedCount = review.findings.filter(
+    (finding) => finding.severity === 'blocker' && finding.addressedBy !== undefined,
+  ).length;
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'correction_validated',
+    at: now,
+    verdict,
+    findingsCount: review.findings.length,
+    diffSha256: recaptured.diffSha256,
+    addressedCount,
+  });
+  const { acknowledgedAt: _acknowledgedAt, ackBy: _ackBy, ...withoutAck } = cloneReview(review);
+  return {
+    ...withoutAck,
+    diffSha256: recaptured.diffSha256,
+    filesChanged: validatedFiles.map((file) => file.path),
+    frozenFiles: validatedFiles,
+    findings: review.findings.map((finding) => ({ ...finding })),
+    evidence: [...evidence, event],
+    status: 'verdict_ready',
+    verdict,
+    updatedAt: now,
+  };
+}
+
 export function acknowledgeReview(review: Review, input: { now: string; by?: string }): Review {
   if (review.status !== 'verdict_ready') {
     throw new Error(`cannot acknowledge a ${review.status} review`);
@@ -584,6 +853,12 @@ function validateEvidenceEvents(
     if (entry.diffSha256 !== undefined && (typeof entry.diffSha256 !== 'string' || !SHA256_RE.test(entry.diffSha256))) {
       throw fail(`${at}.diffSha256 must be a 64-character hex digest`);
     }
+    if (
+      entry.addressedCount !== undefined &&
+      (typeof entry.addressedCount !== 'number' || !Number.isInteger(entry.addressedCount) || entry.addressedCount < 0)
+    ) {
+      throw fail(`${at}.addressedCount must be a non-negative integer`);
+    }
     for (const field of ['attestedBy', 'ackBy'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
@@ -606,6 +881,7 @@ function validateEvidenceEvents(
       ...(entry.findingsCount !== undefined ? { findingsCount: entry.findingsCount as number } : {}),
       ...(entry.diffSha256 !== undefined ? { diffSha256: entry.diffSha256 as string } : {}),
       ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+      ...(entry.addressedCount !== undefined ? { addressedCount: entry.addressedCount as number } : {}),
       hash: entry.hash,
     };
   });
@@ -656,6 +932,8 @@ export function validateReviewShape(value: unknown): Review {
       ...(entry.path !== undefined ? { path: entry.path as string } : {}),
       ...(entry.line !== undefined ? { line: entry.line as number } : {}),
       ...(entry.attestedBy !== undefined ? { attestedBy: entry.attestedBy as string } : {}),
+      ...(entry.addressedAt !== undefined ? { addressedAt: entry.addressedAt as string } : {}),
+      ...(entry.addressedBy !== undefined ? { addressedBy: entry.addressedBy as string } : {}),
       message: entry.message as string,
       recordedAt: entry.recordedAt as string,
     };
@@ -666,6 +944,9 @@ export function validateReviewShape(value: unknown): Review {
   const status = value.status as ReviewStatus;
   if ((status === 'verdict_ready' || status === 'acknowledged') && value.verdict === undefined) {
     throw fail('verdict is required once a review is sealed');
+  }
+  if (status === 'correcting' && value.verdict !== 'changes_requested') {
+    throw fail('correcting review must carry the changes_requested verdict');
   }
   if (status === 'acknowledged' && typeof value.acknowledgedAt !== 'string') {
     throw fail('acknowledgedAt is required once a review is acknowledged');

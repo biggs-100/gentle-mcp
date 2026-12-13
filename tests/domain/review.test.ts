@@ -15,12 +15,17 @@ import {
   captureFinding,
   capturedLenses,
   createReview,
+  hashEvidenceEvent,
+  markFindingAddressed,
   sealReview,
+  startCorrection,
+  validateCorrection,
   validateReviewShape,
   verdictFor,
   verifyReviewEvidence,
   type Finding,
   type Review,
+  type ReviewEvidenceEvent,
   type ReviewLens,
 } from '../../src/domain/review.ts';
 
@@ -469,6 +474,437 @@ describe('frozen candidate manifest', () => {
     assert.throws(
       () => validateReviewShape({ ...review, frozenFiles: [{ path: 'src/app.ts', sha256: 'short', size: 1, lineCount: 1 }] }),
       /invalid review shape: frozenFiles\[0\]\.sha256/,
+    );
+  });
+});
+
+describe('correction round', () => {
+  const T_CORRECTION = '2026-01-01T03:00:00.000Z';
+  const T_ADDRESSED = '2026-01-01T04:00:00.000Z';
+  const T_VALIDATED = '2026-01-01T05:00:00.000Z';
+  const T_ACKED = '2026-01-01T06:00:00.000Z';
+  const NEW_SHA = 'c'.repeat(64);
+  const appFrozen = { path: 'src/app.ts', sha256: 'b'.repeat(64), size: 10, lineCount: 2 };
+  const otherFrozen = { path: 'src/other.ts', sha256: 'd'.repeat(64), size: 5, lineCount: 1 };
+  const appFixed = { path: 'src/app.ts', sha256: 'e'.repeat(64), size: 12, lineCount: 3 };
+  const otherChanged = { path: 'src/other.ts', sha256: 'f'.repeat(64), size: 6, lineCount: 1 };
+
+  function blockerSealed(): Review {
+    let review = createReview({
+      id: 'r-corr',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return sealReview(review, EVEN_LATER);
+  }
+
+  function correcting(): Review {
+    return startCorrection(blockerSealed(), T_CORRECTION);
+  }
+
+  function addressed(): Review {
+    return markFindingAddressed(correcting(), 0, { by: 'fixer', now: T_ADDRESSED });
+  }
+
+  function validated(): Review {
+    return validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+  }
+
+  const newFrozen = { path: 'src/new.ts', sha256: '9'.repeat(64), size: 4, lineCount: 1 };
+
+  // Two blockers (indexes 0 and 1) citing the same frozen path.
+  function twoBlockerSealed(): Review {
+    let review = createReview({
+      id: 'r-corr-two',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('readability', { severity: 'blocker', path: 'src/app.ts', line: 2 }), LATER);
+    review = captureFinding(review, finding('reliability'), LATER);
+    review = captureFinding(review, finding('resilience'), LATER);
+    return sealReview(review, EVEN_LATER);
+  }
+
+  function twoBlockerAddressed(): Review {
+    let review = startCorrection(twoBlockerSealed(), T_CORRECTION);
+    review = markFindingAddressed(review, 0, { by: 'fixer', now: T_ADDRESSED });
+    review = markFindingAddressed(review, 1, { by: 'fixer', now: T_ADDRESSED });
+    return review;
+  }
+
+  // Re-sequences and re-hashes events with the exported canonical
+  // `hashEvidenceEvent`, so the INTERNAL hash chain stays valid and only the
+  // cross-check against the stored fields can fail.
+  function rechainEvidence(events: readonly ReviewEvidenceEvent[]): ReviewEvidenceEvent[] {
+    let prevHash = REVIEW_EVIDENCE_GENESIS;
+    return events.map((event, index) => {
+      const candidate: ReviewEvidenceEvent = { ...event, seq: index, prevHash, hash: REVIEW_EVIDENCE_GENESIS };
+      const hash = hashEvidenceEvent(candidate);
+      const rechained: ReviewEvidenceEvent = { ...candidate, hash };
+      prevHash = hash;
+      return rechained;
+    });
+  }
+
+  // Proves a rechained chain is internally hash-valid (implementation-agreeing),
+  // so a later verify/transition rejection comes from the cross-check against
+  // the stored fields — not from a hash mismatch.
+  function assertHashesAgree(evidence: readonly ReviewEvidenceEvent[]): void {
+    for (const event of evidence) {
+      assert.equal(event.hash, hashEvidenceEvent(event), `event ${event.seq} (${event.kind}) hash must agree with hashEvidenceEvent`);
+    }
+  }
+
+  test('startCorrection moves a changes_requested review to correcting and appends correction_started', () => {
+    const review = correcting();
+    assert.equal(review.status, 'correcting');
+    assert.equal(review.verdict, 'changes_requested');
+    const event = review.evidence[review.evidence.length - 1];
+    assert.equal(event.kind, 'correction_started');
+    assert.equal(event.at, T_CORRECTION);
+    assert.equal(event.verdict, 'changes_requested');
+    assert.equal(event.findingsCount, 4);
+    assert.equal(verifyReviewEvidence(review), true);
+  });
+
+  test('startCorrection rejects a capturing review', () => {
+    assert.throws(() => startCorrection(baseReview(), T_CORRECTION), /cannot start correction on a capturing review/);
+  });
+
+  test('startCorrection rejects an approved verdict', () => {
+    const approved = sealReview(reviewWithAllLenses(), LATER);
+    assert.throws(() => startCorrection(approved, T_CORRECTION), /only a changes_requested verdict can enter correction/);
+  });
+
+  test('startCorrection rejects a second correction round', () => {
+    assert.throws(() => startCorrection(correcting(), T_VALIDATED), /correction round already applied to this review/);
+    const validated = validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.throws(() => startCorrection(validated, T_ACKED), /correction round already applied to this review/);
+  });
+
+  test('markFindingAddressed stamps the blocker and appends finding_addressed', () => {
+    const review = addressed();
+    assert.equal(review.findings[0].addressedBy, 'fixer');
+    assert.equal(review.findings[0].addressedAt, T_ADDRESSED);
+    const event = review.evidence[review.evidence.length - 1];
+    assert.equal(event.kind, 'finding_addressed');
+    assert.equal(event.findingIndex, 0);
+    assert.equal(event.attestedBy, 'fixer');
+    assert.equal(event.at, T_ADDRESSED);
+    assert.equal(verifyReviewEvidence(review), true);
+  });
+
+  test('markFindingAddressed rejects wrong status, bad index, non-blocker, blank by and double-address', () => {
+    assert.throws(
+      () => markFindingAddressed(blockerSealed(), 0, { by: 'fixer', now: T_ADDRESSED }),
+      /cannot address findings on a verdict_ready review/,
+    );
+    assert.throws(() => markFindingAddressed(correcting(), 99, { by: 'fixer', now: T_ADDRESSED }), /finding index out of range: 99/);
+    assert.throws(() => markFindingAddressed(correcting(), -1, { by: 'fixer', now: T_ADDRESSED }), /finding index out of range: -1/);
+    assert.throws(() => markFindingAddressed(correcting(), 1, { by: 'fixer', now: T_ADDRESSED }), /only blocker findings can be addressed/);
+    assert.throws(() => markFindingAddressed(correcting(), 0, { by: '   ', now: T_ADDRESSED }), /by must be at most 200 characters/);
+    assert.throws(() => markFindingAddressed(addressed(), 0, { by: 'fixer', now: T_ADDRESSED }), /finding already addressed: 0/);
+  });
+
+  test('validateCorrection rejects an unaddressed blocker', () => {
+    assert.throws(
+      () => validateCorrection(correcting(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /unaddressed blocker findings: 0/,
+    );
+  });
+
+  test('startCorrection rejects a blocker that cites no frozen path without consuming the round', () => {
+    let review = createReview({
+      id: 'r-pathless',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [appFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker' }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    const sealed = sealReview(review, EVEN_LATER);
+    assert.equal(sealed.status, 'verdict_ready');
+    assert.throws(
+      () => startCorrection(sealed, T_CORRECTION),
+      /blocker finding 0 cites no frozen path; correction scope cannot be derived/,
+    );
+    assert.equal(sealed.status, 'verdict_ready', 'a rejected start must not move the review to correcting');
+    assert.equal(
+      sealed.evidence.some((event) => event.kind === 'correction_started'),
+      false,
+      'a rejected start must not append correction_started or consume the round',
+    );
+    assert.equal(verifyReviewEvidence(sealed), true);
+  });
+
+  test('validateCorrection rejects a change outside the blocker-cited scope', () => {
+    assert.throws(
+      () => validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFrozen, otherChanged] }, T_VALIDATED),
+      /correction changes a file outside the scope of blocker findings: src\/other\.ts/,
+    );
+  });
+
+  test('validateCorrection rejects a cited file the correction left unchanged', () => {
+    assert.throws(
+      () => validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFrozen, otherFrozen] }, T_VALIDATED),
+      /blocker-cited file unchanged by correction: src\/app\.ts/,
+    );
+  });
+
+  test('validateCorrection rejects a recaptured manifest containing a new path outside the blocker scope', () => {
+    assert.throws(
+      () => validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen, newFrozen] }, T_VALIDATED),
+      /outside the scope of blocker findings: src\/new\.ts/,
+    );
+  });
+
+  test('validateCorrection succeeds when a blocker-cited path drops out of the recaptured manifest', () => {
+    const validated = validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [otherFrozen] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.deepEqual(validated.frozenFiles, [otherFrozen]);
+    assert.equal(
+      validated.frozenFiles.some((file) => file.path === 'src/app.ts'),
+      false,
+      'the adopted manifest must no longer contain the dropped cited path',
+    );
+    assert.deepEqual(validated.filesChanged, ['src/other.ts']);
+    assert.equal(verifyReviewEvidence(validated), true);
+  });
+
+  test('validateCorrection rejects a deleted-flag flip on an uncited frozen entry', () => {
+    assert.throws(
+      () => validateCorrection(
+        addressed(),
+        { diffSha256: NEW_SHA, frozenFiles: [appFixed, { ...otherFrozen, deleted: true }] },
+        T_VALIDATED,
+      ),
+      /outside the scope of blocker findings: src\/other\.ts/,
+    );
+  });
+
+  test('validateCorrection approves two blockers citing the same path and counts both addressed', () => {
+    const validated = validateCorrection(
+      twoBlockerAddressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] },
+      T_VALIDATED,
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    const event = validated.evidence[validated.evidence.length - 1];
+    assert.equal(event.kind, 'correction_validated');
+    assert.equal(event.addressedCount, 2);
+    assert.equal(verifyReviewEvidence(validated), true);
+  });
+
+  test('validateCorrection rejects when neither of two blockers is addressed, naming both indexes', () => {
+    const correcting = startCorrection(twoBlockerSealed(), T_CORRECTION);
+    assert.throws(
+      () => validateCorrection(correcting, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /unaddressed blocker findings: 0, 1/,
+    );
+  });
+
+  test('validateCorrection rejects a malformed recaptured manifest', () => {
+    assert.throws(
+      () => validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [{ path: 'src/app.ts', sha256: 'short', size: 1, lineCount: 1 }] }, T_VALIDATED),
+      /invalid correction manifest/,
+    );
+  });
+
+  test('validateCorrection approves when only blocker-cited files changed and every blocker is addressed', () => {
+    const validated = validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.equal(validated.diffSha256, NEW_SHA);
+    assert.deepEqual(validated.frozenFiles, [appFixed, otherFrozen]);
+    assert.deepEqual(validated.filesChanged, ['src/app.ts', 'src/other.ts']);
+    assert.equal(validated.updatedAt, T_VALIDATED);
+    assert.deepEqual(
+      validated.evidence.map((event) => event.kind),
+      ['started', 'finding_captured', 'finding_captured', 'finding_captured', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated'],
+    );
+    const event = validated.evidence[validated.evidence.length - 1];
+    assert.equal(event.verdict, 'approved');
+    assert.equal(event.findingsCount, 4);
+    assert.equal(event.diffSha256, NEW_SHA);
+    assert.equal(event.addressedCount, 1);
+    assert.equal(verifyReviewEvidence(validated), true);
+    const acked = acknowledgeReview(validated, { now: T_ACKED, by: 'ada' });
+    assert.equal(acked.status, 'acknowledged');
+    assert.equal(verifyReviewEvidence(acked), true);
+  });
+
+  test('tampering the corrected verdict or addressedBy breaks verification', () => {
+    const validated = validateCorrection(addressed(), { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.equal(verifyReviewEvidence({ ...validated, verdict: 'changes_requested' }), false);
+    const byTampered: Review = {
+      ...validated,
+      findings: validated.findings.map((finding, index) => (index === 0 ? { ...finding, addressedBy: 'mallory' } : finding)),
+    };
+    assert.equal(verifyReviewEvidence(byTampered), false);
+  });
+
+  test('tampering a correcting review status to verdict_ready mid-round breaks verification', () => {
+    const mid: Review = { ...addressed(), status: 'verdict_ready' };
+    assert.equal(verifyReviewEvidence(mid), false);
+  });
+
+  test('changing stored addressedBy after validation breaks verification and blocks acknowledgement', () => {
+    const tampered: Review = {
+      ...validated(),
+      findings: validated().findings.map((finding, index) =>
+        index === 0 ? { ...finding, addressedBy: 'mallory' } : finding),
+    };
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(() => acknowledgeReview(tampered, { now: T_ACKED, by: 'ada' }), /evidence chain is broken/);
+  });
+
+  test('a duplicate finding_addressed event rechained internally still fails the cross-check and blocks validation', () => {
+    const source = addressed();
+    const duplicated = source.evidence.filter((event) => event.kind === 'finding_addressed')[0];
+    const evidence = rechainEvidence([...source.evidence, { ...duplicated }]);
+    // The internal chain stays valid: only the duplicate cross-check can fail.
+    assertHashesAgree(evidence);
+    assert.equal(evidence[evidence.length - 1].kind, 'finding_addressed');
+    const tampered: Review = { ...source, evidence };
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(
+      () => validateCorrection(tampered, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /evidence chain is broken/,
+    );
+  });
+
+  test('an incremented correction_validated addressedCount rechained internally fails verification and blocks acknowledgement', () => {
+    const source = validated();
+    const evidence = rechainEvidence(source.evidence.map((event) =>
+      event.kind === 'correction_validated' ? { ...event, addressedCount: (event.addressedCount ?? 0) + 1 } : event));
+    assertHashesAgree(evidence);
+    const tampered: Review = { ...source, evidence };
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(() => acknowledgeReview(tampered, { now: T_ACKED, by: 'ada' }), /evidence chain is broken/);
+  });
+
+  test('a sealed changes_requested review forced to correcting without correction_started fails verification and blocks addressing', () => {
+    const forced: Review = { ...blockerSealed(), status: 'correcting' };
+    assert.equal(forced.evidence.some((event) => event.kind === 'correction_started'), false);
+    assert.equal(verifyReviewEvidence(forced), false);
+    assert.throws(() => markFindingAddressed(forced, 0, { by: 'fixer', now: T_ADDRESSED }), /evidence chain is broken/);
+  });
+
+  test('a correcting review with an empty evidence chain fails verification and blocks addressing and validation', () => {
+    const correctingReview = correcting();
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = correctingReview;
+    const stripped = validateReviewShape(rawWithoutEvidence);
+    assert.equal(stripped.status, 'correcting');
+    assert.deepEqual(stripped.evidence, []);
+    assert.equal(verifyReviewEvidence(stripped), false);
+    assert.throws(() => markFindingAddressed(stripped, 0, { by: 'fixer', now: T_ADDRESSED }), /evidence chain is broken/);
+    assert.throws(
+      () => validateCorrection(stripped, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /evidence chain is broken/,
+    );
+  });
+
+  test('a legacy verdict_ready review without evidence starts correction, addresses and validates with a rebuilt chain', () => {
+    const sealed = blockerSealed();
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = sealed;
+    const legacy = validateReviewShape(rawWithoutEvidence);
+    assert.equal(legacy.status, 'verdict_ready');
+    assert.deepEqual(legacy.evidence, []);
+    assert.equal(verifyReviewEvidence(legacy), true);
+    const correctingReview = startCorrection(legacy, T_CORRECTION);
+    assert.equal(correctingReview.status, 'correcting');
+    assert.equal(verifyReviewEvidence(correctingReview), true);
+    const addressedReview = markFindingAddressed(correctingReview, 0, { by: 'fixer', now: T_ADDRESSED });
+    const validated = validateCorrection(addressedReview, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.equal(verifyReviewEvidence(validated), true);
+    assert.deepEqual(
+      validated.evidence.map((event) => event.kind),
+      ['started', 'finding_captured', 'finding_captured', 'finding_captured', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated'],
+    );
+  });
+
+  test('an acknowledged event after correction_started without correction_validated fails verification', () => {
+    const source = addressed();
+    const acknowledgedEvent: ReviewEvidenceEvent = {
+      seq: source.evidence.length,
+      kind: 'acknowledged',
+      at: T_ACKED,
+      prevHash: REVIEW_EVIDENCE_GENESIS,
+      hash: REVIEW_EVIDENCE_GENESIS,
+      ackBy: 'ada',
+      verdict: 'approved',
+      diffSha256: source.diffSha256,
+    };
+    const tampered: Review = {
+      ...source,
+      status: 'acknowledged',
+      verdict: 'approved',
+      acknowledgedAt: T_ACKED,
+      ackBy: 'ada',
+      evidence: rechainEvidence([...source.evidence, acknowledgedEvent]),
+    };
+    assert.equal(tampered.evidence.some((event) => event.kind === 'correction_started'), true);
+    assert.equal(tampered.evidence.some((event) => event.kind === 'correction_validated'), false);
+    assertHashesAgree(tampered.evidence);
+    assert.equal(verifyReviewEvidence(tampered), false);
+  });
+
+  test('validateReviewShape rejects a correcting review without the changes_requested verdict', () => {
+    const review = correcting();
+    assert.deepEqual(validateReviewShape(review), review);
+    const { verdict: _omittedVerdict, ...withoutVerdict } = review;
+    assert.throws(
+      () => validateReviewShape(withoutVerdict),
+      /correcting review must carry the changes_requested verdict/,
+    );
+    assert.throws(
+      () => validateReviewShape({ ...review, verdict: 'approved' }),
+      /correcting review must carry the changes_requested verdict/,
+    );
+  });
+
+  test('addressed fields must appear together in validateReviewShape and the state parser; correcting parses', () => {
+    const review = correcting();
+    assert.deepEqual(validateReviewShape(review), review);
+    const mismatched = {
+      ...addressed(),
+      findings: addressed().findings.map((finding, index) =>
+        index === 0
+          ? { lens: finding.lens, severity: finding.severity, path: finding.path, line: finding.line, message: finding.message, recordedAt: finding.recordedAt, addressedBy: 'fixer' }
+          : finding),
+    };
+    assert.throws(() => validateReviewShape(mismatched), /addressedBy and addressedAt must appear together/);
+    const persisted = {
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    };
+    assert.equal(parseProjectState(persisted).reviews[0].status, 'correcting');
+    assert.throws(
+      () => parseProjectState({ ...persisted, reviews: [mismatched] }),
+      /addressedBy and addressedAt must appear together/,
     );
   });
 });

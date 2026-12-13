@@ -122,7 +122,7 @@ const contextOutputSchema = z.union([
       openReviews: z.array(
         z.object({
           id: z.string(),
-          status: z.enum(['capturing', 'verdict_ready']),
+          status: z.enum(['capturing', 'verdict_ready', 'correcting']),
           filesChangedCount: z.number(),
         }),
       ),
@@ -137,7 +137,7 @@ const contextOutputSchema = z.union([
 ]);
 const reviewLensSchema = z.enum(['risk', 'readability', 'reliability', 'resilience']);
 const findingSeveritySchema = z.enum(['blocker', 'warning', 'suggestion']);
-const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'acknowledged']);
+const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
 const reviewFindingSchema = z.object({
   lens: reviewLensSchema,
   severity: findingSeveritySchema,
@@ -145,6 +145,8 @@ const reviewFindingSchema = z.object({
   line: z.number().int().optional(),
   message: z.string(),
   attestedBy: z.string().optional(),
+  addressedAt: z.string().optional(),
+  addressedBy: z.string().optional(),
   recordedAt: z.string(),
 });
 const frozenFileSchema = z.object({
@@ -156,7 +158,7 @@ const frozenFileSchema = z.object({
 });
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
-  kind: z.enum(['started', 'finding_captured', 'sealed', 'acknowledged']),
+  kind: z.enum(['started', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']),
   at: z.string(),
   prevHash: z.string(),
   hash: z.string(),
@@ -171,6 +173,7 @@ const reviewEvidenceEventSchema = z.object({
   findingsCount: z.number().int().optional(),
   diffSha256: z.string().optional(),
   ackBy: z.string().optional(),
+  addressedCount: z.number().int().optional(),
 });
 const reviewSchema = z.object({
   id: z.string(),
@@ -202,6 +205,8 @@ const reviewSummarySchema = z.object({
   evidenceCount: z.number(),
   evidenceTipHash: z.string().optional(),
   burned: z.boolean(),
+  inCorrection: z.boolean(),
+  correctionValidated: z.boolean(),
   capturedLenses: z.array(reviewLensSchema),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -498,6 +503,70 @@ export function createServer(
     async ({ projectPath, reviewId }) => {
       try {
         return success({ review: await reviews.seal(resolve(projectPath ?? process.cwd()), reviewId) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_correction_start',
+    {
+      description: 'Start the single bounded correction round on a sealed changes_requested review. There is one correction round only: a second round is rejected. Only blocker-cited frozen paths may change during the correction; other files must stay untouched.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId }) => {
+      try {
+        return success({ review: reviews.startCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_finding_addressed',
+    {
+      description: 'Mark one blocker finding as addressed during the correction round, attesting who fixed it (by). Only blocker findings can be addressed, each at most once. Only blocker-cited frozen paths may change during the correction.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        findingIndex: z.number().int().min(0),
+        by: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, findingIndex, by }) => {
+      try {
+        return success({
+          review: reviews.markAddressed(resolve(projectPath ?? process.cwd()), reviewId, { findingIndex, by }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_correction_validate',
+    {
+      description: 'Validate the correction against the frozen manifest: every blocker must be addressed, only blocker-cited frozen paths may change, and every blocker-cited file must have changed. On success the review is re-verdicted (approved when all blockers are addressed) over the recaptured manifest. One correction round only.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId }) => {
+      try {
+        return success({ review: await reviews.validateCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
       } catch (error) {
         return failure(error);
       }

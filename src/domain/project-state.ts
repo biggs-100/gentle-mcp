@@ -208,9 +208,9 @@ function parseTasks(value: unknown): Task[] {
 
 const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience']);
 const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
-const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'acknowledged']);
+const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
 const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
-const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'sealed', 'acknowledged']);
+const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']);
 
 /**
  * Validate persisted review entries. The narrow checks are duplicated here
@@ -284,6 +284,9 @@ function parseReviews(value: unknown): Review[] {
     if ((entry.status === 'verdict_ready' || entry.status === 'acknowledged') && entry.verdict === undefined) {
       throw invalid(`${at}.verdict is required once a review is sealed`);
     }
+    if (entry.status === 'correcting' && entry.verdict !== 'changes_requested') {
+      throw invalid(`${at}: correcting review must carry the changes_requested verdict`);
+    }
     if (entry.status === 'acknowledged' && typeof entry.acknowledgedAt !== 'string') {
       throw invalid(`${at}.acknowledgedAt is required once a review is acknowledged`);
     }
@@ -312,6 +315,15 @@ function parseReviews(value: unknown): Review[] {
       if (item.attestedBy !== undefined && (typeof item.attestedBy !== 'string' || item.attestedBy.trim().length === 0 || item.attestedBy.trim().length > 200)) {
         throw invalid(`${itemAt}.attestedBy must be at most 200 characters`);
       }
+      if ((item.addressedBy === undefined) !== (item.addressedAt === undefined)) {
+        throw invalid(`${itemAt}.addressedBy and addressedAt must appear together`);
+      }
+      if (item.addressedBy !== undefined && (typeof item.addressedBy !== 'string' || item.addressedBy.trim().length === 0 || item.addressedBy.trim().length > 200)) {
+        throw invalid(`${itemAt}.addressedBy must be at most 200 characters`);
+      }
+      if (item.addressedAt !== undefined && (typeof item.addressedAt !== 'string' || item.addressedAt.length === 0)) {
+        throw invalid(`${itemAt}.addressedAt must be a non-empty string`);
+      }
       if (typeof item.recordedAt !== 'string' || item.recordedAt.length === 0) throw invalid(`${itemAt}.recordedAt must be a non-empty string`);
       return {
         lens: item.lens as Review['findings'][number]['lens'],
@@ -319,6 +331,8 @@ function parseReviews(value: unknown): Review[] {
         ...(item.path !== undefined ? { path: item.path as string } : {}),
         ...(item.line !== undefined ? { line: item.line as number } : {}),
         ...(item.attestedBy !== undefined ? { attestedBy: item.attestedBy as string } : {}),
+        ...(item.addressedAt !== undefined ? { addressedAt: item.addressedAt as string } : {}),
+        ...(item.addressedBy !== undefined ? { addressedBy: item.addressedBy as string } : {}),
         message: item.message,
         recordedAt: item.recordedAt,
       };
@@ -394,6 +408,12 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.ackBy must be at most 200 characters`);
       }
+      if (
+        item.addressedCount !== undefined &&
+        (typeof item.addressedCount !== 'number' || !Number.isInteger(item.addressedCount) || item.addressedCount < 0)
+      ) {
+        throw invalid(`${itemAt}.addressedCount must be a non-negative integer`);
+      }
       return {
         seq: item.seq,
         kind: item.kind as Review['evidence'][number]['kind'],
@@ -410,6 +430,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.findingsCount !== undefined ? { findingsCount: item.findingsCount as number } : {}),
         ...(item.diffSha256 !== undefined ? { diffSha256: item.diffSha256 as string } : {}),
         ...(item.ackBy !== undefined ? { ackBy: item.ackBy as string } : {}),
+        ...(item.addressedCount !== undefined ? { addressedCount: item.addressedCount as number } : {}),
         hash: item.hash,
       };
     });

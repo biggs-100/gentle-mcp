@@ -43,8 +43,18 @@ cannot be edited afterwards without breaking verification at the next
 transition. Summaries surface `evidenceCount`, `evidenceTipHash` and
 `burned`. Acknowledgement burns the review's authority and is terminal,
 and it only works on an `approved` verdict — a `changes_requested`
-review rejects `review_ack`; fix the code and start a new review
-instead.
+review rejects `review_ack`. For a `changes_requested` review, use its
+one bounded correction round when every blocker cites a frozen path:
+`review_correction_start` moves it to `correcting`, you fix the
+blockers, mark each one addressed with
+`review_finding_addressed {findingIndex, by}` naming who fixed it, and
+`review_correction_validate` recaptures the diff and checks it against
+the frozen manifest — only files cited by blocker findings may change,
+and every cited file must have changed. Validation recomputes the
+verdict over the new manifest (approved once every blocker is
+addressed), after which `review_ack` burns the review as usual. If a
+blocker cites no path or the fix outgrows the blocker-cited files, fix
+the code and start a new review instead.
 
 ## Rules
 
@@ -54,8 +64,12 @@ instead.
   sealed.
 - A missing-lens seal failure names the lenses still needed; capture those
   passes and seal again.
-- `changes_requested` means at least one blocker: fix the code, then start
-  a new review over the fixed diff. A `changes_requested` verdict cannot
-  be acknowledged — only an `approved` review burns on ack.
+- `changes_requested` means at least one blocker: if every blocker cites
+  a frozen path, use the one correction round (`review_correction_start`,
+  fix, address each blocker, then `review_correction_validate`), after
+  which `review_ack` can burn the approved review; if a blocker cites no
+  path or the fix outgrows the blocker-cited files, fix the code and
+  start a new review. A `changes_requested` verdict cannot be
+  acknowledged — only an `approved` review burns on ack.
 - Link the review to its task with `taskId` at `review_start` when there is
   one, so `review_list` filtered by task tells the whole story.
