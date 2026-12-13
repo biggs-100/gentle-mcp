@@ -256,12 +256,18 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.at !== finding.refutedAt) return false;
   }
 
-  if (startedEvent.diffSha256 !== (sealedEvent ? sealedEvent.diffSha256 : review.diffSha256)) return false;
+  // `started` and `sealed` commit to the review as it was sealed, before any
+  // correction: the sealed event is checked against the pre-correction
+  // fingerprint, and against changes_requested once a round has started.
+  const originalDiffSha = sealedEvent ? sealedEvent.diffSha256 : review.diffSha256;
+  if (startedEvent.diffSha256 !== originalDiffSha) return false;
 
   if (sealedEvent) {
-    if (sealedEvent.verdict !== (correctionStartedEvent ? 'changes_requested' : review.verdict)) return false;
+    const sealedVerdict = correctionStartedEvent ? 'changes_requested' : review.verdict;
+    if (sealedEvent.verdict !== sealedVerdict) return false;
     if (sealedEvent.findingsCount !== findings.length) return false;
-    if (sealedEvent.diffSha256 !== (correctionValidatedEvent ? startedEvent.diffSha256 : review.diffSha256)) return false;
+    const sealedDiffSha = correctionValidatedEvent ? startedEvent.diffSha256 : review.diffSha256;
+    if (sealedEvent.diffSha256 !== sealedDiffSha) return false;
   }
   if ((review.status === 'verdict_ready' || review.status === 'acknowledged') && !sealedEvent) return false;
 
@@ -814,7 +820,7 @@ export function markFindingAddressed(
     throw new Error(`cannot address findings on a ${review.status} review`);
   }
   if (typeof input.by !== 'string' || input.by.trim().length === 0 || input.by.trim().length > 200) {
-    throw new Error('invalid finding acknowledgement: by must be at most 200 characters');
+    throw new Error('invalid finding addressedBy: must be at most 200 characters');
   }
   const by = input.by.trim();
   if (
@@ -872,9 +878,11 @@ export function validateCorrection(
   }
   const evidence = evidenceForTransition(review);
 
+  const isUnaddressedBlocker = (finding: Finding): boolean =>
+    finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy === undefined;
   const unaddressed: number[] = [];
   review.findings.forEach((finding, index) => {
-    if (finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy === undefined) unaddressed.push(index);
+    if (isUnaddressedBlocker(finding)) unaddressed.push(index);
   });
   if (unaddressed.length > 0) {
     throw new Error(`unaddressed blocker findings: ${unaddressed.join(', ')}`);
@@ -916,11 +924,10 @@ export function validateCorrection(
     }
   }
 
-  const verdict: ReviewVerdict = review.findings.some(
-    (finding) => finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy === undefined,
-  )
-    ? 'changes_requested'
-    : 'approved';
+  // The unaddressed-blocker guard above already threw for every blocker that
+  // is neither refuted nor addressed, so the recomputed verdict can only be
+  // approved here: there is no changes_requested arm left to reach.
+  const verdict: ReviewVerdict = 'approved';
   const addressedCount = review.findings.filter(
     (finding) => finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy !== undefined,
   ).length;

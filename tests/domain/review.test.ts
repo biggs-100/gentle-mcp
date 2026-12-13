@@ -35,9 +35,9 @@ const LATER = '2026-01-01T01:00:00.000Z';
 const EVEN_LATER = '2026-01-01T02:00:00.000Z';
 const SHA = 'a'.repeat(64);
 
-// `recordedAt` must agree with the timestamp the capture is made with: the
-// evidence chain cross-checks `finding_captured.at` against it, exactly as the
-// server stamps both from the same clock at capture time.
+// `recordedAt` here is only a placeholder: captureFinding overwrites it with
+// the capture clock, so the stored finding and its `finding_captured` event
+// always share one timestamp. Keep it valid, but do not rely on its value.
 function finding(lens: ReviewLens, overrides: Partial<Finding> = {}): Finding {
   return {
     lens,
@@ -303,7 +303,7 @@ describe('review aggregate', () => {
     const { evidence: _legacyEvidence, ...rawLegacy } = withFinding;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
-    const after = captureFinding(legacy, finding('readability', { recordedAt: EVEN_LATER }), EVEN_LATER);
+    const after = captureFinding(legacy, finding('readability'), EVEN_LATER);
     assert.deepEqual(
       after.evidence.map((event) => event.kind),
       ['started', 'finding_captured', 'finding_captured'],
@@ -390,7 +390,7 @@ describe('review aggregate', () => {
     assert.equal(inconsistent.status, 'capturing');
     assert.equal(inconsistent.verdict, 'approved');
     assert.deepEqual(inconsistent.evidence, []);
-    const after = captureFinding(inconsistent, finding('readability', { recordedAt: EVEN_LATER }), EVEN_LATER);
+    const after = captureFinding(inconsistent, finding('readability'), EVEN_LATER);
     assert.deepEqual(
       after.evidence.map((event) => event.kind),
       ['started', 'finding_captured', 'finding_captured'],
@@ -679,7 +679,14 @@ describe('correction round', () => {
     assert.throws(() => markFindingAddressed(correcting(), 99, { by: 'fixer', now: T_ADDRESSED }), /finding index out of range: 99/);
     assert.throws(() => markFindingAddressed(correcting(), -1, { by: 'fixer', now: T_ADDRESSED }), /finding index out of range: -1/);
     assert.throws(() => markFindingAddressed(correcting(), 1, { by: 'fixer', now: T_ADDRESSED }), /only blocker findings can be addressed/);
-    assert.throws(() => markFindingAddressed(correcting(), 0, { by: '   ', now: T_ADDRESSED }), /by must be at most 200 characters/);
+    assert.throws(
+      () => markFindingAddressed(correcting(), 0, { by: '   ', now: T_ADDRESSED }),
+      /invalid finding addressedBy: must be at most 200 characters/,
+    );
+    assert.throws(
+      () => markFindingAddressed(correcting(), 0, { by: 'x'.repeat(201), now: T_ADDRESSED }),
+      /invalid finding addressedBy: must be at most 200 characters/,
+    );
     assert.throws(() => markFindingAddressed(addressed(), 0, { by: 'fixer', now: T_ADDRESSED }), /finding already addressed: 0/);
   });
 
@@ -1312,7 +1319,7 @@ describe('finding refutation', () => {
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
     const T_LATE = '2026-01-01T02:45:00.000Z';
-    const after = captureFinding(legacy, finding('risk', { recordedAt: T_LATE }), T_LATE);
+    const after = captureFinding(legacy, finding('risk'), T_LATE);
     assert.ok(
       after.evidence.some((event) => event.kind === 'finding_refuted' && event.findingIndex === 0),
       `rebuilt chain must include finding_refuted: ${JSON.stringify(after.evidence.map((event) => event.kind))}`,
