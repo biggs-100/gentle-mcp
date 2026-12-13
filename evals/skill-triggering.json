@@ -10,5 +10,11 @@
   { "id": "null-translation", "prompt": "Translate this sentence into French for me please", "expected": null },
   { "id": "null-meeting-time", "prompt": "What time is the meeting tomorrow morning?", "expected": null },
   { "id": "null-haiku", "prompt": "Write a haiku about autumn leaves and ocean waves", "expected": null },
-  { "id": "null-photosynthesis", "prompt": "Explain photosynthesis to a ten year old", "expected": null }
+  { "id": "null-photosynthesis", "prompt": "Explain photosynthesis to a ten year old", "expected": null },
+  { "id": "testing-failing-first", "prompt": "Write a failing test first for this bug, watch it fail, then implement the fix", "expected": "testing" },
+  { "id": "testing-decide-tests", "prompt": "Decide what tests this change needs and attach the test output as evidence", "expected": "testing" },
+  { "id": "commits-message-risk", "prompt": "Decide what goes into a commit and write the commit message with its Risk line", "expected": "commits" },
+  { "id": "commits-split-message", "prompt": "Help me split this work into commits and write a conventional commit message", "expected": "commits" },
+  { "id": "slices-too-big", "prompt": "This request does not fit in one commit, split it into slices ordered by risk", "expected": "slices" },
+  { "id": "slices-deliverable-behaviors", "prompt": "Split the feature into deliverable behaviors that each leave the repository green", "expected": "slices" }
 ]

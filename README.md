@@ -23,7 +23,9 @@ per-project state — including workflow tasks and reviews — in
 `docs/decisions/0006-engram-and-distribution.md`). A CLI (`dist/cli.js`) registers
 or removes gentle-mcp in a host's user config idempotently, prints project
 context (`context`), and `setup opencode` also installs every canonical
-skill (workflow and review). `setup --register-engram` additionally
+skill (workflow, review, testing, commits, slices). The server also
+registers three MCP prompts (`workflow-start`, `review-session`,
+`context-brief`). `setup --register-engram` additionally
 registers the separately installed Engram MCP server — the memory provider
 (`mem_save`/`mem_search`) — in the same single-backup transaction.
 
@@ -256,7 +258,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   entrypoint; a modified/foreign file is left in place and reported as kept.
 - **Skill copies (OpenCode).** `setup opencode` also copies every canonical
   skill under `skills/` (each `SKILL.md` + `references/` files — currently
-  `workflow` and `review`) byte-for-byte into `<configDir>/skills/<name>/`
+  `workflow`, `review`, `testing`, `commits`, `slices`) byte-for-byte into `<configDir>/skills/<name>/`
   (or under the `skillsDir` setup option, which denotes the skills root). `uninstall opencode` removes each skill copy only as a
   whole when every file of that skill is still byte-identical to canonical;
   if any file of a skill differs, that skill's files are all left in place

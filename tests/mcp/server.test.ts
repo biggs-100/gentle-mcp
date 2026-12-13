@@ -649,6 +649,30 @@ function runHook(script: string, payload: unknown): Promise<{ status: number | n
   });
 }
 
+describe('prompts over stdio', () => {
+  test('prompts/list advertises the three prompts and prompts/get returns tool-directed user messages', async () => {
+    const { responses } = await runGenericSession([
+      { method: 'prompts/list', params: {} },
+      { method: 'prompts/get', params: { name: 'workflow-start', arguments: { title: 'Ship the thing', requirement: 'R1' } } },
+      { method: 'prompts/get', params: { name: 'review-session', arguments: {} } },
+      { method: 'prompts/get', params: { name: 'context-brief', arguments: {} } },
+      { method: 'prompts/get', params: { name: 'no-such-prompt', arguments: {} } },
+    ]);
+    const names = (responses[0].result?.prompts ?? []).map((p: any) => p.name).sort();
+    assert.deepEqual(names, ['context-brief', 'review-session', 'workflow-start']);
+    const textOf = (res: any) => res.result?.messages?.[0]?.content?.text as string;
+    assert.equal(responses[1].result?.messages?.[0]?.role, 'user');
+    assert.match(textOf(responses[1]), /Ship the thing/);
+    assert.match(textOf(responses[1]), /R1/);
+    assert.match(textOf(responses[1]), /task_create/);
+    assert.match(textOf(responses[2]), /review_start/);
+    assert.match(textOf(responses[2]), /seal/);
+    assert.match(textOf(responses[3]), /context_get/);
+    assert.match(textOf(responses[3]), /skills_list/);
+    assert.ok(responses[4].error, 'unknown prompt must answer with an error');
+  });
+});
+
 describe('skills tools over stdio', () => {
   test('skills_list returns the canonical workflow skill with resource digests matching file bytes', async () => {
     const project = tempProject();

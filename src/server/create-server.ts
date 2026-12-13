@@ -598,6 +598,81 @@ export function createServer(
     },
   );
 
+  server.registerPrompt(
+    'workflow-start',
+    {
+      title: 'Start tracked workflow',
+      description: 'Begin multi-step work as a gentle-mcp task with evidence-gated completion.',
+      argsSchema: z.object({
+        title: z.string().min(1).describe('Deliverable behavior in one short title'),
+        requirement: z.string().optional().describe('Requirement id or quoted requirement text'),
+      }),
+    },
+    ({ title, requirement }) => ({
+      messages: [
+        {
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: [
+              `Start tracked work: ${title}${requirement ? ` (requirement: ${requirement})` : ''}.`,
+              'Call task_create first (one task per deliverable behavior), transition it to in_progress, and check skills_list for the workflow skill when unsure about the state machine.',
+              'Before marking done: attach evidence — a file item is required (changed artifact or a log file written into the project); command/note evidence alone never satisfies the gate.',
+              'If blocked, transition to blocked with a reason instead of working around the blocker silently.',
+            ].join('\n'),
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    'review-session',
+    {
+      title: 'Run a lite review',
+      description: 'Review the current diff in four lenses and seal a deterministic verdict.',
+      argsSchema: z.object({
+        focus: z.string().optional().describe('Optional focus: paths, risk area, or concern to emphasize'),
+      }),
+    },
+    ({ focus }) => ({
+      messages: [
+        {
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: [
+              `Run a gentle-mcp lite review${focus ? ` with focus: ${focus}` : ''}.`,
+              'Call review_start first so the diff fingerprint is captured before any fixes.',
+              'Then capture findings in four separate passes — risk, readability, reliability, resilience — citing concrete file:line evidence. A lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
+              'Seal the review: a blocker yields changes_requested, anything else approved. If sealing reports stale, the diff moved — start a NEW review, never edit captured findings.',
+              'Acknowledge the review only after reading the verdict; acknowledging records the outcome and does not fix code.',
+            ].join('\n'),
+          },
+        },
+      ],
+    }),
+  );
+
+  server.registerPrompt(
+    'context-brief',
+    {
+      title: 'Project context brief',
+      description: 'Summarize open tasks, host setups, and available skills for this project.',
+    },
+    () => ({
+      messages: [
+        {
+          role: 'user' as const,
+          content: {
+            type: 'text' as const,
+            text: 'Call context_get and skills_list for this project, then summarize briefly: initialization state, open tasks (oldest first), any open reviews, host setups present, and which served skills are relevant to the work ahead. Do not change anything.',
+          },
+        },
+      ],
+    }),
+  );
+
   // SEP-2640 skills extension: registers the skill://{+path} resource
   // template, the skills/list + skills/get protocol methods, and the
   // io.modelcontextprotocol/skills capability, all served by the same

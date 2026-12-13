@@ -312,6 +312,9 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     for (const [name, rels] of [
       ['workflow', ['SKILL.md', join('references', 'transitions.md')]],
       ['review', ['SKILL.md', join('references', 'lenses.md')]],
+      ['testing', ['SKILL.md']],
+      ['commits', ['SKILL.md']],
+      ['slices', ['SKILL.md']],
     ] as const) {
       const skillDir = join(base, 'skills', name);
       for (const rel of rels) {
@@ -374,7 +377,7 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     const out = JSON.parse(res.stdout);
     assert.equal(out.workflowSkillRemoved, true, 'a fully byte-identical skill copy must be reported removed');
     assert.equal(out.workflowSkillKept, false, 'a fully byte-identical skill copy must not be reported kept');
-    assert.deepEqual([...out.skillsRemoved].sort(), ['review', 'workflow']);
+    assert.deepEqual([...out.skillsRemoved].sort(), ['commits', 'review', 'slices', 'testing', 'workflow']);
     assert.deepEqual(out.skillsKept, []);
   });
 
@@ -534,7 +537,7 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
     assert.deepEqual(out.skillsKept, ['review']);
-    assert.deepEqual(out.skillsRemoved, ['workflow']);
+    assert.deepEqual(out.skillsRemoved, ['commits', 'slices', 'testing', 'workflow']);
     assert.equal(out.workflowSkillRemoved, true);
     assert.equal(out.workflowSkillKept, false);
     assert.equal(readFileSync(reviewSkillPath, 'utf8'), 'modified by the user\n', 'a modified skill copy must survive uninstall');
