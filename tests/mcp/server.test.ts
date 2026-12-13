@@ -1192,6 +1192,36 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('review_list exposes evidenceVerified: true after seal and false after tampering the stored ack fields', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+
+      const verified = await call('review_list', { projectPath: project });
+      assert.equal(verified.parsed.reviews[0].evidenceVerified, true);
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      const afterAck = await call('review_list', { projectPath: project });
+      assert.equal(afterAck.parsed.reviews[0].evidenceVerified, true);
+
+      // An acknowledged review has no later transition where verification
+      // could run, so the summary is the only place the tamper can surface.
+      const statePath = join(project, '.gentle-mcp', 'state.json');
+      const state = JSON.parse(readFileSync(statePath, 'utf8'));
+      state.reviews[0].acknowledgedAt = '2000-01-01T00:00:00.000Z';
+      writeFileSync(statePath, JSON.stringify(state));
+      const tampered = await call('review_list', { projectPath: project });
+      assert.equal(tampered.parsed.reviews[0].evidenceVerified, false);
+      assert.equal(tampered.parsed.reviews[0].burned, true, 'the summary still reports stored state alongside the verdict');
+    });
+  });
+
   test('sealing with missing lenses fails ok:false naming the missing lenses', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {

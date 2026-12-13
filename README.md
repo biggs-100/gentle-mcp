@@ -124,12 +124,15 @@ evidence chain (`evidence`: `started` → `finding_captured` per finding
 `acknowledged`, each event sha256-chained to its
 predecessor from a genesis hash), and verification also contrasts each
 event payload with the stored findings, verdict, diff and
-acknowledgement fields, so tampering with stored findings, verdict or
-acknowledgement breaks verification at the next transition;
-summaries surface `evidenceCount`, `evidenceTipHash` and `burned`.
+acknowledgement fields (including their timestamps), so tampering with
+stored findings, verdict or acknowledgement breaks verification at the
+next transition;
+summaries surface `evidenceCount`, `evidenceTipHash`, `evidenceVerified`
+and `burned`.
 Reviews persisted before the chain existed rebuild it deterministically
-from stored fields on their next transition — a reconstruction anchor,
-not original proof (ADR 0010).
+from stored fields on their next transition, and the rebuilt chain is
+verified before it is used — a reconstruction anchor, not original
+proof (ADR 0010).
 gentle-mcp's own `.gentle-mcp` state is excluded from the fingerprint, so
 capturing findings never invalidates the review; ignored files are likewise
 excluded via git's own rules (`ls-files --exclude-standard`), so they never

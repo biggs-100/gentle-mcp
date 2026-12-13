@@ -75,7 +75,26 @@ recorded the outcome of a review that had demanded changes.
   passing silently.
 - Reviews persisted before this change gain a rebuilt chain on their
   next capture/seal/ack; the rebuilt prefix is an anchor over stored
-  fields, not evidence they were captured that way.
+  fields, not evidence they were captured that way. The rebuild is
+  verified before it is used and is never minted for an inconsistent
+  review: a review whose stored fields contradict its status is refused
+  as a broken chain instead of being persisted with a chain its own
+  verifier rejects.
+- Timestamps are cross-checked, not only payloads: the `started` event
+  must carry `createdAt`, each `finding_captured` event its finding's
+  `recordedAt`, and the `acknowledged` event `acknowledgedAt`. Editing a
+  timestamp in stored state breaks verification exactly like editing a
+  severity or a verdict.
+- Summaries expose `evidenceVerified` because an acknowledged review
+  has no later transition where verification could run: `review_list`
+  reports the verifier's answer alongside `evidenceCount`,
+  `evidenceTipHash` and `burned`, so a tampered terminal review is
+  visible instead of silently trusted.
+- Residual gap, unchanged: a genuinely pre-chain review is
+  indistinguishable from one whose evidence was stripped, so an empty
+  chain is a consistency anchor, not proof. It is accepted (outside
+  `correcting`) and rebuilt on the next transition; it cannot show how
+  the stored fields were produced.
 - Residual gap, stated plainly: the chain proves the internal
   consistency of stored state — that the recorded events follow from
   each other without later edits. It does not prove reviewer

@@ -35,12 +35,15 @@ const LATER = '2026-01-01T01:00:00.000Z';
 const EVEN_LATER = '2026-01-01T02:00:00.000Z';
 const SHA = 'a'.repeat(64);
 
+// `recordedAt` must agree with the timestamp the capture is made with: the
+// evidence chain cross-checks `finding_captured.at` against it, exactly as the
+// server stamps both from the same clock at capture time.
 function finding(lens: ReviewLens, overrides: Partial<Finding> = {}): Finding {
   return {
     lens,
     severity: 'warning',
     message: `${lens} looks fine`,
-    recordedAt: NOW,
+    recordedAt: LATER,
     ...overrides,
   };
 }
@@ -290,7 +293,7 @@ describe('review aggregate', () => {
     const { evidence: _legacyEvidence, ...rawLegacy } = withFinding;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
-    const after = captureFinding(legacy, finding('readability'), EVEN_LATER);
+    const after = captureFinding(legacy, finding('readability', { recordedAt: EVEN_LATER }), EVEN_LATER);
     assert.deepEqual(
       after.evidence.map((event) => event.kind),
       ['started', 'finding_captured', 'finding_captured'],
@@ -332,6 +335,42 @@ describe('review aggregate', () => {
     );
     const sealedEvent = acked.evidence.find((event) => event.kind === 'sealed');
     assert.equal(sealedEvent?.verdict, 'approved');
+  });
+
+  test('tampering a finding recordedAt after capture breaks verification and blocks the next transition', () => {
+    const source = captureFinding(baseReview(), finding('risk'), LATER);
+    assert.equal(verifyReviewEvidence(source), true);
+    const tampered: Review = {
+      ...source,
+      findings: source.findings.map((item) => ({ ...item, recordedAt: EVEN_LATER })),
+    };
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(() => captureFinding(tampered, finding('readability'), EVEN_LATER), /evidence chain is broken/);
+  });
+
+  test('tampering acknowledgedAt after acknowledgement breaks verification', () => {
+    const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: 'ada' });
+    assert.equal(verifyReviewEvidence(acked), true);
+    assert.equal(verifyReviewEvidence({ ...acked, acknowledgedAt: NOW }), false);
+  });
+
+  test('a capturing review carrying a stored verdict gets no sealed event and the rebuilt chain verifies after the transition', () => {
+    // Hand-construct the inconsistent legacy state: capturing, a verdict set,
+    // no evidence at all. Rebuilding a sealed event here would contradict the
+    // capturing status and persist a chain its own verifier rejects.
+    const source = captureFinding(baseReview(), finding('risk'), LATER);
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const inconsistent = validateReviewShape({ ...rawWithoutEvidence, verdict: 'approved' });
+    assert.equal(inconsistent.status, 'capturing');
+    assert.equal(inconsistent.verdict, 'approved');
+    assert.deepEqual(inconsistent.evidence, []);
+    const after = captureFinding(inconsistent, finding('readability', { recordedAt: EVEN_LATER }), EVEN_LATER);
+    assert.deepEqual(
+      after.evidence.map((event) => event.kind),
+      ['started', 'finding_captured', 'finding_captured'],
+    );
+    assert.equal(after.evidence.some((event) => event.kind === 'sealed'), false);
+    assert.equal(verifyReviewEvidence(after), true);
   });
 
   test('validateReviewShape accepts missing evidence as [] and rejects malformed evidence', () => {
@@ -1227,7 +1266,8 @@ describe('finding refutation', () => {
     const legacy = validateReviewShape(rawWithoutEvidence);
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
-    const after = captureFinding(legacy, finding('risk'), '2026-01-01T02:45:00.000Z');
+    const T_LATE = '2026-01-01T02:45:00.000Z';
+    const after = captureFinding(legacy, finding('risk', { recordedAt: T_LATE }), T_LATE);
     assert.ok(
       after.evidence.some((event) => event.kind === 'finding_refuted' && event.findingIndex === 0),
       `rebuilt chain must include finding_refuted: ${JSON.stringify(after.evidence.map((event) => event.kind))}`,

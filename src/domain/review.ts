@@ -182,6 +182,7 @@ export function verifyReviewEvidence(review: Review): boolean {
   // so without these cross-checks it would pass the next transition.
   if (evidence[0].kind !== 'started') return false;
   const startedEvent = evidence[0];
+  if (startedEvent.at !== review.createdAt) return false;
 
   let cursor = 1;
   const findingEvents: ReviewEvidenceEvent[] = [];
@@ -233,6 +234,7 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.line !== finding.line) return false;
     if (event.attestedBy !== finding.attestedBy) return false;
     if (event.message !== finding.message) return false;
+    if (event.at !== finding.recordedAt) return false;
   }
 
   if (findings.some((finding) => finding.refutedBy !== undefined && finding.addressedBy !== undefined)) return false;
@@ -305,6 +307,7 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (acknowledgedEvent.verdict !== review.verdict) return false;
     if (acknowledgedEvent.diffSha256 !== review.diffSha256) return false;
     if (acknowledgedEvent.ackBy !== review.ackBy) return false;
+    if (acknowledgedEvent.at !== review.acknowledgedAt) return false;
   }
   if (review.status === 'acknowledged' && !acknowledgedEvent) return false;
   return true;
@@ -348,7 +351,12 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       }),
     );
   });
-  if (review.verdict !== undefined) {
+  // A sealed event describes a review that reached a verdict. Only statuses
+  // that can legitimately carry one get it: a `capturing` review with a stray
+  // stored verdict must not be persisted with a chain its own verifier rejects.
+  const sealedStatus =
+    review.status === 'verdict_ready' || review.status === 'correcting' || review.status === 'acknowledged';
+  if (sealedStatus && review.verdict !== undefined) {
     chain.push(
       appendEvidenceEvent(chain, {
         kind: 'sealed',
@@ -370,7 +378,16 @@ function evidenceForTransition(review: Review): ReviewEvidenceEvent[] {
   if ((!Array.isArray(evidence) || evidence.length === 0) && review.status === 'correcting') {
     throw new Error('review evidence chain is broken');
   }
-  if (!Array.isArray(evidence) || evidence.length === 0) return rebuildEvidence(review);
+  if (!Array.isArray(evidence) || evidence.length === 0) {
+    // A rebuilt chain is a reconstruction, so it is only usable once it passes
+    // the same cross-check a stored chain must pass: an inconsistent review is
+    // never minted a chain it would brick on the next transition.
+    const rebuilt = rebuildEvidence(review);
+    if (!verifyReviewEvidence({ ...review, evidence: rebuilt })) {
+      throw new Error('review evidence chain is broken');
+    }
+    return rebuilt;
+  }
   if (!verifyReviewEvidence(review)) throw new Error('review evidence chain is broken');
   return evidence.map((event) => ({ ...event }));
 }

@@ -209,6 +209,7 @@ const reviewSummarySchema = z.object({
   findingsCount: z.number(),
   evidenceCount: z.number(),
   evidenceTipHash: z.string().optional(),
+  evidenceVerified: z.boolean(),
   burned: z.boolean(),
   inCorrection: z.boolean(),
   correctionValidated: z.boolean(),

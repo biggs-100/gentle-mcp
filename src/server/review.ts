@@ -42,6 +42,7 @@ export interface ReviewSummary {
   findingsCount: number;
   evidenceCount: number;
   evidenceTipHash?: string;
+  evidenceVerified: boolean;
   burned: boolean;
   inCorrection: boolean;
   correctionValidated: boolean;
@@ -68,6 +69,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...((review.evidence ?? []).length > 0
       ? { evidenceTipHash: review.evidence[review.evidence.length - 1].hash }
       : {}),
+    evidenceVerified: verifyReviewEvidence(review),
     burned: review.status === 'acknowledged',
     inCorrection: review.status === 'correcting',
     correctionValidated: (review.evidence ?? []).some((event) => event.kind === 'correction_validated'),
