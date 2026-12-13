@@ -679,8 +679,8 @@ const engramTemplate = (fakePath: string) => `"${process.execPath}" "${fakePath}
 
 // Fake CodeGraph MCP server over stdio: initialize (+ optional failure) and
 // tools/list containing codegraph_explore.
-function writeFakeCodegraph(base: string, opts: { failInitialize?: boolean } = {}): string {
-  const fakePath = join(base, opts.failInitialize ? 'fake-codegraph-fail.mjs' : 'fake-codegraph.mjs');
+function writeFakeCodegraph(base: string, opts: { failInitialize?: boolean; wrongTools?: boolean } = {}): string {
+  const fakePath = join(base, opts.failInitialize ? 'fake-codegraph-fail.mjs' : opts.wrongTools ? 'fake-codegraph-wrong.mjs' : 'fake-codegraph.mjs');
   const initReply = opts.failInitialize
     ? 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,error:{code:-32000,message:"fake codegraph initialize failed"}})+"\\n")'
     : 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{protocolVersion:"2024-11-05",capabilities:{tools:{}},serverInfo:{name:"codegraph",version:"0.0.0"}}})+"\\n")';
@@ -698,7 +698,7 @@ function writeFakeCodegraph(base: string, opts: { failInitialize?: boolean } = {
     '});',
     'function handle(msg) {',
     '  if (msg.method === "initialize") { ' + initReply + ' }',
-    '  else if (msg.method === "tools/list") { process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{tools:[{name:"codegraph_explore"}]}})+"\\n"); }',
+    '  else if (msg.method === "tools/list") { process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{tools:[{name:' + (opts.wrongTools ? '"something_else"' : '"codegraph_explore"') + '}]}})+"\\n"); }',
     '}',
     '',
   ].join('\n'));
@@ -709,7 +709,8 @@ const codegraphTemplate = (fakePath: string) => `"${process.execPath}" "${fakePa
 
 // Fake Context7 HTTP endpoint (Streamable HTTP shape): initialize,
 // notifications/initialized, tools/list with resolve-library-id.
-async function startFakeContext7(): Promise<{ url: string; close: () => Promise<void> }> {
+async function startFakeContext7(opts: { sseHoldOpen?: boolean } = {}): Promise<{ url: string; close: () => Promise<void> }> {
+  const heldResponses = new Set<any>();
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => {
@@ -736,6 +737,12 @@ async function startFakeContext7(): Promise<{ url: string; close: () => Promise<
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'method not found' } }));
         return;
       }
+      if (opts.sseHoldOpen) {
+        heldResponses.add(res);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n\n`);
+        return; // stream intentionally stays open; the client must stop at our frame
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
     });
   });
@@ -743,7 +750,11 @@ async function startFakeContext7(): Promise<{ url: string; close: () => Promise<
   const address = server.address() as { port: number };
   return {
     url: `http://127.0.0.1:${address.port}/mcp`,
-    close: () => new Promise<void>((resolvePromise) => server.close(() => resolvePromise())),
+    close: () =>
+      new Promise<void>((resolvePromise) => {
+        for (const held of heldResponses) held.end();
+        server.close(() => resolvePromise());
+      }),
   };
 }
 
@@ -1170,7 +1181,7 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
       const b = sandbox();
       const configB = join(b.base, 'opencode.json');
       writeFileSync(configB, '{"mcp":{}}\n');
-      const resB = await runCliAsync(['setup', 'opencode', '--project', b.project, '--config', configB, '--register-context7', '--context7-url', fake.url]);
+      const resB = await runCliAsync(['setup', 'opencode', '--project', b.project, '--config', configB, '--plugins-dir', join(b.base, 'plugins'), '--register-context7', '--context7-url', fake.url]);
       assert.equal(resB.status, 0, resB.stderr);
       assert.deepEqual(readJson(configB).mcp.context7, { type: 'remote', url: fake.url, enabled: true });
     } finally {
@@ -1240,6 +1251,10 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
       writeFileSync(config, original);
       const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-codegraph', '--codegraph-bin', codegraphTemplate(fakePath), '--register-context7', '--context7-url', fake.url, '--dry-run']);
       assert.equal(res.status, 0, res.stderr);
+      const planned = JSON.parse(res.stdout);
+      assert.equal(planned.changed, true, 'dry-run must report the planned change');
+      assert.deepEqual(planned.codegraphCommand, [process.execPath, fakePath, 'serve', '--mcp']);
+      assert.equal(planned.context7Url, fake.url);
       assert.equal(readFileSync(config, 'utf8'), original);
       assert.equal(backupsFor(config).length, 0);
       assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
@@ -1268,5 +1283,58 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
       () => parseProjectState({ ...state, setups: { claude: { ...record, codegraph: { url: 'ftp://x', registeredAt: 'x' } } } }),
       /codegraph\.url/,
     );
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          setups: { claude: { ...record, codegraph: { ...record.codegraph, extra: 1 }, context7: record.context7 } },
+          reviews: [
+            {
+              id: 'r-dup',
+              baseRef: 'HEAD',
+              diffSha256: 'a'.repeat(64),
+              filesChanged: ['x.txt'],
+              frozenFiles: [
+                { path: 'x.txt', sha256: 'b'.repeat(64), size: 1, lineCount: 1 },
+                { path: 'x.txt', sha256: 'b'.repeat(64), size: 1, lineCount: 1 },
+              ],
+              findings: [],
+              status: 'capturing',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        }),
+      /duplicate frozen file path/,
+    );
+  });
+
+  test('a codegraph server without codegraph_* tools fails verification and rolls back', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeCodegraph(base, { wrongTools: true });
+    const config = join(base, 'claude.json');
+    const original = '{"mcpServers":{}}\n';
+    writeFileSync(config, original);
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-codegraph', '--codegraph-bin', codegraphTemplate(fakePath)]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /codegraph verification failed/);
+    assert.equal(readFileSync(config, 'utf8'), original);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('context7 verification stops at the SSE frame instead of waiting for stream close', async () => {
+    const fake = await startFakeContext7({ sseHoldOpen: true });
+    try {
+      const { base, project } = sandbox();
+      const config = join(base, 'claude.json');
+      writeFileSync(config, '{"mcpServers":{}}\n');
+      const startedAt = Date.now();
+      const res = await runCliAsync(['setup', 'claude', '--project', project, '--config', config, '--register-context7', '--context7-url', fake.url]);
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(Date.now() - startedAt < 10_000, 'SSE verification must resolve at the frame, not at stream close');
+      assert.deepEqual(readJson(config).mcpServers.context7, { type: 'http', url: fake.url });
+    } finally {
+      await fake.close();
+    }
   });
 });

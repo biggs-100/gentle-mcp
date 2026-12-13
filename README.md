@@ -80,11 +80,14 @@ Domain/service errors return `isError: true` with
 Review tools (lite review, ADR 0005): `review_start {projectPath?,
 taskId?, baseRef?}` captures the working-tree diff against `baseRef`
 (default `HEAD`) via `git diff --binary` plus untracked file contents,
-fingerprints it as `diffSha256`, and returns a summary (status, hash,
-changed files); it auto-initializes state and an optional `taskId` must
-exist. `review_capture {reviewId, lens, severity, path?, line?, message}`
+fingerprints it as `diffSha256`, and freezes a per-file manifest
+(`frozenFiles`: sha256, size, line count per changed file); it returns a
+summary and auto-initializes state; an optional `taskId` must exist.
+`review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
 appends one finding (lens: risk/readability/reliability/resilience;
-finding paths must be relative with no `..`). `review_seal {reviewId}`
+paths must be relative with no `..` and, when a manifest exists, must
+cite a frozen file/line — the server rejects out-of-snapshot citations).
+`review_seal {reviewId}`
 requires at least one finding per lens and re-checks the fingerprint:
 incomplete fails naming the missing lenses, a moved diff fails with
 `review is stale: diff changed since capture` — start a new review then,
@@ -96,8 +99,10 @@ gentle-mcp's own `.gentle-mcp` state is excluded from the fingerprint, so
 capturing findings never invalidates the review; ignored files are likewise
 excluded via git's own rules (`ls-files --exclude-standard`), so they never
 move the fingerprint. This is a
-server-enforced state machine only — no candidate freeze, receipts, or
-authority burn, and findings are self-reported (see ADR 0005).
+server-enforced state machine plus the frozen-candidate manifest
+(ADR 0005, ADR 0009) — still no receipts or authority burn, and lens
+independence is attested by the capturing session rather than proven
+by the server.
 
 Skills tools: `skills_list {projectPath?}` returns the served catalog —
 canonical package skills (`skills/`) merged with project-local

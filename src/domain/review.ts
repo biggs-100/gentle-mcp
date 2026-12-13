@@ -3,12 +3,21 @@ export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
 export type ReviewStatus = 'capturing' | 'verdict_ready' | 'acknowledged';
 export type ReviewVerdict = 'approved' | 'changes_requested';
 
+export interface FrozenFile {
+  readonly path: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly lineCount: number;
+  readonly deleted?: boolean;
+}
+
 export interface Finding {
   readonly lens: ReviewLens;
   readonly severity: FindingSeverity;
   readonly path?: string;
   readonly line?: number;
   readonly message: string;
+  readonly attestedBy?: string;
   readonly recordedAt: string;
 }
 
@@ -18,6 +27,7 @@ export interface Review {
   readonly baseRef: string;
   readonly diffSha256: string;
   readonly filesChanged: readonly string[];
+  readonly frozenFiles: readonly FrozenFile[];
   readonly findings: readonly Finding[];
   readonly status: ReviewStatus;
   readonly verdict?: ReviewVerdict;
@@ -42,8 +52,48 @@ export function cloneReview(review: Review): Review {
   return {
     ...review,
     filesChanged: [...review.filesChanged],
+    frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map(cloneFinding),
   };
+}
+
+function validateFrozenFiles(
+  files: readonly FrozenFile[],
+  fail: (reason: string) => Error,
+): FrozenFile[] {
+  if (!Array.isArray(files)) throw fail('frozenFiles must be an array');
+  const seen = new Set<string>();
+  return files.map((file, index) => {
+    const at = `frozenFiles[${index}]`;
+    if (!isRecord(file)) throw fail(`${at} must be an object`);
+    // Machine-generated from git output: a POSIX filename may legally
+    // contain a backslash, and containment was already proven by the
+    // adapter's realpath check. Only caller-shaped escapes reject here.
+    if (typeof file.path !== 'string' || file.path.startsWith('/') || file.path.split('/').includes('..')) {
+      throw fail(`${at}.path must be a relative path with no leading / and no .. segments`);
+    }
+    if (seen.has(file.path)) throw fail(`duplicate frozen file path: ${file.path}`);
+    seen.add(file.path);
+    if (typeof file.sha256 !== 'string' || !SHA256_RE.test(file.sha256)) {
+      throw fail(`${at}.sha256 must be a 64-character hex digest`);
+    }
+    if (typeof file.size !== 'number' || !Number.isInteger(file.size) || file.size < 0) {
+      throw fail(`${at}.size must be a non-negative integer`);
+    }
+    if (typeof file.lineCount !== 'number' || !Number.isInteger(file.lineCount) || file.lineCount < 0) {
+      throw fail(`${at}.lineCount must be a non-negative integer`);
+    }
+    if (file.deleted !== undefined && typeof file.deleted !== 'boolean') {
+      throw fail(`${at}.deleted must be a boolean`);
+    }
+    return {
+      path: file.path,
+      sha256: file.sha256,
+      size: file.size,
+      lineCount: file.lineCount,
+      ...(file.deleted ? { deleted: true } : {}),
+    };
+  });
 }
 
 function validateFindingFields(finding: Finding, fail: (reason: string) => Error): { message: string } {
@@ -76,6 +126,11 @@ function validateFindingFields(finding: Finding, fail: (reason: string) => Error
       throw fail('invalid finding line: must be an integer >= 1');
     }
   }
+  if (finding.attestedBy !== undefined) {
+    if (typeof finding.attestedBy !== 'string' || finding.attestedBy.trim().length === 0 || finding.attestedBy.trim().length > 200) {
+      throw fail('invalid finding attestedBy: must be at most 200 characters');
+    }
+  }
   if (typeof finding.recordedAt !== 'string' || finding.recordedAt.length === 0) {
     throw fail('recordedAt is required');
   }
@@ -88,6 +143,7 @@ export function createReview(input: {
   baseRef: string;
   diffSha256: string;
   filesChanged: readonly string[];
+  frozenFiles?: readonly FrozenFile[];
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -106,6 +162,7 @@ export function createReview(input: {
   if (!Array.isArray(input.filesChanged) || input.filesChanged.some((file) => typeof file !== 'string')) {
     throw new Error('invalid review: filesChanged must be an array of strings');
   }
+  const frozenFiles = validateFrozenFiles(input.frozenFiles ?? [], (reason) => new Error(`invalid review: ${reason}`));
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -115,6 +172,7 @@ export function createReview(input: {
     baseRef: input.baseRef,
     diffSha256: input.diffSha256,
     filesChanged: [...input.filesChanged],
+    frozenFiles,
     findings: [],
     status: 'capturing',
     createdAt: input.now,
@@ -128,9 +186,22 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
     throw new Error(`cannot capture findings on a ${review.status} review`);
   }
   const { message } = validateFindingFields(finding, (reason) => new Error(`invalid finding: ${reason}`));
+  if (finding.path !== undefined) {
+    const frozen = review.frozenFiles.find((file) => file.path === finding.path);
+    if (!frozen) {
+      throw new Error(`finding path is not in frozen candidate: ${finding.path}`);
+    }
+    if (frozen.deleted) {
+      throw new Error(`finding cites a deleted frozen file: ${finding.path}`);
+    }
+    if (finding.line !== undefined && finding.line > frozen.lineCount) {
+      throw new Error(`finding line exceeds frozen candidate: ${finding.path}:${finding.line}`);
+    }
+  }
   return {
     ...review,
     filesChanged: [...review.filesChanged],
+    frozenFiles: review.frozenFiles.map((file) => ({ ...file })),
     findings: [...review.findings.map(cloneFinding), { ...finding, message }],
     updatedAt: now,
   };
@@ -220,6 +291,7 @@ export function validateReviewShape(value: unknown): Review {
   if (!Array.isArray(value.filesChanged) || value.filesChanged.some((file) => typeof file !== 'string')) {
     throw fail('filesChanged must be an array of strings');
   }
+  const frozenFiles = validateFrozenFiles((value.frozenFiles ?? []) as FrozenFile[], fail);
   if (typeof value.status !== 'string' || !REVIEW_STATUSES.includes(value.status as ReviewStatus)) {
     throw fail('status is invalid');
   }
@@ -240,6 +312,7 @@ export function validateReviewShape(value: unknown): Review {
       severity: entry.severity as FindingSeverity,
       ...(entry.path !== undefined ? { path: entry.path as string } : {}),
       ...(entry.line !== undefined ? { line: entry.line as number } : {}),
+      ...(entry.attestedBy !== undefined ? { attestedBy: entry.attestedBy as string } : {}),
       message: entry.message as string,
       recordedAt: entry.recordedAt as string,
     };
@@ -259,6 +332,7 @@ export function validateReviewShape(value: unknown): Review {
     baseRef: value.baseRef,
     diffSha256: value.diffSha256,
     filesChanged: [...(value.filesChanged as string[])],
+    frozenFiles,
     findings,
     status,
     ...(value.verdict !== undefined ? { verdict: value.verdict as ReviewVerdict } : {}),

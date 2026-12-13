@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, truncateSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -88,7 +89,15 @@ describe('review aggregate', () => {
   });
 
   test('captureFinding appends immutably and bumps updatedAt without mutating the source review', () => {
-    const before = baseReview();
+    const before = createReview({
+      id: 'r-1',
+      taskId: 't-1',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [{ path: 'src/app.ts', sha256: 'b'.repeat(64), size: 100, lineCount: 20 }],
+      now: NOW,
+    });
     const after = captureFinding(before, finding('risk', { path: 'src/app.ts', line: 12 }), LATER);
     assert.equal(before.findings.length, 0);
     assert.equal(before.updatedAt, NOW);
@@ -204,6 +213,89 @@ describe('review aggregate', () => {
   });
 });
 
+describe('frozen candidate manifest', () => {
+  const frozen = [
+    { path: 'src/app.ts', sha256: 'b'.repeat(64), size: 12, lineCount: 3 },
+    { path: 'src/gone.ts', sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', size: 0, lineCount: 0, deleted: true },
+  ];
+
+  function frozenReview(): Review {
+    return createReview({
+      id: 'r-frozen',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/gone.ts'],
+      frozenFiles: frozen,
+      now: NOW,
+    });
+  }
+
+  test('a finding citing a frozen path/line is accepted and attestation is recorded', () => {
+    const updated = captureFinding(frozenReview(), finding('risk', { path: 'src/app.ts', line: 3, attestedBy: 'lens-session-1' }), LATER);
+    assert.equal(updated.findings[0].path, 'src/app.ts');
+    assert.equal(updated.findings[0].line, 3);
+    assert.equal(updated.findings[0].attestedBy, 'lens-session-1');
+  });
+
+  test('a finding citing a path outside the frozen snapshot rejects', () => {
+    assert.throws(
+      () => captureFinding(frozenReview(), finding('risk', { path: 'src/other.ts', line: 1 }), LATER),
+      /finding path is not in frozen candidate: src\/other\.ts/,
+    );
+  });
+
+  test('a finding citing a line beyond the frozen file rejects, as does any line on a deleted file', () => {
+    assert.throws(
+      () => captureFinding(frozenReview(), finding('risk', { path: 'src/app.ts', line: 4 }), LATER),
+      /finding line exceeds frozen candidate: src\/app\.ts:4/,
+    );
+    assert.throws(
+      () => captureFinding(frozenReview(), finding('risk', { path: 'src/gone.ts', line: 1 }), LATER),
+      /finding cites a deleted frozen file: src\/gone\.ts/,
+    );
+    assert.throws(
+      () => captureFinding(frozenReview(), finding('risk', { path: 'src/gone.ts' }), LATER),
+      /finding cites a deleted frozen file: src\/gone\.ts/,
+    );
+  });
+
+  test('a path citation on an empty manifest rejects instead of skipping the snapshot check', () => {
+    assert.throws(
+      () => captureFinding(baseReview(), finding('risk', { path: 'src/app.ts', line: 1 }), LATER),
+      /finding path is not in frozen candidate: src\/app\.ts/,
+    );
+  });
+
+  test('a manifest path with a POSIX backslash is accepted (git emits it raw)', () => {
+    const review = createReview({
+      id: 'r-backslash',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['a\\b.txt'],
+      frozenFiles: [{ path: 'a\\b.txt', sha256: 'c'.repeat(64), size: 3, lineCount: 1 }],
+      now: NOW,
+    });
+    assert.equal(review.frozenFiles[0].path, 'a\\b.txt');
+    assert.deepEqual(validateReviewShape(review).frozenFiles, review.frozenFiles);
+  });
+
+  test('an overlong attestedBy rejects', () => {
+    assert.throws(
+      () => captureFinding(frozenReview(), finding('risk', { attestedBy: 'x'.repeat(201) }), LATER),
+      /attestedBy/,
+    );
+  });
+
+  test('the frozen manifest roundtrips through validateReviewShape and rejects broken entries', () => {
+    const review = frozenReview();
+    assert.deepEqual(validateReviewShape(review).frozenFiles, frozen);
+    assert.throws(
+      () => validateReviewShape({ ...review, frozenFiles: [{ path: 'src/app.ts', sha256: 'short', size: 1, lineCount: 1 }] }),
+      /invalid review shape: frozenFiles\[0\]\.sha256/,
+    );
+  });
+});
+
 describe('project state reviews field', () => {
   const oldState = {
     schemaVersion: 1,
@@ -270,6 +362,55 @@ describe('git diff capture adapter', () => {
     const dirty = await captureDiff(root);
     assert.notEqual(dirty.diffSha256, clean.diffSha256);
     assert.deepEqual(dirty.filesChanged, ['tracked.txt']);
+  });
+
+  test('the frozen manifest records modified, untracked and deleted files with hashes and line counts', async () => {
+    const root = await tempGitRepo();
+    writeFileSync(join(root, 'gone.txt'), 'bye\n');
+    await git(root, 'add', '.');
+    await git(root, 'commit', '-q', '-m', 'add gone');
+    writeFileSync(join(root, 'tracked.txt'), 'one\ntwo');
+    writeFileSync(join(root, 'brand-new.txt'), 'alpha\nbeta\n');
+    unlinkSync(join(root, 'gone.txt'));
+    const capture = await captureDiff(root);
+    const byPath = new Map(capture.frozenFiles.map((file) => [file.path, file]));
+    assert.deepEqual(capture.filesChanged, ['brand-new.txt', 'gone.txt', 'tracked.txt']);
+    assert.equal(byPath.get('tracked.txt')?.sha256, createHash('sha256').update('one\ntwo').digest('hex'));
+    assert.equal(byPath.get('tracked.txt')?.lineCount, 2);
+    assert.equal(byPath.get('brand-new.txt')?.sha256, createHash('sha256').update('alpha\nbeta\n').digest('hex'));
+    assert.equal(byPath.get('brand-new.txt')?.lineCount, 2);
+    assert.equal(byPath.get('gone.txt')?.deleted, true);
+    assert.equal(byPath.get('gone.txt')?.lineCount, 0);
+  });
+
+  test('a project nested in a repo subdirectory freezes project-relative paths with real hashes', async () => {
+    const root = await tempGitRepo();
+    const sub = join(root, 'sub');
+    mkdirSync(sub);
+    writeFileSync(join(sub, 'f.txt'), 'one\n');
+    await git(root, 'add', '.');
+    await git(root, 'commit', '-q', '-m', 'add sub file');
+    writeFileSync(join(sub, 'f.txt'), 'one\ntwo\n');
+    writeFileSync(join(sub, 'new.txt'), 'fresh\n');
+    const capture = await captureDiff(sub);
+    assert.deepEqual(capture.filesChanged, ['f.txt', 'new.txt']);
+    const byPath = new Map(capture.frozenFiles.map((file) => [file.path, file]));
+    assert.equal(byPath.get('f.txt')?.sha256, createHash('sha256').update('one\ntwo\n').digest('hex'));
+    assert.equal(byPath.get('f.txt')?.lineCount, 2);
+    assert.equal(byPath.get('f.txt')?.deleted, undefined);
+    assert.equal(byPath.get('new.txt')?.sha256, createHash('sha256').update('fresh\n').digest('hex'));
+  });
+
+  test('a nested project with a same-named nested dir keeps the untracked path unambiguous', async () => {
+    const root = await tempGitRepo();
+    const sub = join(root, 'sub');
+    mkdirSync(join(sub, 'sub'), { recursive: true });
+    writeFileSync(join(sub, 'sub', 'f.txt'), 'nested real\n');
+    const capture = await captureDiff(sub);
+    assert.deepEqual(capture.filesChanged, ['sub/f.txt']);
+    const entry = capture.frozenFiles.find((file) => file.path === 'sub/f.txt');
+    assert.equal(entry?.sha256, createHash('sha256').update('nested real\n').digest('hex'));
+    assert.equal(entry?.deleted, undefined);
   });
 
   test('an untracked file is included and its content affects the hash', async () => {

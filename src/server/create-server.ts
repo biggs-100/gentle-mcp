@@ -144,7 +144,15 @@ const reviewFindingSchema = z.object({
   path: z.string().optional(),
   line: z.number().int().optional(),
   message: z.string(),
+  attestedBy: z.string().optional(),
   recordedAt: z.string(),
+});
+const frozenFileSchema = z.object({
+  path: z.string(),
+  sha256: z.string(),
+  size: z.number(),
+  lineCount: z.number(),
+  deleted: z.boolean().optional(),
 });
 const reviewSchema = z.object({
   id: z.string(),
@@ -152,6 +160,7 @@ const reviewSchema = z.object({
   baseRef: z.string(),
   diffSha256: z.string(),
   filesChanged: z.array(z.string()),
+  frozenFiles: z.array(frozenFileSchema),
   findings: z.array(reviewFindingSchema),
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
@@ -169,6 +178,7 @@ const reviewSummarySchema = z.object({
   diffSha256: z.string(),
   filesChanged: z.array(z.string()),
   filesChangedCount: z.number(),
+  frozenFileCount: z.number(),
   findingsCount: z.number(),
   capturedLenses: z.array(reviewLensSchema),
   createdAt: z.string(),
@@ -430,10 +440,11 @@ export function createServer(
         path: z.string().optional(),
         line: z.number().int().optional(),
         message: z.string(),
+        attestedBy: z.string().max(200).optional().describe('Identity of the isolated lens session that produced this finding'),
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, lens, severity, path, line, message }) => {
+    async ({ projectPath, reviewId, lens, severity, path, line, message, attestedBy }) => {
       try {
         return success({
           review: reviews.capture(resolve(projectPath ?? process.cwd()), reviewId, {
@@ -442,6 +453,7 @@ export function createServer(
             path,
             line,
             message,
+            attestedBy,
           }),
         });
       } catch (error) {

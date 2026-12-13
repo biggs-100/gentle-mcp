@@ -1,14 +1,17 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, resolve, sep } from 'node:path';
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+
+import type { FrozenFile } from '../domain/review.js';
 
 export const MAX_DIFF_BYTES = 8 * 1024 * 1024;
 
 export interface DiffCapture {
   readonly diffSha256: string;
   readonly filesChanged: string[];
+  readonly frozenFiles: FrozenFile[];
   readonly baseRef: string;
 }
 
@@ -87,11 +90,20 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
     throw new Error(`not a git repository: ${projectRoot}`);
   }
 
+  let topReal: string;
   try {
     await gitText(rootReal, ['rev-parse', '--git-dir']);
+    topReal = realpathSync((await gitText(rootReal, ['rev-parse', '--show-toplevel'])).trim());
   } catch {
     throw new Error(`not a git repository: ${projectRoot}`);
   }
+  // Git emits repo-root-relative names even from a subdirectory cwd; the
+  // manifest and filesChanged are project-relative, so strip the prefix
+  // (a no-op when the project root IS the repository root).
+  const prefixRel = relative(topReal, rootReal).split(sep).join('/');
+  const projectPrefix = prefixRel === '.' ? '' : prefixRel;
+  const stripPrefix = (rel: string): string =>
+    projectPrefix && rel.startsWith(`${projectPrefix}/`) ? rel.slice(projectPrefix.length + 1) : rel;
 
   let label: string;
   let baseArgs: string[];
@@ -149,14 +161,17 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
     const worktreeNames = parseNameOnly(
       await gitBuffer(rootReal, ['diff', '--name-only', '-z', '--', '.', excludeArg]),
     );
-    trackedChanged = [...cachedNames, ...worktreeNames];
+    trackedChanged = [...cachedNames, ...worktreeNames].map(stripPrefix);
   } else {
     trackedChanged = parseNameOnly(
       await gitBuffer(rootReal, ['diff', '--name-only', '-z', ...baseArgs, '--', '.', excludeArg]),
-    );
+    ).map(stripPrefix);
   }
 
   const lsFiles = await gitBuffer(rootReal, ['ls-files', '--others', '--exclude-standard', '-z']);
+  // ls-files already emits cwd-relative names from a subdirectory, unlike
+  // diff --name-only (repo-relative, stripped above). Stripping here too
+  // would mangle a legit nested name like sub/sub/f.txt into f.txt.
   const untracked = lsFiles
     .toString('utf8')
     .split('\0')
@@ -179,5 +194,53 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
   }
 
   const filesChanged = [...new Set([...trackedChanged, ...untracked])].sort();
-  return { diffSha256: hash.digest('hex'), filesChanged, baseRef: label };
+
+  // Frozen-candidate manifest: one entry per changed file with the sha256
+  // of its current bytes and its line count, so findings can cite exact
+  // frozen paths/lines. Missing or escaping paths record as deleted.
+  const emptySha = createHash('sha256').digest('hex');
+  const frozenFiles: FrozenFile[] = filesChanged.map((rel) => {
+    const deleted: FrozenFile = { path: rel, sha256: emptySha, size: 0, lineCount: 0, deleted: true };
+    const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
+    if (!isInside(candidate, rootReal) || !existsSync(candidate)) return deleted;
+    let real: string;
+    try {
+      real = realpathSync(candidate);
+    } catch {
+      return deleted;
+    }
+    if (!isInside(real, rootReal)) return deleted;
+    let stat;
+    try {
+      stat = statSync(real);
+    } catch {
+      return deleted;
+    }
+    if (!stat.isFile()) return deleted;
+    const fileHash = createHash('sha256');
+    let lineCount = 0;
+    let lastByte = -1;
+    let fd: number | undefined;
+    try {
+      fd = openSync(real, 'r');
+      const buffer = Buffer.alloc(64 * 1024);
+      let bytesRead = 0;
+      while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+        const chunk = buffer.subarray(0, bytesRead);
+        fileHash.update(chunk);
+        for (const byte of chunk) {
+          if (byte === 10) lineCount += 1;
+          lastByte = byte;
+        }
+      }
+    } catch {
+      return deleted;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    if (stat.size > 0 && lastByte !== 10) lineCount += 1;
+    return { path: rel, sha256: fileHash.digest('hex'), size: stat.size, lineCount };
+  });
+
+  return { diffSha256: hash.digest('hex'), filesChanged, frozenFiles, baseRef: label };
 }

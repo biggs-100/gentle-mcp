@@ -14,16 +14,22 @@ The server enforces the state machine; the findings are yours.
 
 1. Start the review FIRST, before you fix anything:
    `review_start` (pass `taskId` when the diff belongs to a task, and
-   `baseRef` when the base is not `HEAD`). Starting captures the diff
-   fingerprint (`diffSha256`) and the changed-file list. Fixing code before
-   starting means the review describes a diff that no longer exists.
+   `baseRef` when the base is not `HEAD`). Starting freezes a snapshot:
+   the diff fingerprint (`diffSha256`), the changed-file list, and a
+   per-file manifest (`frozenFiles` with sha256, size and line count).
+   Fixing code before starting means the review describes a diff that no
+   longer exists.
 2. Capture findings with `review_capture` in four separate passes — one
    pass per lens, in the order risk, readability, reliability, resilience.
-   Work each lens on its own before moving on; consult
-   `references/lenses.md` for the short checklist per lens. Record a finding
-   for every pass even when the lens is clean (severity `suggestion` with a
-   short "no issue found" message is fine): sealing requires at least one
-   captured finding per lens.
+   Work each lens on its own before moving on; when the host supports
+   subagents or isolated sessions, run each lens in its own isolated
+   session and pass that session's identity as `attestedBy`. Consult
+   `references/lenses.md` for the short checklist per lens. Cite the
+   frozen snapshot: a finding `path` must be one of the frozen files and
+   `line` must exist in it — the server rejects citations outside the
+   snapshot. Record a finding for every pass even when the lens is clean
+   (severity `suggestion` with a short "no issue found" message is
+   fine): sealing requires at least one captured finding per lens.
 3. Seal with `review_seal` only when all four lenses are captured. Sealing
    re-checks the diff fingerprint and computes the verdict.
 4. Acknowledge with `review_ack` (pass `by` when you can name the reviewer).

@@ -33,6 +33,7 @@ export interface ReviewSummary {
   diffSha256: string;
   filesChanged: string[];
   filesChangedCount: number;
+  frozenFileCount: number;
   findingsCount: number;
   capturedLenses: ReviewLens[];
   createdAt: string;
@@ -51,6 +52,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     diffSha256: review.diffSha256,
     filesChanged: [...review.filesChanged],
     filesChangedCount: review.filesChanged.length,
+    frozenFileCount: (review.frozenFiles ?? []).length,
     findingsCount: review.findings.length,
     capturedLenses: capturedLenses(review),
     createdAt: review.createdAt,
@@ -66,6 +68,7 @@ export interface CaptureFindingInput {
   path?: string;
   line?: number;
   message: string;
+  attestedBy?: string;
 }
 
 function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
@@ -129,6 +132,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           baseRef: captured.baseRef,
           diffSha256: captured.diffSha256,
           filesChanged: captured.filesChanged,
+          frozenFiles: captured.frozenFiles ?? [],
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));
@@ -146,6 +150,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           severity: input.severity,
           ...(input.path !== undefined ? { path: input.path } : {}),
           ...(input.line !== undefined ? { line: input.line } : {}),
+          ...(input.attestedBy !== undefined ? { attestedBy: input.attestedBy } : {}),
           message: input.message,
           recordedAt: timestamp,
         };
@@ -173,7 +178,12 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
         assertSealable(review);
-        if (recaptured.diffSha256 !== review.diffSha256) {
+        // Legacy reviews persisted before frozen manifests existed have an
+        // empty manifest; for those the diff hash alone governs (ADR 0009).
+        const manifestChanged =
+          review.frozenFiles.length > 0 &&
+          JSON.stringify(recaptured.frozenFiles ?? []) !== JSON.stringify(review.frozenFiles);
+        if (recaptured.diffSha256 !== review.diffSha256 || manifestChanged) {
           throw new Error('review is stale: diff changed since capture');
         }
         const updated = sealReviewInDomain(review, now());

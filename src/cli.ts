@@ -29,7 +29,7 @@ interface Flags {
  * escapes only `\\`, `\"`, `\'` and (outside quotes) a space — other
  * backslashes stay literal so Windows paths survive untouched.
  */
-function parseCommandTemplate(template: string): string[] {
+function parseCommandTemplate(template: string, label = '--engram-bin'): string[] {
   const tokens: string[] = [];
   let current = '';
   let quote: string | null = null;
@@ -67,7 +67,7 @@ function parseCommandTemplate(template: string): string[] {
       started = true;
     }
   }
-  if (quote !== null) throw new Error('invalid --engram-bin template: unterminated quote');
+  if (quote !== null) throw new Error(`invalid ${label} template: unterminated quote`);
   push();
   return tokens;
 }
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
       const registerCodegraph = flags.registerCodegraph || flags.codegraphBin !== undefined;
       if (registerCodegraph) {
         opts.registerCodegraph = true;
-        opts.codegraphCommand = flags.codegraphBin !== undefined ? parseCommandTemplate(flags.codegraphBin) : defaultCodegraphCommand();
+        opts.codegraphCommand = flags.codegraphBin !== undefined ? parseCommandTemplate(flags.codegraphBin, '--codegraph-bin') : defaultCodegraphCommand();
         if (opts.codegraphCommand.length === 0) throw new Error('invalid --codegraph-bin template: empty command');
       }
       if (flags.registerContext7 || flags.context7Url !== undefined) {

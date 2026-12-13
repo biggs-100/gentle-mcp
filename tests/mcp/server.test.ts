@@ -990,6 +990,58 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('review_start freezes a manifest; out-of-snapshot citations reject and attested findings persist', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\nsecond line\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      assert.equal(started.parsed.review.frozenFileCount, 1);
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed.review.frozenFiles[0].path, 'app.txt');
+      assert.equal(fetched.parsed.review.frozenFiles[0].lineCount, 2);
+      assert.equal(fetched.parsed.review.frozenFiles[0].sha256, createHash('sha256').update('v2\nsecond line\n').digest('hex'));
+
+      const outside = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'src/nope.ts', line: 1, message: 'outside the review',
+      });
+      assert.equal(outside.result?.isError, true, JSON.stringify(outside.result));
+      assert.match(String(outside.parsed?.error), /finding path is not in frozen candidate: src\/nope\.ts/);
+
+      const beyond = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.txt', line: 9, message: 'past the end',
+      });
+      assert.equal(beyond.result?.isError, true);
+      assert.match(String(beyond.parsed?.error), /finding line exceeds frozen candidate: app\.txt:9/);
+
+      const inside = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.txt', line: 2, message: 'attested finding', attestedBy: 'risk-session-1',
+      });
+      assert.equal(inside.parsed?.ok, true, JSON.stringify(inside.result));
+      const refetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(refetched.parsed.review.findings.length, 1);
+      assert.equal(refetched.parsed.review.findings[0].attestedBy, 'risk-session-1');
+    });
+  });
+
+  test('a legacy review without a frozen manifest still seals on an unchanged diff', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      // Simulate a review persisted by the pre-manifest version.
+      const statePath = join(project, '.gentle-mcp', 'state.json');
+      const state = JSON.parse(readFileSync(statePath, 'utf8'));
+      delete state.reviews[0].frozenFiles;
+      writeFileSync(statePath, JSON.stringify(state));
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+    });
+  });
+
   test('sealing after the diff moved fails ok:false as stale', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {

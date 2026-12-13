@@ -811,7 +811,8 @@ function parseRpcMessages(text: string): RpcEnvelope[] {
     try {
       messages.push(JSON.parse(payload) as RpcEnvelope);
     } catch {
-      // Non-JSON SSE data keeps the call from matching; timeout decides.
+      // Non-JSON SSE data is skipped; the reader stops at our frame or the
+      // stream ends, and the caller fails with a named error either way.
     }
   }
   return messages;
@@ -843,9 +844,42 @@ export async function verifyContext7Command(url: string): Promise<void> {
     }
     const sid = response.headers.get('mcp-session-id');
     if (sid) sessionId = sid;
-    const text = await response.text();
-    if (!response.ok) throw fail(`HTTP ${response.status} from ${url}: ${text.slice(0, 300)}`);
     const id = (body as RpcEnvelope).id;
+    // Read incrementally until our frame lands: an SSE endpoint may keep
+    // the stream open after answering, and response.text() would block
+    // until the abort timeout even though the answer already arrived.
+    let text = '';
+    try {
+      if (response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            text += decoder.decode(value, { stream: true });
+            if (id !== undefined && parseRpcMessages(text).some((candidate) => candidate.id === id)) break;
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // Stream already closed.
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Already released.
+          }
+        }
+      } else {
+        text = await response.text();
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('context7 verification failed')) throw error;
+      throw fail(error instanceof Error ? error.message : String(error));
+    }
+    if (!response.ok) throw fail(`HTTP ${response.status} from ${url}: ${text.slice(0, 300)}`);
     if (id === undefined) return undefined;
     const message = parseRpcMessages(text).find((candidate) => candidate.id === id);
     if (!message) throw fail(`no answer for ${JSON.stringify(body)}`);

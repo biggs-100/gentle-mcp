@@ -45,6 +45,7 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
   return reviews.map((review) => ({
     ...review,
     filesChanged: [...review.filesChanged],
+    frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map((finding) => ({ ...finding })),
   }));
 }
@@ -237,6 +238,37 @@ function parseReviews(value: unknown): Review[] {
     if (!Array.isArray(entry.filesChanged) || entry.filesChanged.some((file) => typeof file !== 'string')) {
       throw invalid(`${at}.filesChanged must be an array of strings`);
     }
+    const frozenRaw = entry.frozenFiles ?? [];
+    if (!Array.isArray(frozenRaw)) throw invalid(`${at}.frozenFiles must be an array`);
+    const frozenSeen = new Set<string>();
+    const frozenFiles = frozenRaw.map((file, fileIndex) => {
+      const fileAt = `${at}.frozenFiles[${fileIndex}]`;
+      if (!isRecord(file)) throw invalid(`${fileAt} must be an object`);
+      if (typeof file.path !== 'string' || file.path.startsWith('/') || file.path.split('/').includes('..')) {
+        throw invalid(`${fileAt}.path must be a relative path with no leading / and no .. segments`);
+      }
+      if (frozenSeen.has(file.path)) throw invalid(`duplicate frozen file path: ${file.path}`);
+      frozenSeen.add(file.path);
+      if (typeof file.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(file.sha256)) {
+        throw invalid(`${fileAt}.sha256 must be a 64-character hex digest`);
+      }
+      if (typeof file.size !== 'number' || !Number.isInteger(file.size) || file.size < 0) {
+        throw invalid(`${fileAt}.size must be a non-negative integer`);
+      }
+      if (typeof file.lineCount !== 'number' || !Number.isInteger(file.lineCount) || file.lineCount < 0) {
+        throw invalid(`${fileAt}.lineCount must be a non-negative integer`);
+      }
+      if (file.deleted !== undefined && typeof file.deleted !== 'boolean') {
+        throw invalid(`${fileAt}.deleted must be a boolean`);
+      }
+      return {
+        path: file.path,
+        sha256: file.sha256,
+        size: file.size,
+        lineCount: file.lineCount,
+        ...(file.deleted ? { deleted: true as const } : {}),
+      };
+    });
     if (typeof entry.status !== 'string' || !REVIEW_STATUSES.has(entry.status)) throw invalid(`${at}.status is invalid`);
     if (entry.verdict !== undefined && (typeof entry.verdict !== 'string' || !REVIEW_VERDICTS.has(entry.verdict))) {
       throw invalid(`${at}.verdict is invalid`);
@@ -275,12 +307,16 @@ function parseReviews(value: unknown): Review[] {
       if (item.line !== undefined && (typeof item.line !== 'number' || !Number.isInteger(item.line) || item.line < 1)) {
         throw invalid(`${itemAt}.line must be an integer >= 1`);
       }
+      if (item.attestedBy !== undefined && (typeof item.attestedBy !== 'string' || item.attestedBy.trim().length === 0 || item.attestedBy.trim().length > 200)) {
+        throw invalid(`${itemAt}.attestedBy must be at most 200 characters`);
+      }
       if (typeof item.recordedAt !== 'string' || item.recordedAt.length === 0) throw invalid(`${itemAt}.recordedAt must be a non-empty string`);
       return {
         lens: item.lens as Review['findings'][number]['lens'],
         severity: item.severity as Review['findings'][number]['severity'],
         ...(item.path !== undefined ? { path: item.path as string } : {}),
         ...(item.line !== undefined ? { line: item.line as number } : {}),
+        ...(item.attestedBy !== undefined ? { attestedBy: item.attestedBy as string } : {}),
         message: item.message,
         recordedAt: item.recordedAt,
       };
@@ -291,6 +327,7 @@ function parseReviews(value: unknown): Review[] {
       baseRef: entry.baseRef,
       diffSha256: entry.diffSha256,
       filesChanged: [...(entry.filesChanged as string[])],
+      frozenFiles,
       findings,
       status: entry.status as Review['status'],
       ...(entry.verdict !== undefined ? { verdict: entry.verdict as Review['verdict'] } : {}),
