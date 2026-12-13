@@ -8,7 +8,7 @@ R1 · "Install Engram host plugins during setup registration"
 ## Done when
 
 ## Steps
-- [ ] T1 · Install Engram host plugins during setup registration   R1
+- [x] T1 · Install Engram host plugins during setup registration   R1 · tree:655f026e51c905e74b502c8ce3978f5a87bee6d2
 
 ## History
 L1 · "Install Engram host plugins during setup registration"
