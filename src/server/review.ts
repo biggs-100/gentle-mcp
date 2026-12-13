@@ -9,6 +9,7 @@ import {
   cloneReview,
   createReview as createReviewInDomain,
   markFindingAddressed as markFindingAddressedInDomain,
+  refuteFinding as refuteFindingInDomain,
   sealReview as sealReviewInDomain,
   startCorrection as startCorrectionInDomain,
   validateCorrection as validateCorrectionInDomain,
@@ -171,6 +172,26 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           recordedAt: timestamp,
         };
         const updated = captureFindingInDomain(review, finding, timestamp);
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    refute(
+      projectRoot: string,
+      reviewId: string,
+      input: { findingIndex: number; by: string; reason: string; path?: string; line?: number },
+    ): Review {
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = refuteFindingInDomain(review, input.findingIndex, {
+          by: input.by,
+          reason: input.reason,
+          ...(input.path !== undefined ? { path: input.path } : {}),
+          ...(input.line !== undefined ? { line: input.line } : {}),
+          now: now(),
+        });
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
       });

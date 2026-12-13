@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_capture', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -667,6 +667,10 @@ describe('prompts over stdio', () => {
     assert.match(textOf(responses[1]), /task_create/);
     assert.match(textOf(responses[2]), /review_start/);
     assert.match(textOf(responses[2]), /seal/);
+    assert.match(textOf(responses[2]), /unrefuted blocker/);
+    assert.match(textOf(responses[2]), /refuted/);
+    assert.match(textOf(responses[2]), /review_refute/);
+    assert.doesNotMatch(textOf(responses[2]), /a blocker yields/);
     assert.match(textOf(responses[3]), /context_get/);
     assert.match(textOf(responses[3]), /skills_list/);
     assert.ok(responses[4].error, 'unknown prompt must answer with an error');
@@ -1114,6 +1118,48 @@ describe('review tools over stdio', () => {
 
       const fetched = await call('review_get', { projectPath: project, reviewId });
       assert.equal(fetched.parsed.review.status, 'correcting');
+    });
+  });
+
+  test('refutation flow: a cited refutation of the sole blocker seals approved and burns on ack', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId);
+
+      const unknownPath = await call('review_refute', {
+        projectPath: project, reviewId, findingIndex: 0, by: 'refuter', reason: 'guarded upstream', path: 'nope.txt', line: 1,
+      });
+      assert.equal(unknownPath.result?.isError, true, JSON.stringify(unknownPath.result));
+      assert.equal(unknownPath.parsed?.ok, false);
+      assert.match(String(unknownPath.parsed?.error), /not in frozen candidate/);
+
+      const refuted = await call('review_refute', {
+        projectPath: project, reviewId, findingIndex: 0, by: 'refuter', reason: 'guarded upstream', path: 'app.txt', line: 1,
+      });
+      assert.equal(refuted.parsed?.ok, true, JSON.stringify(refuted.result));
+      assert.equal(refuted.parsed.review.findings[0].refutedBy, 'refuter');
+      assert.equal(refuted.parsed.review.findings[0].refutedReason, 'guarded upstream');
+      assert.equal(refuted.parsed.review.findings[0].refutedPath, 'app.txt');
+      assert.equal(refuted.parsed.review.findings[0].refutedLine, 1);
+      assert.equal(typeof refuted.parsed.review.findings[0].refutedAt, 'string');
+      const refuteEvent = refuted.parsed.review.evidence[refuted.parsed.review.evidence.length - 1];
+      assert.equal(refuteEvent.kind, 'finding_refuted');
+      assert.equal(refuteEvent.findingIndex, 0);
+      assert.equal(refuteEvent.attestedBy, 'refuter');
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed.review.status, 'acknowledged');
+
+      const listed = await call('review_list', { projectPath: project });
+      assert.equal(listed.parsed.reviews[0].burned, true);
     });
   });
 

@@ -10,7 +10,7 @@ distribution. The MCP
 server exposes `health`, `project_init`, `setup_status`, the
 evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 `task_transition`, `task_attach_evidence`), the lite review tools
-(`review_start`, `review_capture`, `review_seal`,
+(`review_start`, `review_capture`, `review_refute`, `review_seal`,
 `review_correction_start`, `review_finding_addressed`,
 `review_correction_validate`, `review_ack`, `review_get`, `review_list`), and the skill/context tools (`skills_list`,
 `skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
@@ -88,11 +88,15 @@ summary and auto-initializes state; an optional `taskId` must exist.
 appends one finding (lens: risk/readability/reliability/resilience;
 paths must be relative with no `..` and, when a manifest exists, must
 cite a frozen file/line — the server rejects out-of-snapshot citations).
+While capturing, `review_refute {reviewId, findingIndex, by, reason, path?, line?}`
+refutes one blocker finding with an attested reason (and a frozen
+path/line citation when claimed): refuted blockers are excluded from the
+verdict, so a review whose every blocker was refuted seals `approved`.
 `review_seal {reviewId}`
 requires at least one finding per lens and re-checks the fingerprint:
 incomplete fails naming the missing lenses, a moved diff fails with
 `review is stale: diff changed since capture` — start a new review then,
-never edit findings. Any blocker yields verdict `changes_requested`,
+never edit findings. Any unrefuted blocker yields verdict `changes_requested`,
 otherwise `approved`. `review_ack {reviewId, by?}` burns the review's
 authority terminally — only an `approved` verdict can be acknowledged,
 and acknowledging a `changes_requested` review is rejected (it records
@@ -111,6 +115,7 @@ corrected review can then be acknowledged and burned; summaries surface
 review and `review_list {status?,
 taskId?}` summaries. Every transition also appends to a hash-linked
 evidence chain (`evidence`: `started` → `finding_captured` per finding
+(interleaved with `finding_refuted` per refuted blocker)
 → `sealed` → optional correction round (`correction_started` →
 `finding_addressed` per addressed blocker → `correction_validated`) →
 `acknowledged`, each event sha256-chained to its

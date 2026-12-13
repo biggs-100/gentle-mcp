@@ -7,7 +7,8 @@ description: Use before marking work done or committing, or when asked to review
 
 A lite review checks the working-tree diff through four lenses — risk,
 readability, reliability, resilience — and ends in a deterministic verdict:
-`changes_requested` when any blocker was captured, otherwise `approved`.
+`changes_requested` when any unrefuted blocker was captured, otherwise
+`approved`.
 The server enforces the state machine; the findings are yours.
 
 ## Procedure
@@ -37,8 +38,11 @@ The server enforces the state machine; the findings are yours.
    transition any linked task.
 
 Every transition appends to a hash-linked evidence chain on the review
-(`started`, one `finding_captured` per finding, `sealed`, then
-`acknowledged`), so the stored findings, verdict and acknowledgement
+(`started`, one `finding_captured` per finding interleaved with one
+`finding_refuted` per refuted blocker, `sealed`, then the optional
+correction round — `correction_started`, one `finding_addressed` per
+addressed blocker, `correction_validated` — and finally `acknowledged`),
+so the stored findings, verdict and acknowledgement
 cannot be edited afterwards without breaking verification at the next
 transition. Summaries surface `evidenceCount`, `evidenceTipHash` and
 `burned`. Acknowledgement burns the review's authority and is terminal,
@@ -55,6 +59,18 @@ verdict over the new manifest (approved once every blocker is
 addressed), after which `review_ack` burns the review as usual. If a
 blocker cites no path or the fix outgrows the blocker-cited files, fix
 the code and start a new review instead.
+
+While the review is still capturing, a blocker finding can be refuted with
+`review_refute {findingIndex, by, reason, path?, line?}`: `by` names who
+refutes it, `reason` says why the finding does not hold, and `path`/`line`
+cite the frozen snapshot when a specific location is claimed (the server
+rejects citations outside the snapshot; pathless refutation is allowed for
+lens-level findings). Refuted blockers are excluded from the verdict, so a
+review whose every blocker was refuted seals `approved`. The refuter should
+be a different session than the finding's author — like `attestedBy`, the
+`by` is an attestation with the same residual trust gap, so the value is in
+an independent session actually checking the claim. Refutation is only
+possible before sealing; after the seal, the correction round is the path.
 
 ## Rules
 

@@ -22,12 +22,18 @@ export interface Finding {
   readonly attestedBy?: string;
   readonly addressedAt?: string;
   readonly addressedBy?: string;
+  readonly refutedAt?: string;
+  readonly refutedBy?: string;
+  readonly refutedReason?: string;
+  readonly refutedPath?: string;
+  readonly refutedLine?: number;
   readonly recordedAt: string;
 }
 
 export type ReviewEvidenceKind =
   | 'started'
   | 'finding_captured'
+  | 'finding_refuted'
   | 'sealed'
   | 'correction_started'
   | 'finding_addressed'
@@ -78,6 +84,7 @@ export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approved', 'changes_r
 export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
   'started',
   'finding_captured',
+  'finding_refuted',
   'sealed',
   'correction_started',
   'finding_addressed',
@@ -178,8 +185,13 @@ export function verifyReviewEvidence(review: Review): boolean {
 
   let cursor = 1;
   const findingEvents: ReviewEvidenceEvent[] = [];
-  while (cursor < evidence.length && evidence[cursor].kind === 'finding_captured') {
-    findingEvents.push(evidence[cursor]);
+  const refutedEvents: ReviewEvidenceEvent[] = [];
+  while (
+    cursor < evidence.length &&
+    (evidence[cursor].kind === 'finding_captured' || evidence[cursor].kind === 'finding_refuted')
+  ) {
+    if (evidence[cursor].kind === 'finding_captured') findingEvents.push(evidence[cursor]);
+    else refutedEvents.push(evidence[cursor]);
     cursor += 1;
   }
   let sealedEvent: ReviewEvidenceEvent | undefined;
@@ -223,6 +235,25 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.message !== finding.message) return false;
   }
 
+  if (findings.some((finding) => finding.refutedBy !== undefined && finding.addressedBy !== undefined)) return false;
+  const refutedIndexes = new Set<number>();
+  findings.forEach((finding, index) => {
+    if (finding.refutedBy !== undefined) refutedIndexes.add(index);
+  });
+  if (refutedEvents.length !== refutedIndexes.size) return false;
+  const seenRefuted = new Set<number>();
+  for (const event of refutedEvents) {
+    const findingIndex = event.findingIndex;
+    if (findingIndex === undefined || !refutedIndexes.has(findingIndex) || seenRefuted.has(findingIndex)) return false;
+    seenRefuted.add(findingIndex);
+    const finding = findings[findingIndex];
+    if (event.attestedBy !== finding.refutedBy) return false;
+    if (event.message !== finding.refutedReason) return false;
+    if (event.path !== finding.refutedPath) return false;
+    if (event.line !== finding.refutedLine) return false;
+    if (event.at !== finding.refutedAt) return false;
+  }
+
   if (startedEvent.diffSha256 !== (sealedEvent ? sealedEvent.diffSha256 : review.diffSha256)) return false;
 
   if (sealedEvent) {
@@ -260,7 +291,9 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (correctionValidatedEvent.verdict !== review.verdict) return false;
     if (correctionValidatedEvent.findingsCount !== findings.length) return false;
     if (correctionValidatedEvent.diffSha256 !== review.diffSha256) return false;
-    const addressedBlockers = findings.filter((finding) => finding.severity === 'blocker' && finding.addressedBy !== undefined).length;
+    const addressedBlockers = findings.filter(
+      (finding) => finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy !== undefined,
+    ).length;
     if (correctionValidatedEvent.addressedCount !== addressedBlockers) return false;
   }
   if (review.status === 'correcting' && (!correctionStartedEvent || correctionValidatedEvent)) return false;
@@ -298,6 +331,20 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
         ...(finding.line !== undefined ? { line: finding.line } : {}),
         ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
         message: finding.message.trim(),
+      }),
+    );
+  });
+  review.findings.forEach((finding, index) => {
+    if (finding.refutedBy === undefined) return;
+    chain.push(
+      appendEvidenceEvent(chain, {
+        kind: 'finding_refuted',
+        at: finding.refutedAt ?? review.updatedAt,
+        findingIndex: index,
+        attestedBy: finding.refutedBy,
+        message: (finding.refutedReason ?? '').trim(),
+        ...(finding.refutedPath !== undefined ? { path: finding.refutedPath } : {}),
+        ...(finding.refutedLine !== undefined ? { line: finding.refutedLine } : {}),
       }),
     );
   });
@@ -429,6 +476,50 @@ function validateFindingFields(finding: Finding, fail: (reason: string) => Error
       throw fail('invalid finding addressedAt: must be a non-empty string');
     }
   }
+  if (
+    (finding.refutedBy === undefined) !== (finding.refutedAt === undefined) ||
+    (finding.refutedBy === undefined) !== (finding.refutedReason === undefined)
+  ) {
+    throw fail('refutedAt, refutedBy and refutedReason must appear together');
+  }
+  if (finding.refutedBy !== undefined) {
+    if (typeof finding.refutedBy !== 'string' || finding.refutedBy.trim().length === 0 || finding.refutedBy.trim().length > 200) {
+      throw fail('invalid finding refutedBy: must be at most 200 characters');
+    }
+  }
+  if (finding.refutedReason !== undefined) {
+    if (
+      typeof finding.refutedReason !== 'string' ||
+      finding.refutedReason.trim().length === 0 ||
+      finding.refutedReason.trim().length > 2000
+    ) {
+      throw fail('invalid finding refutedReason: must be 1..2000 trimmed characters');
+    }
+  }
+  if (finding.refutedAt !== undefined) {
+    if (typeof finding.refutedAt !== 'string' || finding.refutedAt.length === 0) {
+      throw fail('invalid finding refutedAt: must be a non-empty string');
+    }
+  }
+  if (finding.refutedPath !== undefined) {
+    if (
+      typeof finding.refutedPath !== 'string' ||
+      finding.refutedPath.trim().length === 0 ||
+      finding.refutedPath.startsWith('/') ||
+      finding.refutedPath.includes('\\') ||
+      finding.refutedPath.split('/').includes('..')
+    ) {
+      throw fail('invalid finding refutedPath: must be a relative path with no leading /, no backslash and no .. segments');
+    }
+  }
+  if (finding.refutedLine !== undefined) {
+    if (finding.refutedPath === undefined) {
+      throw fail('refutedLine requires refutedPath');
+    }
+    if (typeof finding.refutedLine !== 'number' || !Number.isInteger(finding.refutedLine) || finding.refutedLine < 1) {
+      throw fail('invalid finding refutedLine: must be an integer >= 1');
+    }
+  }
   if (typeof finding.recordedAt !== 'string' || finding.recordedAt.length === 0) {
     throw fail('recordedAt is required');
   }
@@ -525,6 +616,92 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
   };
 }
 
+/**
+ * Refute one blocker finding immutably while capturing. The refutation is
+ * attested (`by` + `reason`, optionally citing a frozen path/line) and
+ * appended to the evidence chain as `finding_refuted`; a refuted blocker no
+ * longer moves the verdict.
+ */
+export function refuteFinding(
+  review: Review,
+  findingIndex: number,
+  input: { by: string; reason: string; path?: string; line?: number; now: string },
+): Review {
+  if (review.status !== 'capturing') {
+    throw new Error(`cannot refute findings on a ${review.status} review`);
+  }
+  if (typeof input.by !== 'string' || input.by.trim().length === 0 || input.by.trim().length > 200) {
+    throw new Error('invalid finding refutation: by must be at most 200 characters');
+  }
+  const by = input.by.trim();
+  if (typeof input.reason !== 'string' || input.reason.trim().length === 0 || input.reason.trim().length > 2000) {
+    throw new Error('invalid finding refutation: reason must be 1..2000 trimmed characters');
+  }
+  const reason = input.reason.trim();
+  if (
+    typeof findingIndex !== 'number' ||
+    !Number.isInteger(findingIndex) ||
+    findingIndex < 0 ||
+    findingIndex >= review.findings.length
+  ) {
+    throw new Error(`finding index out of range: ${findingIndex}`);
+  }
+  const target = review.findings[findingIndex];
+  if (target.severity !== 'blocker') {
+    throw new Error('only blocker findings can be refuted');
+  }
+  if (target.refutedBy !== undefined) {
+    throw new Error(`finding already refuted: ${findingIndex}`);
+  }
+  if (input.line !== undefined && input.path === undefined) {
+    throw new Error('invalid finding refutation: refutedLine requires refutedPath');
+  }
+  if (input.line !== undefined && (typeof input.line !== 'number' || !Number.isInteger(input.line) || input.line < 1)) {
+    throw new Error('invalid finding refutation: line must be an integer >= 1');
+  }
+  if (input.path !== undefined) {
+    const frozen = review.frozenFiles.find((file) => file.path === input.path);
+    if (!frozen) {
+      throw new Error(`finding path is not in frozen candidate: ${input.path}`);
+    }
+    if (frozen.deleted) {
+      throw new Error(`finding cites a deleted frozen file: ${input.path}`);
+    }
+    if (input.line !== undefined && input.line > frozen.lineCount) {
+      throw new Error(`finding line exceeds frozen candidate: ${input.path}:${input.line}`);
+    }
+  }
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'finding_refuted',
+    at: input.now,
+    findingIndex,
+    attestedBy: by,
+    message: reason,
+    ...(input.path !== undefined ? { path: input.path } : {}),
+    ...(input.line !== undefined ? { line: input.line } : {}),
+  });
+  return {
+    ...review,
+    filesChanged: [...review.filesChanged],
+    frozenFiles: review.frozenFiles.map((file) => ({ ...file })),
+    findings: review.findings.map((finding, index) =>
+      index === findingIndex
+        ? {
+            ...finding,
+            refutedAt: input.now,
+            refutedBy: by,
+            refutedReason: reason,
+            ...(input.path !== undefined ? { refutedPath: input.path } : {}),
+            ...(input.line !== undefined ? { refutedLine: input.line } : {}),
+          }
+        : { ...finding },
+    ),
+    evidence: [...evidence, event],
+    updatedAt: input.now,
+  };
+}
+
 /** The lenses with at least one captured finding, sorted and unique. */
 export function capturedLenses(review: Review): ReviewLens[] {
   return [...new Set(review.findings.map((finding) => finding.lens))].sort();
@@ -537,14 +714,14 @@ function missingLenses(review: Review): ReviewLens[] {
 
 /**
  * The deterministic verdict: every lens must have been captured at least
- * once, and any blocker finding makes it `changes_requested`.
+ * once, and any unrefuted blocker finding makes it `changes_requested`.
  */
 export function verdictFor(review: Review): ReviewVerdict {
   const missing = missingLenses(review);
   if (missing.length > 0) {
     throw new Error(`review is incomplete: missing lenses: ${missing.join(', ')}`);
   }
-  return review.findings.some((finding) => finding.severity === 'blocker')
+  return review.findings.some((finding) => finding.severity === 'blocker' && finding.refutedBy === undefined)
     ? 'changes_requested'
     : 'approved';
 }
@@ -586,7 +763,7 @@ export function startCorrection(review: Review, now: string): Review {
   // review in a state with no exit. `validateCorrection` keeps the same
   // check as defense-in-depth.
   review.findings.forEach((finding, index) => {
-    if (finding.severity === 'blocker' && finding.path === undefined) {
+    if (finding.severity === 'blocker' && finding.refutedBy === undefined && finding.path === undefined) {
       throw new Error(`blocker finding ${index} cites no frozen path; correction scope cannot be derived`);
     }
   });
@@ -628,6 +805,9 @@ export function markFindingAddressed(
   const target = review.findings[findingIndex];
   if (target.severity !== 'blocker') {
     throw new Error('only blocker findings can be addressed');
+  }
+  if (target.refutedBy !== undefined) {
+    throw new Error(`refuted finding cannot be addressed: ${findingIndex}`);
   }
   if (target.addressedBy !== undefined) {
     throw new Error(`finding already addressed: ${findingIndex}`);
@@ -671,7 +851,7 @@ export function validateCorrection(
 
   const unaddressed: number[] = [];
   review.findings.forEach((finding, index) => {
-    if (finding.severity === 'blocker' && finding.addressedBy === undefined) unaddressed.push(index);
+    if (finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy === undefined) unaddressed.push(index);
   });
   if (unaddressed.length > 0) {
     throw new Error(`unaddressed blocker findings: ${unaddressed.join(', ')}`);
@@ -681,6 +861,7 @@ export function validateCorrection(
   for (let index = 0; index < review.findings.length; index += 1) {
     const finding = review.findings[index];
     if (finding.severity !== 'blocker') continue;
+    if (finding.refutedBy !== undefined) continue;
     if (finding.path === undefined) {
       throw new Error(`blocker finding ${index} cites no frozen path; correction scope cannot be derived`);
     }
@@ -713,12 +894,12 @@ export function validateCorrection(
   }
 
   const verdict: ReviewVerdict = review.findings.some(
-    (finding) => finding.severity === 'blocker' && finding.addressedBy === undefined,
+    (finding) => finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy === undefined,
   )
     ? 'changes_requested'
     : 'approved';
   const addressedCount = review.findings.filter(
-    (finding) => finding.severity === 'blocker' && finding.addressedBy !== undefined,
+    (finding) => finding.severity === 'blocker' && finding.refutedBy === undefined && finding.addressedBy !== undefined,
   ).length;
   const event = appendEvidenceEvent(evidence, {
     kind: 'correction_validated',
@@ -934,6 +1115,11 @@ export function validateReviewShape(value: unknown): Review {
       ...(entry.attestedBy !== undefined ? { attestedBy: entry.attestedBy as string } : {}),
       ...(entry.addressedAt !== undefined ? { addressedAt: entry.addressedAt as string } : {}),
       ...(entry.addressedBy !== undefined ? { addressedBy: entry.addressedBy as string } : {}),
+      ...(entry.refutedAt !== undefined ? { refutedAt: entry.refutedAt as string } : {}),
+      ...(entry.refutedBy !== undefined ? { refutedBy: entry.refutedBy as string } : {}),
+      ...(entry.refutedReason !== undefined ? { refutedReason: entry.refutedReason as string } : {}),
+      ...(entry.refutedPath !== undefined ? { refutedPath: entry.refutedPath as string } : {}),
+      ...(entry.refutedLine !== undefined ? { refutedLine: entry.refutedLine as number } : {}),
       message: entry.message as string,
       recordedAt: entry.recordedAt as string,
     };

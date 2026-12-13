@@ -17,6 +17,7 @@ import {
   createReview,
   hashEvidenceEvent,
   markFindingAddressed,
+  refuteFinding,
   sealReview,
   startCorrection,
   validateCorrection,
@@ -906,6 +907,367 @@ describe('correction round', () => {
       () => parseProjectState({ ...persisted, reviews: [mismatched] }),
       /addressedBy and addressedAt must appear together/,
     );
+  });
+});
+
+describe('finding refutation', () => {
+  const T_REFUTED = '2026-01-01T02:30:00.000Z';
+  const T_CORRECTION = '2026-01-01T03:00:00.000Z';
+  const T_ADDRESSED = '2026-01-01T04:00:00.000Z';
+  const T_VALIDATED = '2026-01-01T05:00:00.000Z';
+  const NEW_SHA = 'c'.repeat(64);
+  const appFrozen = { path: 'src/app.ts', sha256: 'b'.repeat(64), size: 10, lineCount: 2 };
+  const otherFrozen = { path: 'src/other.ts', sha256: 'd'.repeat(64), size: 5, lineCount: 1 };
+  const goneFrozen = { path: 'src/gone.ts', sha256: 'a'.repeat(64), size: 0, lineCount: 0, deleted: true };
+  const appFixed = { path: 'src/app.ts', sha256: 'e'.repeat(64), size: 12, lineCount: 3 };
+  const otherChanged = { path: 'src/other.ts', sha256: 'f'.repeat(64), size: 6, lineCount: 1 };
+
+  function refutableReview(): Review {
+    let review = createReview({
+      id: 'r-refute',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen, goneFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return review;
+  }
+
+  function refutedReview(): Review {
+    return refuteFinding(refutableReview(), 0, {
+      by: 'refuter',
+      reason: 'false positive: guarded upstream',
+      path: 'src/app.ts',
+      line: 1,
+      now: T_REFUTED,
+    });
+  }
+
+  // Blocker A (index 0, src/app.ts) is refuted with a citation during
+  // capturing; blocker B (index 1, src/other.ts) stays unrefuted.
+  function citedRefutedAndUnrefuted(): Review {
+    let review = createReview({
+      id: 'r-refute-cited',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('readability', { severity: 'blocker', path: 'src/other.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('reliability'), LATER);
+    review = captureFinding(review, finding('resilience'), LATER);
+    return refuteFinding(review, 0, {
+      by: 'refuter',
+      reason: 'false positive: guarded upstream',
+      path: 'src/app.ts',
+      line: 1,
+      now: T_REFUTED,
+    });
+  }
+
+  function citedRefutedAddressed(): Review {
+    const sealed = sealReview(citedRefutedAndUnrefuted(), EVEN_LATER);
+    const correcting = startCorrection(sealed, T_CORRECTION);
+    return markFindingAddressed(correcting, 1, { by: 'fixer', now: T_ADDRESSED });
+  }
+
+  test('refuteFinding stamps the blocker immutably and appends a finding_refuted event that verifies', () => {
+    const before = refutableReview();
+    const after = refuteFinding(before, 0, {
+      by: ' refuter ',
+      reason: ' false positive: guarded upstream ',
+      path: 'src/app.ts',
+      line: 1,
+      now: T_REFUTED,
+    });
+    assert.equal(before.findings[0].refutedBy, undefined, 'refutation must not mutate the source review');
+    assert.equal(after.findings[0].refutedBy, 'refuter');
+    assert.equal(after.findings[0].refutedReason, 'false positive: guarded upstream');
+    assert.equal(after.findings[0].refutedAt, T_REFUTED);
+    assert.equal(after.findings[0].refutedPath, 'src/app.ts');
+    assert.equal(after.findings[0].refutedLine, 1);
+    assert.equal(after.updatedAt, T_REFUTED);
+    const event = after.evidence[after.evidence.length - 1];
+    assert.equal(event.kind, 'finding_refuted');
+    assert.equal(event.findingIndex, 0);
+    assert.equal(event.attestedBy, 'refuter');
+    assert.equal(event.message, 'false positive: guarded upstream');
+    assert.equal(event.path, 'src/app.ts');
+    assert.equal(event.line, 1);
+    assert.equal(event.at, T_REFUTED);
+    assert.equal(verifyReviewEvidence(after), true);
+    assert.deepEqual(validateReviewShape(after), after);
+  });
+
+  test('refuteFinding rejects a sealed review, out-of-range index, non-blocker, double refute and bad by/reason', () => {
+    const sealed = sealReview(refutableReview(), EVEN_LATER);
+    assert.throws(
+      () => refuteFinding(sealed, 0, { by: 'refuter', reason: 'nope', now: T_REFUTED }),
+      /cannot refute findings on a verdict_ready review/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 99, { by: 'refuter', reason: 'nope', now: T_REFUTED }),
+      /finding index out of range: 99/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 1, { by: 'refuter', reason: 'nope', now: T_REFUTED }),
+      /only blocker findings can be refuted/,
+    );
+    assert.throws(
+      () => refuteFinding(refutedReview(), 0, { by: 'refuter', reason: 'again', now: T_REFUTED }),
+      /finding already refuted: 0/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: '   ', reason: 'nope', now: T_REFUTED }),
+      /invalid finding refutation: by must be at most 200 characters/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'x'.repeat(201), reason: 'nope', now: T_REFUTED }),
+      /invalid finding refutation: by must be at most 200 characters/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: '   ', now: T_REFUTED }),
+      /invalid finding refutation: reason must be 1\.\.2000 trimmed characters/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'x'.repeat(2001), now: T_REFUTED }),
+      /invalid finding refutation: reason must be 1\.\.2000 trimmed characters/,
+    );
+  });
+
+  test('refuteFinding rejects a citation line without a path, line 0 and a non-integer line', () => {
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', line: 1, now: T_REFUTED }),
+      /invalid finding refutation/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', path: 'src/app.ts', line: 0, now: T_REFUTED }),
+      /invalid finding refutation/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', path: 'src/app.ts', line: 1.5, now: T_REFUTED }),
+      /invalid finding refutation/,
+    );
+  });
+
+  test('refuteFinding validates the citation against the frozen candidate exactly like captureFinding', () => {
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', path: 'src/unknown.ts', line: 1, now: T_REFUTED }),
+      /finding path is not in frozen candidate: src\/unknown\.ts/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', path: 'src/gone.ts', now: T_REFUTED }),
+      /finding cites a deleted frozen file: src\/gone\.ts/,
+    );
+    assert.throws(
+      () => refuteFinding(refutableReview(), 0, { by: 'refuter', reason: 'nope', path: 'src/app.ts', line: 99, now: T_REFUTED }),
+      /finding line exceeds frozen candidate: src\/app\.ts:99/,
+    );
+    // An empty legacy manifest rejects any path citation but allows pathless refutation.
+    let legacy = createReview({ id: 'r-refute-legacy', baseRef: 'HEAD', diffSha256: SHA, filesChanged: [], now: NOW });
+    legacy = captureFinding(legacy, finding('risk', { severity: 'blocker' }), LATER);
+    assert.throws(
+      () => refuteFinding(legacy, 0, { by: 'refuter', reason: 'nope', path: 'src/app.ts', line: 1, now: T_REFUTED }),
+      /finding path is not in frozen candidate: src\/app\.ts/,
+    );
+    const pathless = refuteFinding(legacy, 0, { by: 'refuter', reason: 'lens-level false positive', now: T_REFUTED });
+    assert.equal(pathless.findings[0].refutedBy, 'refuter');
+    assert.equal(pathless.findings[0].refutedPath, undefined);
+    assert.equal(verifyReviewEvidence(pathless), true);
+  });
+
+  test('a sole refuted blocker seals approved; a refuted plus an unrefuted blocker still requests changes', () => {
+    const approved = sealReview(refutedReview(), EVEN_LATER);
+    assert.equal(approved.verdict, 'approved');
+    assert.equal(verifyReviewEvidence(approved), true);
+
+    let review = createReview({
+      id: 'r-refute-two',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [appFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('readability', { severity: 'blocker', path: 'src/app.ts', line: 2 }), LATER);
+    review = captureFinding(review, finding('reliability'), LATER);
+    review = captureFinding(review, finding('resilience'), LATER);
+    review = refuteFinding(review, 0, { by: 'refuter', reason: 'guarded upstream', path: 'src/app.ts', line: 1, now: T_REFUTED });
+    const sealed = sealReview(review, EVEN_LATER);
+    assert.equal(sealed.verdict, 'changes_requested');
+    assert.equal(verifyReviewEvidence(sealed), true);
+  });
+
+  test('tampering refutedBy or refutedReason after refutation breaks verification and blocks sealing', () => {
+    const source = refutedReview();
+    const byTampered: Review = {
+      ...source,
+      findings: source.findings.map((item, index) => (index === 0 ? { ...item, refutedBy: 'mallory' } : item)),
+    };
+    assert.equal(verifyReviewEvidence(byTampered), false);
+    assert.throws(() => sealReview(byTampered, EVEN_LATER), /evidence chain is broken/);
+    const reasonTampered: Review = {
+      ...source,
+      findings: source.findings.map((item, index) => (index === 0 ? { ...item, refutedReason: 'tampered reason' } : item)),
+    };
+    assert.equal(verifyReviewEvidence(reasonTampered), false);
+    assert.throws(() => sealReview(reasonTampered, EVEN_LATER), /evidence chain is broken/);
+  });
+
+  test('tampering stored refutedPath to another frozen path after a cited refutation breaks verification', () => {
+    const source = refutedReview();
+    assert.equal(source.findings[0].refutedPath, 'src/app.ts');
+    const tampered: Review = {
+      ...source,
+      findings: source.findings.map((item, index) => (index === 0 ? { ...item, refutedPath: 'src/other.ts' } : item)),
+    };
+    assert.equal(verifyReviewEvidence(tampered), false);
+  });
+
+  test('tampering stored refutedAt after refutation breaks verification', () => {
+    const source = refutedReview();
+    const tampered: Review = {
+      ...source,
+      findings: source.findings.map((item, index) =>
+        index === 0 ? { ...item, refutedAt: '2026-01-01T09:00:00.000Z' } : item),
+    };
+    assert.equal(verifyReviewEvidence(tampered), false);
+  });
+
+  test('a finding carrying both refutedBy and addressedBy fails verification even though its shape is valid', () => {
+    const corrected = validateCorrection(
+      citedRefutedAddressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [appFrozen, otherChanged] },
+      T_VALIDATED,
+    );
+    assert.equal(verifyReviewEvidence(corrected), true);
+    const both: Review = {
+      ...corrected,
+      findings: corrected.findings.map((item, index) =>
+        index === 0 ? { ...item, addressedBy: 'mallory', addressedAt: T_ADDRESSED } : item),
+    };
+    assert.doesNotThrow(() => validateReviewShape(both));
+    assert.equal(verifyReviewEvidence(both), false);
+  });
+
+  test('correction ignores a pathless refuted blocker: only the cited blocker needs addressing', () => {
+    let review = createReview({
+      id: 'r-refute-corr',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker' }), LATER);
+    review = captureFinding(review, finding('readability', { severity: 'blocker', path: 'src/app.ts', line: 2 }), LATER);
+    review = captureFinding(review, finding('reliability'), LATER);
+    review = captureFinding(review, finding('resilience'), LATER);
+    review = refuteFinding(review, 0, { by: 'refuter', reason: 'lens-level false positive', now: T_REFUTED });
+    const sealed = sealReview(review, EVEN_LATER);
+    assert.equal(sealed.verdict, 'changes_requested');
+    const correcting = startCorrection(sealed, T_CORRECTION);
+    assert.equal(correcting.status, 'correcting');
+    assert.throws(
+      () => markFindingAddressed(correcting, 0, { by: 'fixer', now: T_ADDRESSED }),
+      /refuted finding cannot be addressed: 0/,
+    );
+    assert.throws(
+      () => validateCorrection(correcting, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /unaddressed blocker findings: 1/,
+    );
+    const addressed = markFindingAddressed(correcting, 1, { by: 'fixer', now: T_ADDRESSED });
+    const validated = validateCorrection(addressed, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    const event = validated.evidence[validated.evidence.length - 1];
+    assert.equal(event.kind, 'correction_validated');
+    assert.equal(event.addressedCount, 1);
+    assert.equal(verifyReviewEvidence(validated), true);
+  });
+
+  test('correction scope excludes a cited refuted blocker path: changing it alongside the unrefuted blocker path rejects', () => {
+    const sealed = sealReview(citedRefutedAndUnrefuted(), EVEN_LATER);
+    assert.equal(sealed.verdict, 'changes_requested');
+    const correcting = startCorrection(sealed, T_CORRECTION);
+    const addressed = markFindingAddressed(correcting, 1, { by: 'fixer', now: T_ADDRESSED });
+    assert.equal(addressed.findings[0].refutedBy, 'refuter');
+    assert.equal(addressed.findings[1].addressedBy, 'fixer');
+    assert.throws(
+      () => validateCorrection(addressed, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherChanged] }, T_VALIDATED),
+      /outside the scope of blocker findings: src\/app\.ts/,
+    );
+  });
+
+  test('correction approves when only the unrefuted blocker path changes and the cited refuted blocker path is unchanged', () => {
+    const validated = validateCorrection(
+      citedRefutedAddressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [appFrozen, otherChanged] },
+      T_VALIDATED,
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    const event = validated.evidence[validated.evidence.length - 1];
+    assert.equal(event.kind, 'correction_validated');
+    assert.equal(event.addressedCount, 1);
+    assert.equal(verifyReviewEvidence(validated), true);
+  });
+
+  test('a legacy refuted finding rebuilds a finding_refuted event into the chain on the next capture', () => {
+    const source = refutedReview();
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const legacy = validateReviewShape(rawWithoutEvidence);
+    assert.deepEqual(legacy.evidence, []);
+    assert.equal(verifyReviewEvidence(legacy), true);
+    const after = captureFinding(legacy, finding('risk'), '2026-01-01T02:45:00.000Z');
+    assert.ok(
+      after.evidence.some((event) => event.kind === 'finding_refuted' && event.findingIndex === 0),
+      `rebuilt chain must include finding_refuted: ${JSON.stringify(after.evidence.map((event) => event.kind))}`,
+    );
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
+  test('partial refuted fields and refutedLine without refutedPath reject in both parsers', () => {
+    const source = refutedReview();
+    assert.deepEqual(validateReviewShape(source), source);
+    const persisted = {
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [source],
+    };
+    assert.deepEqual(parseProjectState(persisted).reviews[0], source);
+    const partial = {
+      ...source,
+      findings: source.findings.map((item, index) => {
+        if (index !== 0) return item;
+        const { refutedAt: _at, refutedReason: _reason, ...rest } =
+          item as typeof item & { refutedAt?: string; refutedReason?: string };
+        return rest;
+      }),
+    };
+    assert.throws(() => validateReviewShape(partial), /refutedAt, refutedBy and refutedReason must appear together/);
+    assert.throws(() => parseProjectState({ ...persisted, reviews: [partial] }), /refutedAt, refutedBy and refutedReason must appear together/);
+    const lineOnly = {
+      ...source,
+      findings: source.findings.map((item, index) => {
+        if (index !== 0) return item;
+        const { refutedPath: _path, ...rest } = item as typeof item & { refutedPath?: string };
+        return rest;
+      }),
+    };
+    assert.throws(() => validateReviewShape(lineOnly), /refutedLine requires refutedPath/);
+    assert.throws(() => parseProjectState({ ...persisted, reviews: [lineOnly] }), /refutedLine requires refutedPath/);
   });
 });
 

@@ -210,7 +210,7 @@ const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience
 const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
 const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
 const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
-const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']);
+const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']);
 
 /**
  * Validate persisted review entries. The narrow checks are duplicated here
@@ -324,6 +324,37 @@ function parseReviews(value: unknown): Review[] {
       if (item.addressedAt !== undefined && (typeof item.addressedAt !== 'string' || item.addressedAt.length === 0)) {
         throw invalid(`${itemAt}.addressedAt must be a non-empty string`);
       }
+      if (
+        (item.refutedBy === undefined) !== (item.refutedAt === undefined) ||
+        (item.refutedBy === undefined) !== (item.refutedReason === undefined)
+      ) {
+        throw invalid(`${itemAt}.refutedAt, refutedBy and refutedReason must appear together`);
+      }
+      if (item.refutedBy !== undefined && (typeof item.refutedBy !== 'string' || item.refutedBy.trim().length === 0 || item.refutedBy.trim().length > 200)) {
+        throw invalid(`${itemAt}.refutedBy must be at most 200 characters`);
+      }
+      if (item.refutedReason !== undefined && (typeof item.refutedReason !== 'string' || item.refutedReason.trim().length === 0 || item.refutedReason.trim().length > 2000)) {
+        throw invalid(`${itemAt}.refutedReason must be a string of 1..2000 trimmed characters`);
+      }
+      if (item.refutedAt !== undefined && (typeof item.refutedAt !== 'string' || item.refutedAt.length === 0)) {
+        throw invalid(`${itemAt}.refutedAt must be a non-empty string`);
+      }
+      if (
+        item.refutedPath !== undefined &&
+        (typeof item.refutedPath !== 'string' ||
+          item.refutedPath.trim().length === 0 ||
+          item.refutedPath.startsWith('/') ||
+          item.refutedPath.includes('\\') ||
+          item.refutedPath.split('/').includes('..'))
+      ) {
+        throw invalid(`${itemAt}.refutedPath must be a relative path with no leading /, no backslash and no .. segments`);
+      }
+      if (item.refutedLine !== undefined) {
+        if (item.refutedPath === undefined) throw invalid(`${itemAt}.refutedLine requires refutedPath`);
+        if (typeof item.refutedLine !== 'number' || !Number.isInteger(item.refutedLine) || item.refutedLine < 1) {
+          throw invalid(`${itemAt}.refutedLine must be an integer >= 1`);
+        }
+      }
       if (typeof item.recordedAt !== 'string' || item.recordedAt.length === 0) throw invalid(`${itemAt}.recordedAt must be a non-empty string`);
       return {
         lens: item.lens as Review['findings'][number]['lens'],
@@ -333,6 +364,11 @@ function parseReviews(value: unknown): Review[] {
         ...(item.attestedBy !== undefined ? { attestedBy: item.attestedBy as string } : {}),
         ...(item.addressedAt !== undefined ? { addressedAt: item.addressedAt as string } : {}),
         ...(item.addressedBy !== undefined ? { addressedBy: item.addressedBy as string } : {}),
+        ...(item.refutedAt !== undefined ? { refutedAt: item.refutedAt as string } : {}),
+        ...(item.refutedBy !== undefined ? { refutedBy: item.refutedBy as string } : {}),
+        ...(item.refutedReason !== undefined ? { refutedReason: item.refutedReason as string } : {}),
+        ...(item.refutedPath !== undefined ? { refutedPath: item.refutedPath as string } : {}),
+        ...(item.refutedLine !== undefined ? { refutedLine: item.refutedLine as number } : {}),
         message: item.message,
         recordedAt: item.recordedAt,
       };

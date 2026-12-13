@@ -147,6 +147,11 @@ const reviewFindingSchema = z.object({
   attestedBy: z.string().optional(),
   addressedAt: z.string().optional(),
   addressedBy: z.string().optional(),
+  refutedAt: z.string().optional(),
+  refutedBy: z.string().optional(),
+  refutedReason: z.string().optional(),
+  refutedPath: z.string().optional(),
+  refutedLine: z.number().int().optional(),
   recordedAt: z.string(),
 });
 const frozenFileSchema = z.object({
@@ -158,7 +163,7 @@ const frozenFileSchema = z.object({
 });
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
-  kind: z.enum(['started', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']),
+  kind: z.enum(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']),
   at: z.string(),
   prevHash: z.string(),
   hash: z.string(),
@@ -490,9 +495,42 @@ export function createServer(
   );
 
   server.registerTool(
+    'review_refute',
+    {
+      description: 'Refute one blocker finding while the review is capturing, with a frozen-snapshot citation (path/line) when claimed. Refuted blockers are excluded from the verdict. Only blocker findings can be refuted, at most once.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        findingIndex: z.number().int().min(0),
+        by: z.string(),
+        reason: z.string(),
+        path: z.string().optional(),
+        line: z.number().int().min(1).optional(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, findingIndex, by, reason, path, line }) => {
+      try {
+        return success({
+          review: reviews.refute(resolve(projectPath ?? process.cwd()), reviewId, {
+            findingIndex,
+            by,
+            reason,
+            path,
+            line,
+          }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
     'review_seal',
     {
-      description: 'Seal a review: requires at least one finding per lens and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any blocker makes the verdict changes_requested, otherwise approved.',
+      description: 'Seal a review: requires at least one finding per lens and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -748,7 +786,7 @@ export function createServer(
               `Run a gentle-mcp lite review${focus ? ` with focus: ${focus}` : ''}.`,
               'Call review_start first so the diff fingerprint is captured before any fixes.',
               'Then capture findings in four separate passes — risk, readability, reliability, resilience — citing concrete file:line evidence. A lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
-              'Seal the review: a blocker yields changes_requested, anything else approved. If sealing reports stale, the diff moved — start a NEW review, never edit captured findings.',
+              'Seal the review: an unrefuted blocker yields changes_requested, anything else approved; refuted blockers are excluded — use review_refute while capturing to refute one. If sealing reports stale, the diff moved — start a NEW review, never edit captured findings.',
               'Acknowledge the review only after reading the verdict; acknowledging records the outcome and does not fix code.',
             ].join('\n'),
           },
