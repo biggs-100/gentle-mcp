@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type ReviewLens = 'risk' | 'readability' | 'reliability' | 'resilience';
 export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
 export type ReviewStatus = 'capturing' | 'verdict_ready' | 'acknowledged';
@@ -21,6 +23,27 @@ export interface Finding {
   readonly recordedAt: string;
 }
 
+export type ReviewEvidenceKind = 'started' | 'finding_captured' | 'sealed' | 'acknowledged';
+
+export interface ReviewEvidenceEvent {
+  readonly seq: number;
+  readonly kind: ReviewEvidenceKind;
+  readonly at: string;
+  readonly prevHash: string;
+  readonly hash: string;
+  readonly findingIndex?: number;
+  readonly lens?: ReviewLens;
+  readonly severity?: FindingSeverity;
+  readonly path?: string;
+  readonly line?: number;
+  readonly attestedBy?: string;
+  readonly message?: string;
+  readonly verdict?: ReviewVerdict;
+  readonly findingsCount?: number;
+  readonly diffSha256?: string;
+  readonly ackBy?: string;
+}
+
 export interface Review {
   readonly id: string;
   readonly taskId?: string;
@@ -29,6 +52,7 @@ export interface Review {
   readonly filesChanged: readonly string[];
   readonly frozenFiles: readonly FrozenFile[];
   readonly findings: readonly Finding[];
+  readonly evidence: readonly ReviewEvidenceEvent[];
   readonly status: ReviewStatus;
   readonly verdict?: ReviewVerdict;
   readonly createdAt: string;
@@ -41,8 +65,183 @@ export const REVIEW_LENSES: readonly ReviewLens[] = ['risk', 'readability', 'rel
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ['blocker', 'warning', 'suggestion'];
 export const REVIEW_STATUSES: readonly ReviewStatus[] = ['capturing', 'verdict_ready', 'acknowledged'];
 export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approved', 'changes_requested'];
+export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
+  'started',
+  'finding_captured',
+  'sealed',
+  'acknowledged',
+];
+export const REVIEW_EVIDENCE_GENESIS = '0'.repeat(64);
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+type EvidenceDraft = Omit<ReviewEvidenceEvent, 'seq' | 'prevHash' | 'hash'>;
+
+function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string {
+  const payload: Record<string, unknown> = {
+    seq: event.seq,
+    kind: event.kind,
+    at: event.at,
+    prevHash: event.prevHash,
+  };
+  if (event.findingIndex !== undefined) payload.findingIndex = event.findingIndex;
+  if (event.lens !== undefined) payload.lens = event.lens;
+  if (event.severity !== undefined) payload.severity = event.severity;
+  if (event.path !== undefined) payload.path = event.path;
+  if (event.line !== undefined) payload.line = event.line;
+  if (event.attestedBy !== undefined) payload.attestedBy = event.attestedBy;
+  if (event.message !== undefined) payload.message = event.message;
+  if (event.verdict !== undefined) payload.verdict = event.verdict;
+  if (event.findingsCount !== undefined) payload.findingsCount = event.findingsCount;
+  if (event.diffSha256 !== undefined) payload.diffSha256 = event.diffSha256;
+  if (event.ackBy !== undefined) payload.ackBy = event.ackBy;
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft): ReviewEvidenceEvent {
+  const withoutHash: Omit<ReviewEvidenceEvent, 'hash'> = {
+    seq,
+    kind: draft.kind,
+    at: draft.at,
+    prevHash,
+    ...(draft.findingIndex !== undefined ? { findingIndex: draft.findingIndex } : {}),
+    ...(draft.lens !== undefined ? { lens: draft.lens } : {}),
+    ...(draft.severity !== undefined ? { severity: draft.severity } : {}),
+    ...(draft.path !== undefined ? { path: draft.path } : {}),
+    ...(draft.line !== undefined ? { line: draft.line } : {}),
+    ...(draft.attestedBy !== undefined ? { attestedBy: draft.attestedBy } : {}),
+    ...(draft.message !== undefined ? { message: draft.message } : {}),
+    ...(draft.verdict !== undefined ? { verdict: draft.verdict } : {}),
+    ...(draft.findingsCount !== undefined ? { findingsCount: draft.findingsCount } : {}),
+    ...(draft.diffSha256 !== undefined ? { diffSha256: draft.diffSha256 } : {}),
+    ...(draft.ackBy !== undefined ? { ackBy: draft.ackBy } : {}),
+  };
+  return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
+}
+
+function appendEvidenceEvent(
+  evidence: readonly ReviewEvidenceEvent[],
+  draft: EvidenceDraft,
+): ReviewEvidenceEvent {
+  const seq = evidence.length;
+  const prevHash = seq === 0 ? REVIEW_EVIDENCE_GENESIS : evidence[seq - 1].hash;
+  return makeEvidenceEvent(seq, prevHash, draft);
+}
+
+/**
+ * Verify the hash-linked evidence chain. A missing or empty chain (a review
+ * persisted before evidence existed) verifies trivially; transitions rebuild
+ * such a legacy chain deterministically before appending.
+ */
+export function verifyReviewEvidence(review: Review): boolean {
+  const evidence = review.evidence ?? [];
+  if (!Array.isArray(evidence) || evidence.length === 0) return true;
+  for (let index = 0; index < evidence.length; index += 1) {
+    const event = evidence[index];
+    if (event.seq !== index) return false;
+    const expectedPrevHash = index === 0 ? REVIEW_EVIDENCE_GENESIS : evidence[index - 1].hash;
+    if (event.prevHash !== expectedPrevHash) return false;
+    if (event.hash !== canonicalEvidenceHash(event)) return false;
+  }
+  // The chain must also agree with the plain stored fields: a hand edit to
+  // findings, verdict, diff or ack fields leaves the hashes above intact,
+  // so without these cross-checks it would pass the next transition.
+  if (evidence[0].kind !== 'started') return false;
+  if (evidence[0].diffSha256 !== review.diffSha256) return false;
+
+  let cursor = 1;
+  const findingEvents: ReviewEvidenceEvent[] = [];
+  while (cursor < evidence.length && evidence[cursor].kind === 'finding_captured') {
+    findingEvents.push(evidence[cursor]);
+    cursor += 1;
+  }
+  let sealedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'sealed') {
+    sealedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  let acknowledgedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'acknowledged') {
+    acknowledgedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  if (cursor !== evidence.length) return false;
+
+  const findings = review.findings ?? [];
+  if (!Array.isArray(findings) || findingEvents.length !== findings.length) return false;
+  for (let index = 0; index < findingEvents.length; index += 1) {
+    const event = findingEvents[index];
+    const finding = findings[index];
+    if (event.findingIndex !== index) return false;
+    if (event.lens !== finding.lens) return false;
+    if (event.severity !== finding.severity) return false;
+    if (event.path !== finding.path) return false;
+    if (event.line !== finding.line) return false;
+    if (event.attestedBy !== finding.attestedBy) return false;
+    if (event.message !== finding.message) return false;
+  }
+
+  if (sealedEvent) {
+    if (sealedEvent.verdict !== review.verdict) return false;
+    if (sealedEvent.findingsCount !== findings.length) return false;
+    if (sealedEvent.diffSha256 !== review.diffSha256) return false;
+  }
+  if ((review.status === 'verdict_ready' || review.status === 'acknowledged') && !sealedEvent) return false;
+
+  if (acknowledgedEvent) {
+    if (review.status !== 'acknowledged') return false;
+    if (acknowledgedEvent.verdict !== review.verdict) return false;
+    if (acknowledgedEvent.diffSha256 !== review.diffSha256) return false;
+    if (acknowledgedEvent.ackBy !== review.ackBy) return false;
+  }
+  if (review.status === 'acknowledged' && !acknowledgedEvent) return false;
+  return true;
+}
+
+function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
+  const chain: ReviewEvidenceEvent[] = [];
+  chain.push(
+    appendEvidenceEvent(chain, {
+      kind: 'started',
+      at: review.createdAt,
+      diffSha256: review.diffSha256,
+    }),
+  );
+  review.findings.forEach((finding, index) => {
+    chain.push(
+      appendEvidenceEvent(chain, {
+        kind: 'finding_captured',
+        at: finding.recordedAt,
+        findingIndex: index,
+        lens: finding.lens,
+        severity: finding.severity,
+        ...(finding.path !== undefined ? { path: finding.path } : {}),
+        ...(finding.line !== undefined ? { line: finding.line } : {}),
+        ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
+        message: finding.message.trim(),
+      }),
+    );
+  });
+  if (review.verdict !== undefined) {
+    chain.push(
+      appendEvidenceEvent(chain, {
+        kind: 'sealed',
+        at: review.updatedAt,
+        verdict: review.verdict,
+        findingsCount: review.findings.length,
+        diffSha256: review.diffSha256,
+      }),
+    );
+  }
+  return chain;
+}
+
+function evidenceForTransition(review: Review): ReviewEvidenceEvent[] {
+  const evidence = review.evidence ?? [];
+  if (!Array.isArray(evidence) || evidence.length === 0) return rebuildEvidence(review);
+  if (!verifyReviewEvidence(review)) throw new Error('review evidence chain is broken');
+  return evidence.map((event) => ({ ...event }));
+}
 
 function cloneFinding(finding: Finding): Finding {
   return { ...finding };
@@ -54,6 +253,7 @@ export function cloneReview(review: Review): Review {
     filesChanged: [...review.filesChanged],
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map(cloneFinding),
+    evidence: (review.evidence ?? []).map((event) => ({ ...event })),
   };
 }
 
@@ -174,6 +374,13 @@ export function createReview(input: {
     filesChanged: [...input.filesChanged],
     frozenFiles,
     findings: [],
+    evidence: [
+      makeEvidenceEvent(0, REVIEW_EVIDENCE_GENESIS, {
+        kind: 'started',
+        at: input.now,
+        diffSha256: input.diffSha256,
+      }),
+    ],
     status: 'capturing',
     createdAt: input.now,
     updatedAt: input.now,
@@ -198,11 +405,24 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
       throw new Error(`finding line exceeds frozen candidate: ${finding.path}:${finding.line}`);
     }
   }
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'finding_captured',
+    at: now,
+    findingIndex: review.findings.length,
+    lens: finding.lens,
+    severity: finding.severity,
+    ...(finding.path !== undefined ? { path: finding.path } : {}),
+    ...(finding.line !== undefined ? { line: finding.line } : {}),
+    ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
+    message,
+  });
   return {
     ...review,
     filesChanged: [...review.filesChanged],
     frozenFiles: review.frozenFiles.map((file) => ({ ...file })),
     findings: [...review.findings.map(cloneFinding), { ...finding, message }],
+    evidence: [...evidence, event],
     updatedAt: now,
   };
 }
@@ -236,10 +456,19 @@ export function sealReview(review: Review, now: string): Review {
     throw new Error(`cannot seal a ${review.status} review`);
   }
   const verdict = verdictFor(review);
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'sealed',
+    at: now,
+    verdict,
+    findingsCount: review.findings.length,
+    diffSha256: review.diffSha256,
+  });
   return {
     ...cloneReview(review),
     status: 'verdict_ready',
     verdict,
+    evidence: [...evidence, event],
     updatedAt: now,
   };
 }
@@ -255,17 +484,131 @@ export function acknowledgeReview(review: Review, input: { now: string; by?: str
     }
     ackBy = input.by.trim();
   }
+  // Verify the chain against the stored fields before trusting the stored
+  // verdict: a tampered findings/verdict edit must report as a broken chain.
+  const evidence = evidenceForTransition(review);
+  if (review.verdict !== 'approved') {
+    throw new Error('cannot acknowledge a changes_requested review: only an approved verdict can burn authority');
+  }
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'acknowledged',
+    at: input.now,
+    ...(ackBy !== undefined ? { ackBy } : {}),
+    verdict: review.verdict,
+    diffSha256: review.diffSha256,
+  });
   return {
     ...cloneReview(review),
     status: 'acknowledged',
     acknowledgedAt: input.now,
     ...(ackBy !== undefined ? { ackBy } : {}),
+    evidence: [...evidence, event],
     updatedAt: input.now,
   };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateEvidenceEvents(
+  value: unknown,
+  fail: (reason: string) => Error,
+): ReviewEvidenceEvent[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw fail('evidence must be an array');
+  return value.map((entry, index) => {
+    const at = `evidence[${index}]`;
+    if (!isRecord(entry)) throw fail(`${at} must be an object`);
+    if (typeof entry.seq !== 'number' || !Number.isInteger(entry.seq) || entry.seq !== index) {
+      throw fail(`${at}.seq must equal its index`);
+    }
+    if (typeof entry.kind !== 'string' || !REVIEW_EVIDENCE_KINDS.includes(entry.kind as ReviewEvidenceKind)) {
+      throw fail(`${at}.kind is invalid`);
+    }
+    if (typeof entry.at !== 'string' || entry.at.length === 0) {
+      throw fail(`${at}.at must be a non-empty string`);
+    }
+    if (typeof entry.prevHash !== 'string' || !SHA256_RE.test(entry.prevHash)) {
+      throw fail(`${at}.prevHash must be a 64-character hex digest`);
+    }
+    if (typeof entry.hash !== 'string' || !SHA256_RE.test(entry.hash)) {
+      throw fail(`${at}.hash must be a 64-character hex digest`);
+    }
+    if (
+      entry.findingIndex !== undefined &&
+      (typeof entry.findingIndex !== 'number' || !Number.isInteger(entry.findingIndex) || entry.findingIndex < 0)
+    ) {
+      throw fail(`${at}.findingIndex must be a non-negative integer`);
+    }
+    if (entry.lens !== undefined && (typeof entry.lens !== 'string' || !REVIEW_LENSES.includes(entry.lens as ReviewLens))) {
+      throw fail(`${at}.lens is invalid`);
+    }
+    if (
+      entry.severity !== undefined &&
+      (typeof entry.severity !== 'string' || !FINDING_SEVERITIES.includes(entry.severity as FindingSeverity))
+    ) {
+      throw fail(`${at}.severity is invalid`);
+    }
+    if (entry.path !== undefined) {
+      if (
+        typeof entry.path !== 'string' ||
+        entry.path.trim().length === 0 ||
+        entry.path.startsWith('/') ||
+        entry.path.includes('\\') ||
+        entry.path.split('/').includes('..')
+      ) {
+        throw fail(`${at}.path must be a relative path with no leading /, no backslash and no .. segments`);
+      }
+    }
+    if (entry.line !== undefined && (typeof entry.line !== 'number' || !Number.isInteger(entry.line) || entry.line < 1)) {
+      throw fail(`${at}.line must be an integer >= 1`);
+    }
+    let message: string | undefined;
+    if (entry.message !== undefined) {
+      if (typeof entry.message !== 'string') throw fail(`${at}.message must be a string of 1..2000 trimmed characters`);
+      message = entry.message.trim();
+      if (message.length < 1 || message.length > 2000) {
+        throw fail(`${at}.message must be a string of 1..2000 trimmed characters`);
+      }
+    }
+    if (entry.verdict !== undefined && (typeof entry.verdict !== 'string' || !REVIEW_VERDICTS.includes(entry.verdict as ReviewVerdict))) {
+      throw fail(`${at}.verdict is invalid`);
+    }
+    if (
+      entry.findingsCount !== undefined &&
+      (typeof entry.findingsCount !== 'number' || !Number.isInteger(entry.findingsCount) || entry.findingsCount < 0)
+    ) {
+      throw fail(`${at}.findingsCount must be a non-negative integer`);
+    }
+    if (entry.diffSha256 !== undefined && (typeof entry.diffSha256 !== 'string' || !SHA256_RE.test(entry.diffSha256))) {
+      throw fail(`${at}.diffSha256 must be a 64-character hex digest`);
+    }
+    for (const field of ['attestedBy', 'ackBy'] as const) {
+      const fieldValue = entry[field];
+      if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
+        throw fail(`${at}.${field} must be at most 200 characters`);
+      }
+    }
+    return {
+      seq: entry.seq,
+      kind: entry.kind as ReviewEvidenceKind,
+      at: entry.at,
+      prevHash: entry.prevHash,
+      ...(entry.findingIndex !== undefined ? { findingIndex: entry.findingIndex as number } : {}),
+      ...(entry.lens !== undefined ? { lens: entry.lens as ReviewLens } : {}),
+      ...(entry.severity !== undefined ? { severity: entry.severity as FindingSeverity } : {}),
+      ...(entry.path !== undefined ? { path: entry.path as string } : {}),
+      ...(entry.line !== undefined ? { line: entry.line as number } : {}),
+      ...(entry.attestedBy !== undefined ? { attestedBy: entry.attestedBy as string } : {}),
+      ...(message !== undefined ? { message } : {}),
+      ...(entry.verdict !== undefined ? { verdict: entry.verdict as ReviewVerdict } : {}),
+      ...(entry.findingsCount !== undefined ? { findingsCount: entry.findingsCount as number } : {}),
+      ...(entry.diffSha256 !== undefined ? { diffSha256: entry.diffSha256 as string } : {}),
+      ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+      hash: entry.hash,
+    };
+  });
 }
 
 /**
@@ -319,6 +662,7 @@ export function validateReviewShape(value: unknown): Review {
     const { message } = validateFindingFields(finding, (reason) => fail(`findings[${index}]: ${reason}`));
     return { ...finding, message };
   });
+  const evidence = validateEvidenceEvents(value.evidence, fail);
   const status = value.status as ReviewStatus;
   if ((status === 'verdict_ready' || status === 'acknowledged') && value.verdict === undefined) {
     throw fail('verdict is required once a review is sealed');
@@ -334,6 +678,7 @@ export function validateReviewShape(value: unknown): Review {
     filesChanged: [...(value.filesChanged as string[])],
     frozenFiles,
     findings,
+    evidence,
     status,
     ...(value.verdict !== undefined ? { verdict: value.verdict as ReviewVerdict } : {}),
     createdAt: value.createdAt,

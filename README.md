@@ -92,17 +92,31 @@ requires at least one finding per lens and re-checks the fingerprint:
 incomplete fails naming the missing lenses, a moved diff fails with
 `review is stale: diff changed since capture` — start a new review then,
 never edit findings. Any blocker yields verdict `changes_requested`,
-otherwise `approved`. `review_ack {reviewId, by?}` records the outcome
-only (it does not fix code or transition the linked task); `review_get`
-returns the full review and `review_list {status?, taskId?}` summaries.
+otherwise `approved`. `review_ack {reviewId, by?}` burns the review's
+authority terminally — only an `approved` verdict can be acknowledged,
+and acknowledging a `changes_requested` review is rejected (it records
+the outcome only; it does not fix code or transition the linked task);
+`review_get` returns the full review and `review_list {status?,
+taskId?}` summaries. Every transition also appends to a hash-linked
+evidence chain (`evidence`: `started` → `finding_captured` per finding
+→ `sealed` → `acknowledged`, each event sha256-chained to its
+predecessor from a genesis hash), and verification also contrasts each
+event payload with the stored findings, verdict, diff and
+acknowledgement fields, so tampering with stored findings, verdict or
+acknowledgement breaks verification at the next transition;
+summaries surface `evidenceCount`, `evidenceTipHash` and `burned`.
+Reviews persisted before the chain existed rebuild it deterministically
+from stored fields on their next transition — a reconstruction anchor,
+not original proof (ADR 0010).
 gentle-mcp's own `.gentle-mcp` state is excluded from the fingerprint, so
 capturing findings never invalidates the review; ignored files are likewise
 excluded via git's own rules (`ls-files --exclude-standard`), so they never
 move the fingerprint. This is a
-server-enforced state machine plus the frozen-candidate manifest
-(ADR 0005, ADR 0009) — still no receipts or authority burn, and lens
-independence is attested by the capturing session rather than proven
-by the server.
+server-enforced state machine plus the frozen-candidate manifest and
+the evidence chain (ADR 0005, ADR 0009, ADR 0010) — still no receipts,
+and lens independence is attested by the capturing session rather than
+proven by the server: the chain proves the internal consistency of the
+stored review, not who really ran each lens.
 
 Skills tools: `skills_list {projectPath?}` returns the served catalog —
 canonical package skills (`skills/`) merged with project-local

@@ -902,6 +902,7 @@ async function captureAllLenses(
   reviewId: string,
   blockerLens = 'risk',
 ): Promise<void> {
+  let expectedEvidenceLength = 2;
   for (const lens of ['risk', 'readability', 'reliability', 'resilience']) {
     const captured = await call('review_capture', {
       projectPath: project,
@@ -913,11 +914,18 @@ async function captureAllLenses(
       message: `${lens} pass complete`,
     });
     assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+    assert.equal(
+      captured.parsed.review.evidence.length,
+      expectedEvidenceLength,
+      'each capture must append exactly one evidence event',
+    );
+    assert.equal(captured.parsed.review.evidence[captured.parsed.review.evidence.length - 1].kind, 'finding_captured');
+    expectedEvidenceLength += 1;
   }
 }
 
 describe('review tools over stdio', () => {
-  test('review flow: start captures the modified file, a blocker seals changes_requested, ack is terminal', async () => {
+  test('review flow: evidence grows per capture and seal, an approved ack burns authority and is terminal', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
       const created = await call('task_create', { projectPath: project, title: 'Reviewable change' });
@@ -932,13 +940,27 @@ describe('review tools over stdio', () => {
       assert.match(String(started.parsed.review.diffSha256), /^[0-9a-f]{64}$/);
       assert.deepEqual(started.parsed.review.filesChanged, ['app.txt']);
       assert.equal(started.parsed.review.filesChangedCount, 1);
+      assert.equal(started.parsed.review.evidenceCount, 1, 'review_start seeds exactly one started evidence event');
+      assert.equal(started.parsed.review.burned, false);
+      assert.match(String(started.parsed.review.evidenceTipHash), /^[0-9a-f]{64}$/);
 
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'no-blocker');
+
+      const capturingList = await call('review_list', { projectPath: project, taskId });
+      assert.equal(capturingList.parsed.reviews[0].evidenceCount, 5, 'started + one event per capture');
 
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
       assert.equal(sealed.parsed.review.status, 'verdict_ready');
-      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+      assert.equal(sealed.parsed.review.evidence.length, 6, 'seal appends exactly one sealed evidence event');
+      assert.equal(sealed.parsed.review.evidence[5].kind, 'sealed');
+      const sealedTip = sealed.parsed.review.evidence[5].hash as string;
+
+      const sealedList = await call('review_list', { projectPath: project, taskId });
+      assert.equal(sealedList.parsed.reviews[0].evidenceCount, 6);
+      assert.equal(sealedList.parsed.reviews[0].evidenceTipHash, sealedTip);
+      assert.equal(sealedList.parsed.reviews[0].burned, false);
 
       const lateCapture = await call('review_capture', {
         projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'too late',
@@ -952,6 +974,8 @@ describe('review tools over stdio', () => {
       assert.equal(acked.parsed.review.status, 'acknowledged');
       assert.equal(acked.parsed.review.ackBy, 'reviewer');
       assert.equal(typeof acked.parsed.review.acknowledgedAt, 'string');
+      assert.equal(acked.parsed.review.evidence.length, 7, 'ack appends exactly one acknowledged evidence event');
+      assert.equal(acked.parsed.review.evidence[6].kind, 'acknowledged');
 
       const secondAck = await call('review_ack', { projectPath: project, reviewId });
       assert.equal(secondAck.result?.isError, true, JSON.stringify(secondAck.result));
@@ -961,14 +985,44 @@ describe('review tools over stdio', () => {
       const fetched = await call('review_get', { projectPath: project, reviewId });
       assert.equal(fetched.parsed?.ok, true, JSON.stringify(fetched.result));
       assert.equal(fetched.parsed.review.findings.length, 4);
-      assert.equal(fetched.parsed.review.verdict, 'changes_requested');
+      assert.equal(fetched.parsed.review.verdict, 'approved');
       assert.equal(fetched.parsed.review.status, 'acknowledged');
+      assert.equal(fetched.parsed.review.evidence.length, 7);
 
       const byTask = await call('review_list', { projectPath: project, taskId });
       assert.equal(byTask.parsed?.ok, true, JSON.stringify(byTask.result));
       assert.deepEqual(byTask.parsed.reviews.map((r: any) => r.id), [reviewId]);
+      assert.equal(byTask.parsed.reviews[0].burned, true, 'acknowledging an approved review burns its authority');
+      assert.equal(byTask.parsed.reviews[0].evidenceCount, 7);
+      assert.equal(byTask.parsed.reviews[0].evidenceTipHash, acked.parsed.review.evidence[6].hash);
       const otherTask = await call('review_list', { projectPath: project, taskId: 'no-such-task' });
       assert.deepEqual(otherTask.parsed.reviews, []);
+    });
+  });
+
+  test('a changes_requested review cannot be acknowledged and stays verdict_ready unburned', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId);
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.result?.isError, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed?.ok, false);
+      assert.match(String(acked.parsed?.error), /cannot acknowledge a changes_requested/);
+
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed.review.status, 'verdict_ready');
+      assert.equal(fetched.parsed.review.evidence.length, 6, 'a rejected ack must not append an event');
+      const listed = await call('review_list', { projectPath: project });
+      assert.equal(listed.parsed.reviews[0].burned, false);
+      assert.equal(listed.parsed.reviews[0].evidenceCount, 6);
     });
   });
 

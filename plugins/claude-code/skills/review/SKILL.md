@@ -36,6 +36,16 @@ The server enforces the state machine; the findings are yours.
    Acknowledging records the outcome; it does not fix code and does not
    transition any linked task.
 
+Every transition appends to a hash-linked evidence chain on the review
+(`started`, one `finding_captured` per finding, `sealed`, then
+`acknowledged`), so the stored findings, verdict and acknowledgement
+cannot be edited afterwards without breaking verification at the next
+transition. Summaries surface `evidenceCount`, `evidenceTipHash` and
+`burned`. Acknowledgement burns the review's authority and is terminal,
+and it only works on an `approved` verdict — a `changes_requested`
+review rejects `review_ack`; fix the code and start a new review
+instead.
+
 ## Rules
 
 - If `review_seal` says the review is stale, the diff moved since capture:
@@ -45,7 +55,7 @@ The server enforces the state machine; the findings are yours.
 - A missing-lens seal failure names the lenses still needed; capture those
   passes and seal again.
 - `changes_requested` means at least one blocker: fix the code, then start
-  a new review over the fixed diff. Ack only records that the outcome was
-  seen.
+  a new review over the fixed diff. A `changes_requested` verdict cannot
+  be acknowledged — only an `approved` review burns on ack.
 - Link the review to its task with `taskId` at `review_start` when there is
   one, so `review_list` filtered by task tells the whole story.

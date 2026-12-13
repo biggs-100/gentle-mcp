@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { captureDiff } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
 import {
+  REVIEW_EVIDENCE_GENESIS,
   acknowledgeReview,
   captureFinding,
   capturedLenses,
@@ -17,6 +18,7 @@ import {
   sealReview,
   validateReviewShape,
   verdictFor,
+  verifyReviewEvidence,
   type Finding,
   type Review,
   type ReviewLens,
@@ -176,6 +178,181 @@ describe('review aggregate', () => {
     assert.throws(() => acknowledgeReview(acked, { now: EVEN_LATER }), /cannot acknowledge a acknowledged review/);
   });
 
+  test('createReview seeds a started evidence event chained from genesis that verifies', () => {
+    const review = baseReview();
+    assert.equal(review.evidence.length, 1);
+    const started = review.evidence[0];
+    assert.equal(started.seq, 0);
+    assert.equal(started.kind, 'started');
+    assert.equal(started.at, NOW);
+    assert.equal(started.prevHash, REVIEW_EVIDENCE_GENESIS);
+    assert.equal(REVIEW_EVIDENCE_GENESIS, '0'.repeat(64));
+    assert.match(started.hash, /^[0-9a-f]{64}$/);
+    assert.equal(started.diffSha256, SHA);
+    assert.equal(verifyReviewEvidence(review), true);
+  });
+
+  test('captureFinding appends a finding_captured event linked to the previous hash', () => {
+    const before = baseReview();
+    const after = captureFinding(before, finding('risk', { message: '  risk noted  ' }), LATER);
+    assert.equal(after.evidence.length, 2);
+    const event = after.evidence[1];
+    assert.equal(event.seq, 1);
+    assert.equal(event.kind, 'finding_captured');
+    assert.equal(event.at, LATER);
+    assert.equal(event.prevHash, before.evidence[0].hash);
+    assert.equal(event.findingIndex, 0);
+    assert.equal(event.lens, 'risk');
+    assert.equal(event.severity, 'warning');
+    assert.equal(event.message, 'risk noted');
+    assert.equal(before.evidence.length, 1, 'capture must not mutate the source evidence chain');
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
+  test('tampering an evidence event breaks verification and blocks capture, seal and ack', () => {
+    const tamper = (review: Review): Review => ({
+      ...review,
+      evidence: review.evidence.map((event, index) =>
+        index === 1 ? { ...event, message: 'tampered message' } : event,
+      ),
+    });
+
+    const capturing = tamper(captureFinding(baseReview(), finding('risk'), LATER));
+    assert.equal(verifyReviewEvidence(capturing), false);
+    assert.throws(() => captureFinding(capturing, finding('readability'), EVEN_LATER), /evidence chain is broken/);
+
+    const complete = tamper(reviewWithAllLenses());
+    assert.equal(verifyReviewEvidence(complete), false);
+    assert.throws(() => sealReview(complete, EVEN_LATER), /evidence chain is broken/);
+
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    const tamperedSealed: Review = {
+      ...sealed,
+      evidence: sealed.evidence.map((event, index) =>
+        index === sealed.evidence.length - 1 ? { ...event, verdict: 'changes_requested' as const } : event,
+      ),
+    };
+    assert.equal(verifyReviewEvidence(tamperedSealed), false);
+    assert.throws(() => acknowledgeReview(tamperedSealed, { now: EVEN_LATER }), /evidence chain is broken/);
+  });
+
+  test('tampering stored findings or verdict breaks verification and blocks acknowledgement', () => {
+    const sealed = sealReview(reviewWithAllLenses('risk'), LATER);
+    assert.equal(sealed.verdict, 'changes_requested');
+    assert.equal(verifyReviewEvidence(sealed), true);
+
+    const severityTampered: Review = {
+      ...sealed,
+      findings: sealed.findings.map((finding, index) =>
+        index === 0 ? { ...finding, severity: 'suggestion' as const } : finding,
+      ),
+    };
+    assert.equal(verifyReviewEvidence(severityTampered), false);
+    assert.throws(() => acknowledgeReview(severityTampered, { now: EVEN_LATER }), /evidence chain is broken/);
+
+    const verdictTampered: Review = { ...sealed, verdict: 'approved' };
+    assert.equal(verifyReviewEvidence(verdictTampered), false);
+    assert.throws(() => acknowledgeReview(verdictTampered, { now: EVEN_LATER }), /evidence chain is broken/);
+  });
+
+  test('acknowledgeReview rejects a changes_requested review because only approved verdicts burn authority', () => {
+    const sealed = sealReview(reviewWithAllLenses('risk'), LATER);
+    assert.equal(sealed.verdict, 'changes_requested');
+    assert.throws(
+      () => acknowledgeReview(sealed, { now: EVEN_LATER }),
+      /cannot acknowledge a changes_requested/,
+    );
+  });
+
+  test('acknowledgeReview appends an acknowledged event to an approved review and the chain still verifies', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    const acked = acknowledgeReview(sealed, { now: EVEN_LATER, by: 'ada' });
+    const event = acked.evidence[acked.evidence.length - 1];
+    assert.equal(event.kind, 'acknowledged');
+    assert.equal(event.seq, sealed.evidence.length);
+    assert.equal(event.prevHash, sealed.evidence[sealed.evidence.length - 1].hash);
+    assert.equal(event.at, EVEN_LATER);
+    assert.equal(event.ackBy, 'ada');
+    assert.equal(event.verdict, 'approved');
+    assert.equal(event.diffSha256, SHA);
+    assert.equal(verifyReviewEvidence(acked), true);
+    assert.equal(sealed.evidence[sealed.evidence.length - 1].kind, 'sealed', 'source chain must stay unmutated');
+  });
+
+  test('a legacy review without evidence rebuilds its chain on capture and the rebuilt chain verifies', () => {
+    const withFinding = captureFinding(baseReview(), finding('risk'), LATER);
+    const { evidence: _legacyEvidence, ...rawLegacy } = withFinding;
+    const legacy = validateReviewShape(rawLegacy);
+    assert.deepEqual(legacy.evidence, []);
+    const after = captureFinding(legacy, finding('readability'), EVEN_LATER);
+    assert.deepEqual(
+      after.evidence.map((event) => event.kind),
+      ['started', 'finding_captured', 'finding_captured'],
+    );
+    assert.equal(after.evidence[1].findingIndex, 0);
+    assert.equal(after.evidence[1].lens, 'risk');
+    assert.equal(after.evidence[2].findingIndex, 1);
+    assert.equal(after.evidence[2].lens, 'readability');
+    assert.equal(after.evidence[0].at, NOW, 'rebuilt started event anchors at createdAt');
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
+  test('a legacy review without evidence rebuilds its chain on seal and the rebuilt chain verifies', () => {
+    const complete = reviewWithAllLenses();
+    const { evidence: _legacyEvidence, ...rawLegacy } = complete;
+    const legacy = validateReviewShape(rawLegacy);
+    assert.deepEqual(legacy.evidence, []);
+    const sealed = sealReview(legacy, EVEN_LATER);
+    assert.deepEqual(
+      sealed.evidence.map((event) => event.kind),
+      ['started', 'finding_captured', 'finding_captured', 'finding_captured', 'finding_captured', 'sealed'],
+    );
+    assert.equal(sealed.evidence[0].diffSha256, SHA);
+    assert.equal(sealed.evidence[sealed.evidence.length - 1].verdict, 'approved');
+    assert.equal(sealed.evidence[sealed.evidence.length - 1].findingsCount, 4);
+    assert.equal(verifyReviewEvidence(sealed), true);
+  });
+
+  test('a legacy approved review without evidence rebuilds on ack and the rebuilt chain verifies', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    const { evidence: _legacyEvidence, ...rawLegacy } = sealed;
+    const legacy = validateReviewShape(rawLegacy);
+    assert.deepEqual(legacy.evidence, []);
+    const acked = acknowledgeReview(legacy, { now: EVEN_LATER, by: 'ada' });
+    assert.equal(verifyReviewEvidence(acked), true);
+    assert.deepEqual(
+      acked.evidence.map((event) => event.kind),
+      ['started', ...acked.findings.map(() => 'finding_captured' as const), 'sealed', 'acknowledged'],
+    );
+    const sealedEvent = acked.evidence.find((event) => event.kind === 'sealed');
+    assert.equal(sealedEvent?.verdict, 'approved');
+  });
+
+  test('validateReviewShape accepts missing evidence as [] and rejects malformed evidence', () => {
+    const review = sealReview(reviewWithAllLenses(), LATER);
+    const { evidence: _omitted, ...rawWithoutEvidence } = review;
+    assert.deepEqual(validateReviewShape(rawWithoutEvidence).evidence, []);
+    assert.deepEqual(validateReviewShape(review).evidence, review.evidence);
+
+    const badHash = {
+      ...review,
+      evidence: review.evidence.map((event, index) => (index === 0 ? { ...event, hash: 'nope' } : event)),
+    };
+    assert.throws(() => validateReviewShape(badHash), /invalid review shape: evidence\[0\]\.hash/);
+
+    const seqGap = {
+      ...review,
+      evidence: review.evidence.map((event, index) => (index === 1 ? { ...event, seq: 99 } : event)),
+    };
+    assert.throws(() => validateReviewShape(seqGap), /invalid review shape: evidence\[1\]\.seq/);
+
+    const unknownKind = {
+      ...review,
+      evidence: review.evidence.map((event, index) => (index === 0 ? { ...event, kind: 'bogus' } : event)),
+    };
+    assert.throws(() => validateReviewShape(unknownKind), /invalid review shape: evidence\[0\]\.kind/);
+  });
+
   test('captureFinding rejects traversal, absolute and backslash paths', () => {
     for (const path of ['../outside.ts', 'src/../../outside.ts', '/abs.ts', 'src\\win.ts']) {
       assert.throws(
@@ -314,7 +491,7 @@ describe('project state reviews field', () => {
   });
 
   test('a persisted state with reviews roundtrips unchanged', () => {
-    const review = acknowledgeReview(sealReview(reviewWithAllLenses('risk'), LATER), { now: EVEN_LATER, by: 'ada' });
+    const review = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: 'ada' });
     const state = { ...parseProjectState(oldState), reviews: [review] };
     assert.deepEqual(parseProjectState(state), state);
   });

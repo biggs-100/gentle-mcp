@@ -154,6 +154,24 @@ const frozenFileSchema = z.object({
   lineCount: z.number(),
   deleted: z.boolean().optional(),
 });
+const reviewEvidenceEventSchema = z.object({
+  seq: z.number().int(),
+  kind: z.enum(['started', 'finding_captured', 'sealed', 'acknowledged']),
+  at: z.string(),
+  prevHash: z.string(),
+  hash: z.string(),
+  findingIndex: z.number().int().optional(),
+  lens: reviewLensSchema.optional(),
+  severity: findingSeveritySchema.optional(),
+  path: z.string().optional(),
+  line: z.number().int().optional(),
+  attestedBy: z.string().optional(),
+  message: z.string().optional(),
+  verdict: z.enum(['approved', 'changes_requested']).optional(),
+  findingsCount: z.number().int().optional(),
+  diffSha256: z.string().optional(),
+  ackBy: z.string().optional(),
+});
 const reviewSchema = z.object({
   id: z.string(),
   taskId: z.string().optional(),
@@ -162,6 +180,7 @@ const reviewSchema = z.object({
   filesChanged: z.array(z.string()),
   frozenFiles: z.array(frozenFileSchema),
   findings: z.array(reviewFindingSchema),
+  evidence: z.array(reviewEvidenceEventSchema),
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
   createdAt: z.string(),
@@ -180,6 +199,9 @@ const reviewSummarySchema = z.object({
   filesChangedCount: z.number(),
   frozenFileCount: z.number(),
   findingsCount: z.number(),
+  evidenceCount: z.number(),
+  evidenceTipHash: z.string().optional(),
+  burned: z.boolean(),
   capturedLenses: z.array(reviewLensSchema),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -485,7 +507,7 @@ export function createServer(
   server.registerTool(
     'review_ack',
     {
-      description: 'Acknowledge a sealed review verdict, recording the outcome (and optional ackBy). This records the review outcome only; it does not fix code and does not transition any linked task.',
+      description: 'Acknowledge a sealed approved review (optional ackBy), burning its authority terminally: only an approved verdict can be acknowledged, and acknowledgement appends the final acknowledged evidence event. A changes_requested review cannot be acknowledged. This records the review outcome only; it does not fix code and does not transition any linked task.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,

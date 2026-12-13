@@ -47,6 +47,7 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     filesChanged: [...review.filesChanged],
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map((finding) => ({ ...finding })),
+    evidence: (review.evidence ?? []).map((event) => ({ ...event })),
   }));
 }
 
@@ -209,6 +210,7 @@ const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience
 const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
 const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'acknowledged']);
 const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
+const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'sealed', 'acknowledged']);
 
 /**
  * Validate persisted review entries. The narrow checks are duplicated here
@@ -321,6 +323,96 @@ function parseReviews(value: unknown): Review[] {
         recordedAt: item.recordedAt,
       };
     });
+    const evidenceRaw = entry.evidence ?? [];
+    if (!Array.isArray(evidenceRaw)) throw invalid(`${at}.evidence must be an array`);
+    const evidence = evidenceRaw.map((item, itemIndex) => {
+      const itemAt = `${at}.evidence[${itemIndex}]`;
+      if (!isRecord(item)) throw invalid(`${itemAt} must be an object`);
+      if (typeof item.seq !== 'number' || !Number.isInteger(item.seq) || item.seq !== itemIndex) {
+        throw invalid(`${itemAt}.seq must equal its index`);
+      }
+      if (typeof item.kind !== 'string' || !REVIEW_EVIDENCE_KINDS.has(item.kind)) throw invalid(`${itemAt}.kind is invalid`);
+      if (typeof item.at !== 'string' || item.at.length === 0) throw invalid(`${itemAt}.at must be a non-empty string`);
+      if (typeof item.prevHash !== 'string' || !/^[0-9a-f]{64}$/i.test(item.prevHash)) {
+        throw invalid(`${itemAt}.prevHash must be a 64-character hex digest`);
+      }
+      if (typeof item.hash !== 'string' || !/^[0-9a-f]{64}$/i.test(item.hash)) {
+        throw invalid(`${itemAt}.hash must be a 64-character hex digest`);
+      }
+      if (
+        item.findingIndex !== undefined &&
+        (typeof item.findingIndex !== 'number' || !Number.isInteger(item.findingIndex) || item.findingIndex < 0)
+      ) {
+        throw invalid(`${itemAt}.findingIndex must be a non-negative integer`);
+      }
+      if (item.lens !== undefined && (typeof item.lens !== 'string' || !REVIEW_LENSES.has(item.lens))) {
+        throw invalid(`${itemAt}.lens is invalid`);
+      }
+      if (item.severity !== undefined && (typeof item.severity !== 'string' || !FINDING_SEVERITIES.has(item.severity))) {
+        throw invalid(`${itemAt}.severity is invalid`);
+      }
+      if (
+        item.path !== undefined &&
+        (typeof item.path !== 'string' ||
+          item.path.trim().length === 0 ||
+          item.path.startsWith('/') ||
+          item.path.includes('\\') ||
+          item.path.split('/').includes('..'))
+      ) {
+        throw invalid(`${itemAt}.path must be a relative path with no leading /, no backslash and no .. segments`);
+      }
+      if (item.line !== undefined && (typeof item.line !== 'number' || !Number.isInteger(item.line) || item.line < 1)) {
+        throw invalid(`${itemAt}.line must be an integer >= 1`);
+      }
+      if (
+        item.message !== undefined &&
+        (typeof item.message !== 'string' || item.message.trim().length < 1 || item.message.trim().length > 2000)
+      ) {
+        throw invalid(`${itemAt}.message must be a string of 1..2000 trimmed characters`);
+      }
+      if (item.verdict !== undefined && (typeof item.verdict !== 'string' || !REVIEW_VERDICTS.has(item.verdict))) {
+        throw invalid(`${itemAt}.verdict is invalid`);
+      }
+      if (
+        item.findingsCount !== undefined &&
+        (typeof item.findingsCount !== 'number' || !Number.isInteger(item.findingsCount) || item.findingsCount < 0)
+      ) {
+        throw invalid(`${itemAt}.findingsCount must be a non-negative integer`);
+      }
+      if (item.diffSha256 !== undefined && (typeof item.diffSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(item.diffSha256))) {
+        throw invalid(`${itemAt}.diffSha256 must be a 64-character hex digest`);
+      }
+      if (
+        item.attestedBy !== undefined &&
+        (typeof item.attestedBy !== 'string' || item.attestedBy.trim().length > 200)
+      ) {
+        throw invalid(`${itemAt}.attestedBy must be at most 200 characters`);
+      }
+      if (
+        item.ackBy !== undefined &&
+        (typeof item.ackBy !== 'string' || item.ackBy.trim().length > 200)
+      ) {
+        throw invalid(`${itemAt}.ackBy must be at most 200 characters`);
+      }
+      return {
+        seq: item.seq,
+        kind: item.kind as Review['evidence'][number]['kind'],
+        at: item.at,
+        prevHash: item.prevHash,
+        ...(item.findingIndex !== undefined ? { findingIndex: item.findingIndex as number } : {}),
+        ...(item.lens !== undefined ? { lens: item.lens as Review['evidence'][number]['lens'] } : {}),
+        ...(item.severity !== undefined ? { severity: item.severity as Review['evidence'][number]['severity'] } : {}),
+        ...(item.path !== undefined ? { path: item.path as string } : {}),
+        ...(item.line !== undefined ? { line: item.line as number } : {}),
+        ...(item.attestedBy !== undefined ? { attestedBy: item.attestedBy as string } : {}),
+        ...(item.message !== undefined ? { message: (item.message as string).trim() } : {}),
+        ...(item.verdict !== undefined ? { verdict: item.verdict as Review['evidence'][number]['verdict'] } : {}),
+        ...(item.findingsCount !== undefined ? { findingsCount: item.findingsCount as number } : {}),
+        ...(item.diffSha256 !== undefined ? { diffSha256: item.diffSha256 as string } : {}),
+        ...(item.ackBy !== undefined ? { ackBy: item.ackBy as string } : {}),
+        hash: item.hash,
+      };
+    });
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
@@ -329,6 +421,7 @@ function parseReviews(value: unknown): Review[] {
       filesChanged: [...(entry.filesChanged as string[])],
       frozenFiles,
       findings,
+      evidence,
       status: entry.status as Review['status'],
       ...(entry.verdict !== undefined ? { verdict: entry.verdict as Review['verdict'] } : {}),
       createdAt: entry.createdAt,

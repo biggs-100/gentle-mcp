@@ -35,6 +35,9 @@ export interface ReviewSummary {
   filesChangedCount: number;
   frozenFileCount: number;
   findingsCount: number;
+  evidenceCount: number;
+  evidenceTipHash?: string;
+  burned: boolean;
   capturedLenses: ReviewLens[];
   createdAt: string;
   updatedAt: string;
@@ -54,6 +57,11 @@ export function summarizeReview(review: Review): ReviewSummary {
     filesChangedCount: review.filesChanged.length,
     frozenFileCount: (review.frozenFiles ?? []).length,
     findingsCount: review.findings.length,
+    evidenceCount: (review.evidence ?? []).length,
+    ...((review.evidence ?? []).length > 0
+      ? { evidenceTipHash: review.evidence[review.evidence.length - 1].hash }
+      : {}),
+    burned: review.status === 'acknowledged',
     capturedLenses: capturedLenses(review),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,

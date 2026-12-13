@@ -1307,6 +1307,36 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
         }),
       /duplicate frozen file path/,
     );
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          reviews: [
+            {
+              id: 'r-bad-evidence',
+              baseRef: 'HEAD',
+              diffSha256: 'a'.repeat(64),
+              filesChanged: ['x.txt'],
+              frozenFiles: [{ path: 'x.txt', sha256: 'b'.repeat(64), size: 1, lineCount: 1 }],
+              findings: [],
+              status: 'capturing',
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-01T00:00:00.000Z',
+              evidence: [
+                {
+                  seq: 0,
+                  kind: 'started',
+                  at: '2026-01-01T00:00:00.000Z',
+                  prevHash: '0'.repeat(64),
+                  hash: 'not-a-hash',
+                  diffSha256: 'a'.repeat(64),
+                },
+              ],
+            },
+          ],
+        }),
+      /reviews\[0\]\.evidence\[0\]\.hash/,
+    );
   });
 
   test('a codegraph server without codegraph_* tools fails verification and rolls back', () => {
