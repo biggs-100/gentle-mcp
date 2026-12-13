@@ -8,7 +8,7 @@ R1 · "Bound the frozen manifest read and stop recording unreadable files as del
 ## Done when
 
 ## Steps
-- [ ] T1 · Bound the frozen manifest read and stop recording unreadable files as deleted   R1
+- [x] T1 · Bound the frozen manifest read and stop recording unreadable files as deleted   R1 · tree:715881a8528140d69ed86f95fceb49354e989b42
 
 ## History
 L1 · "Bound the frozen manifest read and stop recording unreadable files as deleted"

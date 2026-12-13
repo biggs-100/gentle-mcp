@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { promisify } from 'node:util';
 
-import { captureDiff } from '../../src/adapters/git-diff.ts';
+import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
 import {
   REVIEW_EVIDENCE_GENESIS,
@@ -1485,25 +1485,56 @@ describe('git diff capture adapter', () => {
     await assert.rejects(() => captureDiff(root), /frozen file exceeds the cap/);
   });
 
+  test('freezeFileEntry hashes a normal file and counts lines with and without a trailing newline', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-freeze-'));
+    writeFileSync(join(root, 'trailing.txt'), 'alpha\nbeta\n');
+    const trailing = freezeFileEntry(root, 'trailing.txt');
+    assert.equal(trailing.sha256, createHash('sha256').update('alpha\nbeta\n').digest('hex'));
+    assert.equal(trailing.size, 11);
+    assert.equal(trailing.lineCount, 2);
+    assert.equal(trailing.deleted, undefined);
+    writeFileSync(join(root, 'no-trailing.txt'), 'alpha\nbeta');
+    const noTrailing = freezeFileEntry(root, 'no-trailing.txt');
+    assert.equal(noTrailing.sha256, createHash('sha256').update('alpha\nbeta').digest('hex'));
+    assert.equal(noTrailing.size, 10);
+    assert.equal(noTrailing.lineCount, 2);
+  });
+
+  test('freezeFileEntry records a missing path as deleted with the empty hash', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-freeze-'));
+    assert.deepEqual(freezeFileEntry(root, 'never-existed.txt'), {
+      path: 'never-existed.txt',
+      sha256: createHash('sha256').digest('hex'),
+      size: 0,
+      lineCount: 0,
+      deleted: true,
+    });
+  });
+
   // A root-run environment bypasses permission bits (CAP_DAC_OVERRIDE), so the
   // 0o000 file stays readable and the rejection would not happen: skip there
   // too, or the test goes red instead of proving anything. Windows has no
   // 0o000 semantics at all.
   const unreadableTest =
     process.platform === 'win32' || process.getuid?.() === 0 ? test.skip : test;
-  unreadableTest('an unreadable changed file fails the capture with a clear error', async () => {
-    const root = await tempGitRepo();
+  unreadableTest('freezeFileEntry fails on an unreadable file instead of freezing it as deleted', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-freeze-'));
     const file = join(root, 'locked.txt');
     writeFileSync(file, 'secret\n');
-    await git(root, 'add', 'locked.txt');
-    await git(root, 'commit', '-q', '-m', 'add locked file');
-    writeFileSync(file, 'secret v2\n');
     chmodSync(file, 0o000);
     try {
-      await assert.rejects(() => captureDiff(root), /cannot read frozen file locked\.txt/);
+      assert.throws(() => freezeFileEntry(root, 'locked.txt'), /cannot read frozen file locked\.txt/);
     } finally {
       chmodSync(file, 0o644);
     }
+  });
+
+  test('freezeFileEntry rejects a file above the diff cap instead of reading it whole', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-freeze-'));
+    const file = join(root, 'huge.bin');
+    writeFileSync(file, '');
+    truncateSync(file, MAX_DIFF_BYTES + 1);
+    assert.throws(() => freezeFileEntry(root, 'huge.bin'), /frozen file exceeds the cap: huge\.bin/);
   });
 
   test('an unborn HEAD capture fingerprints staged content plus the worktree delta under the empty baseRef', async () => {

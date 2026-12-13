@@ -68,6 +68,64 @@ function tooLarge(detail: string): Error {
 }
 
 /**
+ * Freeze one changed file into its manifest entry: sha256 of its current
+ * bytes, size and line count, read in chunks so a large file never loads
+ * whole. A missing, escaping or non-file path records as deleted; a file
+ * that exists but cannot be read fails the capture instead of being frozen
+ * as deleted, and one above the diff cap is rejected rather than read.
+ */
+export function freezeFileEntry(rootReal: string, rel: string): FrozenFile {
+  const emptySha = createHash('sha256').digest('hex');
+  const isVanished = (error: unknown): boolean => (error as { code?: unknown }).code === 'ENOENT';
+  const unreadable = (error: unknown): Error => {
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return new Error(`cannot read frozen file ${rel}: ${String(code ?? message)}`);
+  };
+  const deleted: FrozenFile = { path: rel, sha256: emptySha, size: 0, lineCount: 0, deleted: true };
+  const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
+  if (!isInside(candidate, rootReal) || !existsSync(candidate)) return deleted;
+  let real: string;
+  try {
+    real = realpathSync(candidate);
+  } catch (error) {
+    if (isVanished(error)) return deleted;
+    throw unreadable(error);
+  }
+  if (!isInside(real, rootReal)) return deleted;
+  let stat;
+  try {
+    stat = statSync(real);
+  } catch (error) {
+    if (isVanished(error)) return deleted;
+    throw unreadable(error);
+  }
+  if (!stat.isFile()) return deleted;
+  if (stat.size > MAX_DIFF_BYTES) throw tooLarge(`frozen file exceeds the cap: ${rel}`);
+  const fileHash = createHash('sha256');
+  let lineCount = 0;
+  let lastByte = -1;
+  let fd: number | undefined;
+  try {
+    fd = openSync(real, 'r');
+    const buffer = Buffer.alloc(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      const chunk = buffer.subarray(0, bytesRead);
+      fileHash.update(chunk);
+      for (let at = chunk.indexOf(10); at !== -1; at = chunk.indexOf(10, at + 1)) lineCount += 1;
+      if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
+    }
+  } catch (error) {
+    if (isVanished(error)) return deleted;
+    throw unreadable(error);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  if (stat.size > 0 && lastByte !== 10) lineCount += 1;
+  return { path: rel, sha256: fileHash.digest('hex'), size: stat.size, lineCount };
+}
+
+/**
  * Capture a deterministic fingerprint of the working-tree diff against a base
  * commit: sha256 over `git diff --binary <base> -- .` bytes plus, for each
  * untracked file (sorted), its path and bytes — so brand-new files affect the
@@ -197,59 +255,8 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
 
   // Frozen-candidate manifest: one entry per changed file with the sha256
   // of its current bytes and its line count, so findings can cite exact
-  // frozen paths/lines. Missing or escaping paths record as deleted; a file
-  // that exists but cannot be read fails the capture instead, and one above
-  // the diff cap is rejected rather than read whole.
-  const emptySha = createHash('sha256').digest('hex');
-  const isVanished = (error: unknown): boolean => (error as { code?: unknown }).code === 'ENOENT';
-  const unreadable = (rel: string, error: unknown): Error => {
-    const { code, message } = error as { code?: unknown; message?: unknown };
-    return new Error(`cannot read frozen file ${rel}: ${String(code ?? message)}`);
-  };
-  const frozenFiles: FrozenFile[] = filesChanged.map((rel) => {
-    const deleted: FrozenFile = { path: rel, sha256: emptySha, size: 0, lineCount: 0, deleted: true };
-    const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
-    if (!isInside(candidate, rootReal) || !existsSync(candidate)) return deleted;
-    let real: string;
-    try {
-      real = realpathSync(candidate);
-    } catch (error) {
-      if (isVanished(error)) return deleted;
-      throw unreadable(rel, error);
-    }
-    if (!isInside(real, rootReal)) return deleted;
-    let stat;
-    try {
-      stat = statSync(real);
-    } catch (error) {
-      if (isVanished(error)) return deleted;
-      throw unreadable(rel, error);
-    }
-    if (!stat.isFile()) return deleted;
-    if (stat.size > MAX_DIFF_BYTES) throw tooLarge(`frozen file exceeds the cap: ${rel}`);
-    const fileHash = createHash('sha256');
-    let lineCount = 0;
-    let lastByte = -1;
-    let fd: number | undefined;
-    try {
-      fd = openSync(real, 'r');
-      const buffer = Buffer.alloc(64 * 1024);
-      let bytesRead = 0;
-      while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-        const chunk = buffer.subarray(0, bytesRead);
-        fileHash.update(chunk);
-        for (let at = chunk.indexOf(10); at !== -1; at = chunk.indexOf(10, at + 1)) lineCount += 1;
-        if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
-      }
-    } catch (error) {
-      if (isVanished(error)) return deleted;
-      throw unreadable(rel, error);
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
-    if (stat.size > 0 && lastByte !== 10) lineCount += 1;
-    return { path: rel, sha256: fileHash.digest('hex'), size: stat.size, lineCount };
-  });
+  // frozen paths/lines (see freezeFileEntry for the per-file rules).
+  const frozenFiles: FrozenFile[] = filesChanged.map((rel) => freezeFileEntry(rootReal, rel));
 
   return { diffSha256: hash.digest('hex'), filesChanged, frozenFiles, baseRef: label };
 }
