@@ -8,7 +8,7 @@ R1 · "Read npm pack JSON as an object on npm 12 and an array on older npm"
 ## Done when
 
 ## Steps
-- [ ] T1 · Read npm pack JSON as an object on npm 12 and an array on older npm   R1
+- [x] T1 · Read npm pack JSON as an object on npm 12 and an array on older npm   R1 · tree:886a707ab956cec7137477ee1de0ee3230ab6314
 
 ## History
 L1 · "Read npm pack JSON as an object on npm 12 and an array on older npm"
