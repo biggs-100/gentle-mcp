@@ -266,8 +266,30 @@ describe('distribution v1', () => {
     const res = spawnSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120_000 });
     assert.equal(res.status, 0, `${res.stderr ?? ''}\n${res.stdout ?? ''}`);
     const stdout = String(res.stdout ?? '');
-    // Newer npm may print notices after the JSON array; parse only the array span.
-    const parsed = JSON.parse(stdout.slice(stdout.indexOf('['), stdout.lastIndexOf(']') + 1)) as Array<{ files: Array<{ path: string }> }>;
+    // Newer npm may print notices after the JSON array (including brackets);
+    // extract the first complete JSON value by bracket depth, string-aware.
+    const start = stdout.indexOf('[');
+    let depth = 0;
+    let end = -1;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < stdout.length; i += 1) {
+      const ch = stdout[i];
+      if (escaped) { escaped = false; continue; }
+      if (inString) {
+        if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '[' || ch === '{') depth += 1;
+      else if (ch === ']' || ch === '}') {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    assert.ok(end > start, 'npm pack --json output must contain a complete JSON array');
+    const parsed = JSON.parse(stdout.slice(start, end + 1)) as Array<{ files: Array<{ path: string }> }>;
     const files = (parsed[0]?.files ?? []).map((f) => f.path.replaceAll('\\', '/'));
     assert.ok(files.length > 0, 'npm pack must list files');
     for (const required of [
