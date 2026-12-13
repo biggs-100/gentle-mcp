@@ -68,6 +68,10 @@ export interface CaptureFindingInput {
   message: string;
 }
 
+function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
+  return store.withLock ? store.withLock(projectRoot, fn) : fn();
+}
+
 /**
  * Lite review service: every mutation loads state through the store port,
  * applies the pure domain rules, and saves the whole validated document back.
@@ -76,10 +80,9 @@ export interface CaptureFindingInput {
  * linked task (reviews and tasks stay decoupled on purpose).
  *
  * `start`/`seal` await git capture, so they capture FIRST and only then
- * load → apply → save with no await in between: a task or finding recorded
- * during the capture window is re-read and survives. That load/save
- * atomicity is a single-process assumption only — a second process writing
- * the same whole-file state still races last-writer-wins.
+ * load → apply → save inside the store lock with no await in between: a
+ * task or finding recorded during the capture window — by this process or
+ * another — is re-read inside the lock and survives.
  */
 export function createReviewService(store: StateStore, deps: ReviewServiceDeps = {}) {
   const newId = deps.newId ?? (() => randomUUID());
@@ -113,39 +116,43 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       // Capture before loading: no snapshot is held across the git await, so
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
-      const existing = store.load(projectRoot);
-      if (input.taskId !== undefined) {
-        const task = existing?.tasks.find((candidate) => candidate.id === input.taskId);
-        if (!task) throw new Error(`task not found: ${input.taskId}`);
-      }
-      const state = existing ?? initialState(projectRoot, now());
-      const review = createReviewInDomain({
-        id: newId(),
-        taskId: input.taskId,
-        baseRef: captured.baseRef,
-        diffSha256: captured.diffSha256,
-        filesChanged: captured.filesChanged,
-        now: now(),
+      return locked(store, projectRoot, () => {
+        const existing = store.load(projectRoot);
+        if (input.taskId !== undefined) {
+          const task = existing?.tasks.find((candidate) => candidate.id === input.taskId);
+          if (!task) throw new Error(`task not found: ${input.taskId}`);
+        }
+        const state = existing ?? initialState(projectRoot, now());
+        const review = createReviewInDomain({
+          id: newId(),
+          taskId: input.taskId,
+          baseRef: captured.baseRef,
+          diffSha256: captured.diffSha256,
+          filesChanged: captured.filesChanged,
+          now: now(),
+        });
+        store.save(projectRoot, withReviews(state, [...state.reviews, review]));
+        return summarizeReview(review);
       });
-      store.save(projectRoot, withReviews(state, [...state.reviews, review]));
-      return summarizeReview(review);
     },
 
     capture(projectRoot: string, reviewId: string, input: CaptureFindingInput): Review {
-      const state = loadExisting(projectRoot, reviewId);
-      const review = findReview(state, reviewId);
-      const timestamp = now();
-      const finding: Finding = {
-        lens: input.lens,
-        severity: input.severity,
-        ...(input.path !== undefined ? { path: input.path } : {}),
-        ...(input.line !== undefined ? { line: input.line } : {}),
-        message: input.message,
-        recordedAt: timestamp,
-      };
-      const updated = captureFindingInDomain(review, finding, timestamp);
-      store.save(projectRoot, replaceReview(state, updated));
-      return cloneReview(updated);
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const timestamp = now();
+        const finding: Finding = {
+          lens: input.lens,
+          severity: input.severity,
+          ...(input.path !== undefined ? { path: input.path } : {}),
+          ...(input.line !== undefined ? { line: input.line } : {}),
+          message: input.message,
+          recordedAt: timestamp,
+        };
+        const updated = captureFindingInDomain(review, finding, timestamp);
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
     },
 
     async seal(projectRoot: string, reviewId: string): Promise<Review> {
@@ -162,23 +169,27 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
       assertSealable(before);
       const recaptured = await captureDiff(projectRoot, before.baseRef);
-      const state = loadExisting(projectRoot, reviewId);
-      const review = findReview(state, reviewId);
-      assertSealable(review);
-      if (recaptured.diffSha256 !== review.diffSha256) {
-        throw new Error('review is stale: diff changed since capture');
-      }
-      const updated = sealReviewInDomain(review, now());
-      store.save(projectRoot, replaceReview(state, updated));
-      return cloneReview(updated);
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        assertSealable(review);
+        if (recaptured.diffSha256 !== review.diffSha256) {
+          throw new Error('review is stale: diff changed since capture');
+        }
+        const updated = sealReviewInDomain(review, now());
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
     },
 
     ack(projectRoot: string, reviewId: string, by?: string): Review {
-      const state = loadExisting(projectRoot, reviewId);
-      const review = findReview(state, reviewId);
-      const updated = acknowledgeReviewInDomain(review, { now: now(), by });
-      store.save(projectRoot, replaceReview(state, updated));
-      return cloneReview(updated);
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = acknowledgeReviewInDomain(review, { now: now(), by });
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
     },
 
     get(projectRoot: string, reviewId: string): Review {

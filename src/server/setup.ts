@@ -292,12 +292,18 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   // Writes, verification and the state save share one try: a failure in any
   // phase (including the writes themselves) rolls every byte back, so a
   // failed setup never leaves live entries without an ownership record.
-  const next = withSetup(currentState ?? initialState(projectRoot, nowIso), host, {
-    configPath,
-    entrypoint,
-    registeredAt: nowIso,
-    ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
-  });
+  const saveRecord = () => {
+    // Reload inside the lock: another process may have written tasks or
+    // reviews while our verification ran; merge onto that freshest state.
+    const fresh = store.load(projectRoot) ?? currentState ?? initialState(projectRoot, nowIso);
+    const next = withSetup(fresh, host, {
+      configPath,
+      entrypoint,
+      registeredAt: nowIso,
+      ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
+    });
+    store.save(projectRoot, next);
+  };
   try {
     if (configChanged) {
       if (existing.exists) {
@@ -312,7 +318,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     }
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
-    store.save(projectRoot, next);
+    if (store.withLock) store.withLock(projectRoot, saveRecord);
+    else saveRecord();
   } catch (error) {
     // Roll back every byte this call touched, then fail loud.
     if (configChanged) {
@@ -455,7 +462,16 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     }
     if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
     for (const destPath of skillRemovals) unlinkSync(destPath);
-    if (currentState) store.save(projectRoot, withoutSetup(currentState, host));
+    if (currentState) {
+      // Reload inside the lock so concurrent writes from another process
+      // (tasks/reviews saved while we planned) are not overwritten.
+      const saveRemoval = () => {
+        const fresh = store.load(projectRoot);
+        if (fresh) store.save(projectRoot, withoutSetup(fresh, host));
+      };
+      if (store.withLock) store.withLock(projectRoot, saveRemoval);
+      else saveRemoval();
+    }
   } catch (error) {
     // Roll back every byte this call touched, then fail loud. A failed state
     // save leaves the previous state file intact (atomic temp+rename), so

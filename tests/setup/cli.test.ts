@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
+import { createTaskService } from '../../dist/server/tasks.js';
+import { createReviewService } from '../../dist/server/review.js';
 import { initialState, withTasks } from '../../src/domain/project-state.ts';
 import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
 import { createTask } from '../../src/domain/task.ts';
@@ -61,6 +63,132 @@ describe('JSON state store adapter', () => {
     const store = new JsonStateStore();
     assert.throws(() => store.load(missing), /project root/);
     assert.throws(() => store.save(missing, initialState(missing, '2026-01-01T00:00:00.000Z')), /project root/);
+  });
+
+  test('withLock returns the value, reenters across instances, and releases the lock file', () => {
+    const { project } = sandbox();
+    const a = new JsonStateStore();
+    const b = new JsonStateStore();
+    const result = a.withLock!(project, () => b.withLock!(project, () => 'nested-ok'));
+    assert.equal(result, 'nested-ok');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.lock')), false, 'lock file must be removed on release');
+  });
+
+  test('withLock steals a lock whose owner pid is dead or whose mtime is stale', () => {
+    const { project } = sandbox();
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    const lockPath = join(dir, 'state.lock');
+    writeFileSync(lockPath, '999999:dead-token:1\n');
+    const store = new JsonStateStore();
+    assert.equal(store.withLock!(project, () => 'stole-dead'), 'stole-dead');
+    assert.equal(existsSync(lockPath), false);
+    const staleTime = new Date(Date.now() - 60_000);
+    writeFileSync(lockPath, `${process.pid}:stale-token:${Date.now()}\n`);
+    utimesSync(lockPath, staleTime, staleTime);
+    assert.equal(store.withLock!(project, () => 'stole-stale'), 'stole-stale');
+    assert.equal(existsSync(lockPath), false);
+  });
+
+  test('withLock times out instead of stealing a fresh lock owned by a live pid', async () => {
+    const { project } = sandbox();
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    const lockPath = join(dir, 'state.lock');
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      writeFileSync(lockPath, `${holder.pid}:live-token:${Date.now()}\n`);
+      const store = new JsonStateStore();
+      assert.throws(() => store.withLock!(project, () => 'never'), /state lock timeout/);
+      assert.equal(existsSync(lockPath), true, 'a timed-out waiter must not delete the holder lock');
+    } finally {
+      holder.kill();
+      if (existsSync(lockPath)) unlinkSync(lockPath);
+    }
+  });
+
+  test('withLock steals a tokenless stale lock and a leaked own-pid lock', () => {
+    const { project } = sandbox();
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    const lockPath = join(dir, 'state.lock');
+    const store = new JsonStateStore();
+    // Empty lock (crash between exclusive create and write), aged past stale.
+    writeFileSync(lockPath, '');
+    const staleTime = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, staleTime, staleTime);
+    assert.equal(store.withLock!(project, () => 'stole-tokenless'), 'stole-tokenless');
+    assert.equal(existsSync(lockPath), false);
+    // Fresh lock naming our own pid but with no holder in this process: a
+    // leaked release. Stealable immediately, no 30s wait.
+    writeFileSync(lockPath, `${process.pid}:leaked-token:${Date.now()}\n`);
+    assert.equal(store.withLock!(project, () => 'stole-leaked'), 'stole-leaked');
+    assert.equal(existsSync(lockPath), false);
+  });
+
+  test('review_start re-reads state after capture so a concurrent task write survives (separate store instances)', async () => {
+    const { project } = sandbox();
+    const storeA = new JsonStateStore();
+    const storeB = new JsonStateStore();
+    const fixedNow = () => '2026-01-01T00:00:00.000Z';
+    let releaseCapture!: (value: { diffSha256: string; filesChanged: string[]; baseRef: string }) => void;
+    const pending = new Promise<{ diffSha256: string; filesChanged: string[]; baseRef: string }>((resolvePromise) => {
+      releaseCapture = resolvePromise;
+    });
+    const reviewsA = createReviewService(storeA, {
+      now: fixedNow,
+      captureDiff: async () => pending,
+    });
+    const tasksB = createTaskService(storeB, { now: fixedNow });
+    const startPromise = reviewsA.start(project, {});
+    // While A is parked in git capture, B (another instance = another
+    // process) completes a full task mutation against the same state file.
+    tasksB.create(project, { title: 'written by second process' });
+    releaseCapture({ diffSha256: '0'.repeat(64), filesChanged: [], baseRef: 'HEAD' });
+    const summary = await startPromise;
+    const reloaded = new JsonStateStore().load(project);
+    assert.ok(reloaded);
+    assert.deepEqual(reloaded.tasks.map((t) => t.title), ['written by second process'], 'second-process task must survive the review_start save');
+    assert.equal(reloaded.reviews.length, 1);
+    assert.equal(reloaded.reviews[0].id, summary.id);
+  });
+
+  test('two real child processes cannot lose increments under the file lock', async () => {
+    const { base, project } = sandbox();
+    const counterPath = join(base, 'counter.txt');
+    writeFileSync(counterPath, '0');
+    const scriptPath = join(base, 'counter-child.mjs');
+    const storeUrl = pathToFileURL(join(root, 'dist', 'adapters', 'json-state-store.js')).href;
+    writeFileSync(
+      scriptPath,
+      [
+        `import { JsonStateStore } from ${JSON.stringify(storeUrl)};`,
+        `import { readFileSync, writeFileSync } from 'node:fs';`,
+        `const store = new JsonStateStore();`,
+        `const root = process.argv[2];`,
+        `const counter = process.argv[3];`,
+        `for (let i = 0; i < 40; i++) {`,
+        `  store.withLock(root, () => {`,
+        `    const n = Number.parseInt(readFileSync(counter, 'utf8'), 10) || 0;`,
+        `    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);`,
+        `    writeFileSync(counter, String(n + 1));`,
+        `  });`,
+        `}`,
+        '',
+      ].join('\n'),
+    );
+    const runChild = () =>
+      new Promise<number>((resolvePromise, reject) => {
+        const child = spawn(process.execPath, [scriptPath, project, counterPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stderr = '';
+        child.stderr.on('data', (chunk: string) => {
+          stderr += chunk;
+        });
+        child.on('error', reject);
+        child.on('exit', (code) => (code === 0 ? resolvePromise(0) : reject(new Error(`counter child exited ${code}: ${stderr}`))));
+      });
+    await Promise.all([runChild(), runChild()]);
+    assert.equal(readFileSync(counterPath, 'utf8'), '80', 'every increment from both processes must survive');
   });
 });
 

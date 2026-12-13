@@ -252,10 +252,13 @@ export function createServer(
     },
     async ({ projectPath }) => {
       const root = resolve(projectPath ?? process.cwd());
-      const existing = store.load(root);
-      const state = existing ?? initialState(root, new Date().toISOString());
-      if (!existing) store.save(root, state);
-      const summary = summarize(state);
+      const run = () => {
+        const existing = store.load(root);
+        const state = existing ?? initialState(root, new Date().toISOString());
+        if (!existing) store.save(root, state);
+        return summarize(state);
+      };
+      const summary = store.withLock ? store.withLock(root, run) : run();
       return { content: [{ type: 'text', text: JSON.stringify(summary) }], structuredContent: summary };
     },
   );

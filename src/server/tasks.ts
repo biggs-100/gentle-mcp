@@ -39,6 +39,10 @@ export function summarizeTask(task: Task): TaskSummary {
   };
 }
 
+function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
+  return store.withLock ? store.withLock(projectRoot, fn) : fn();
+}
+
 function cloneTask(task: Task): Task {
   return { ...task, evidence: task.evidence.map((item) => ({ ...item })) };
 }
@@ -72,10 +76,12 @@ export function createTaskService(store: StateStore, deps: TaskServiceDeps = {})
 
   return {
     create(projectRoot: string, input: { title: string; requirement?: string }): Task {
-      const state = loadOrInit(projectRoot);
-      const task = createTaskInDomain({ id: newId(), title: input.title, requirement: input.requirement, now: now() });
-      store.save(projectRoot, withTasks(state, [...state.tasks, task]));
-      return cloneTask(task);
+      return locked(store, projectRoot, () => {
+        const state = loadOrInit(projectRoot);
+        const task = createTaskInDomain({ id: newId(), title: input.title, requirement: input.requirement, now: now() });
+        store.save(projectRoot, withTasks(state, [...state.tasks, task]));
+        return cloneTask(task);
+      });
     },
 
     list(projectRoot: string, status?: TaskStatus): TaskSummary[] {
@@ -103,32 +109,38 @@ export function createTaskService(store: StateStore, deps: TaskServiceDeps = {})
       if (input.output !== undefined && input.output.length > OUTPUT_MAX_CHARS) {
         throw new Error(`invalid evidence: output must be at most ${OUTPUT_MAX_CHARS} characters`);
       }
-      const state = store.load(projectRoot);
-      if (state === null) throw new Error(`task not found: ${taskId}`);
-      const task = findTask(state, taskId);
-      const timestamp = now();
+      // Hash before taking the lock: file IO must not run inside the
+      // critical section (a stalled read could outlive the lock lease).
       const sha256 = input.kind === 'file' ? hashFile(projectRoot, input.ref) : hashText(input.ref);
-      const evidence: Evidence = {
-        id: newId(),
-        kind: input.kind,
-        ref: input.ref,
-        ...(input.summary !== undefined ? { summary: input.summary } : {}),
-        sha256,
-        ...(input.output !== undefined ? { outputSha256: hashText(input.output) } : {}),
-        recordedAt: timestamp,
-      };
-      const updated = attachEvidenceToTask(task, evidence, timestamp);
-      store.save(projectRoot, replaceTask(state, updated));
-      return cloneTask(updated);
+      return locked(store, projectRoot, () => {
+        const state = store.load(projectRoot);
+        if (state === null) throw new Error(`task not found: ${taskId}`);
+        const task = findTask(state, taskId);
+        const timestamp = now();
+        const evidence: Evidence = {
+          id: newId(),
+          kind: input.kind,
+          ref: input.ref,
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          sha256,
+          ...(input.output !== undefined ? { outputSha256: hashText(input.output) } : {}),
+          recordedAt: timestamp,
+        };
+        const updated = attachEvidenceToTask(task, evidence, timestamp);
+        store.save(projectRoot, replaceTask(state, updated));
+        return cloneTask(updated);
+      });
     },
 
     transition(projectRoot: string, taskId: string, to: TaskStatus, reason?: string): Task {
-      const state = store.load(projectRoot);
-      if (state === null) throw new Error(`task not found: ${taskId}`);
-      const task = findTask(state, taskId);
-      const updated = transitionTaskInDomain(task, to, now(), reason);
-      store.save(projectRoot, replaceTask(state, updated));
-      return cloneTask(updated);
+      return locked(store, projectRoot, () => {
+        const state = store.load(projectRoot);
+        if (state === null) throw new Error(`task not found: ${taskId}`);
+        const task = findTask(state, taskId);
+        const updated = transitionTaskInDomain(task, to, now(), reason);
+        store.save(projectRoot, replaceTask(state, updated));
+        return cloneTask(updated);
+      });
     },
   };
 }
