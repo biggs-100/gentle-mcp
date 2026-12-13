@@ -8,7 +8,7 @@ R1 · "Configure the npm registry in the publish job so trusted publishing can e
 ## Done when
 
 ## Steps
-- [ ] T1 · Configure the npm registry in the publish job so trusted publishing can exchange OIDC   R1
+- [x] T1 · Configure the npm registry in the publish job so trusted publishing can exchange OIDC   R1 · tree:d2ce587cca02fdbd93f2a6838b3dd8ee32ba3a5f
 
 ## History
 L1 · "Configure the npm registry in the publish job so trusted publishing can exchange OIDC"
