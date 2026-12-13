@@ -120,6 +120,16 @@ describe('review aggregate', () => {
     assert.notEqual(after.findings, before.findings);
   });
 
+  test('captureFinding stamps the stored finding with the capture clock, not a caller-supplied recordedAt', () => {
+    // A caller with a different clock must not be able to mint a review whose
+    // finding_captured event and stored recordedAt disagree, which would fail
+    // verification on the next transition.
+    const after = captureFinding(baseReview(), finding('risk', { recordedAt: NOW }), LATER);
+    assert.equal(after.findings[0].recordedAt, LATER);
+    assert.equal(after.evidence[1].at, LATER);
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
   test('capturedLenses returns the sorted unique lenses present in findings', () => {
     let review = baseReview();
     review = captureFinding(review, finding('risk'), LATER);
@@ -352,6 +362,22 @@ describe('review aggregate', () => {
     const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: 'ada' });
     assert.equal(verifyReviewEvidence(acked), true);
     assert.equal(verifyReviewEvidence({ ...acked, acknowledgedAt: NOW }), false);
+  });
+
+  test('tampering createdAt after sealing breaks verification and blocks acknowledgement', () => {
+    // createdAt is not part of any hashed payload, so the hashes and linkage
+    // stay internally valid; only the started-event cross-check catches it.
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    assert.equal(sealed.verdict, 'approved');
+    assert.equal(verifyReviewEvidence(sealed), true);
+    const tampered: Review = { ...sealed, createdAt: EVEN_LATER };
+    assert.equal(
+      tampered.evidence.every((event) => event.hash === hashEvidenceEvent(event)),
+      true,
+      'the chain alone stays valid after the createdAt edit',
+    );
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(() => acknowledgeReview(tampered, { now: EVEN_LATER }), /evidence chain is broken/);
   });
 
   test('a capturing review carrying a stored verdict gets no sealed event and the rebuilt chain verifies after the transition', () => {
@@ -859,6 +885,25 @@ describe('correction round', () => {
       () => validateCorrection(stripped, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
       /evidence chain is broken/,
     );
+  });
+
+  test('a correction-completed review stripped of evidence rebuilds a chain that fails verification and blocks the next transition', () => {
+    // The stored review still carries the correction marks and a sealed
+    // approved verdict, but rebuildEvidence can only reproduce capture and
+    // sealed events: the rebuilt chain omits correction_started,
+    // finding_addressed and correction_validated, so verification fails and
+    // the transition must fail closed instead of minting that chain.
+    const source = validated();
+    assert.equal(source.verdict, 'approved');
+    assert.equal(source.findings.some((finding) => finding.addressedBy !== undefined), true);
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const stripped = validateReviewShape(rawWithoutEvidence);
+    assert.deepEqual(stripped.evidence, []);
+    assert.equal(verifyReviewEvidence(stripped), true, 'an empty chain alone verifies trivially');
+    assert.throws(() => acknowledgeReview(stripped, { now: T_ACKED, by: 'ada' }), /evidence chain is broken/);
+    const { verdict: _strippedVerdict, status: _strippedStatus, ...rawCapturing } = rawWithoutEvidence;
+    const recapturing = validateReviewShape({ ...rawCapturing, status: 'capturing' });
+    assert.throws(() => captureFinding(recapturing, finding('readability'), T_ACKED), /evidence chain is broken/);
   });
 
   test('a legacy verdict_ready review without evidence starts correction, addresses and validates with a rebuilt chain', () => {

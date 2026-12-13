@@ -75,11 +75,14 @@ recorded the outcome of a review that had demanded changes.
   passing silently.
 - Reviews persisted before this change gain a rebuilt chain on their
   next capture/seal/ack; the rebuilt prefix is an anchor over stored
-  fields, not evidence they were captured that way. The rebuild is
-  verified before it is used and is never minted for an inconsistent
-  review: a review whose stored fields contradict its status is refused
-  as a broken chain instead of being persisted with a chain its own
-  verifier rejects.
+  fields, not evidence they were captured that way. A rebuilding review
+  is verified before the rebuilt chain is used: a contradiction that
+  survives the rebuild -for example an `acknowledged` status without its
+  `acknowledged` event- is refused as a broken chain instead of being
+  persisted with a chain its own verifier rejects. A stray verdict on a
+  `capturing` review is not a surviving contradiction: the rebuild
+  reconciles it by omitting the `sealed` event the status cannot carry,
+  so no sealed event is ever minted for a review that never sealed.
 - Timestamps are cross-checked, not only payloads: the `started` event
   must carry `createdAt`, each `finding_captured` event its finding's
   `recordedAt`, and the `acknowledged` event `acknowledgedAt`. Editing a

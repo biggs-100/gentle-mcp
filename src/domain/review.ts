@@ -598,7 +598,13 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
   if (review.status !== 'capturing') {
     throw new Error(`cannot capture findings on a ${review.status} review`);
   }
-  const { message } = validateFindingFields(finding, (reason) => new Error(`invalid finding: ${reason}`));
+  // One clock: the stored finding and its event share `now`, so a caller
+  // cannot mint a review whose chain fails its own verifier by passing a
+  // recordedAt that diverges from the capture timestamp. Any supplied
+  // recordedAt is discarded and replaced with the capture clock, so the
+  // event and the finding share one timestamp.
+  const stamped: Finding = { ...finding, recordedAt: now };
+  const { message } = validateFindingFields(stamped, (reason) => new Error(`invalid finding: ${reason}`));
   if (finding.path !== undefined) {
     const frozen = review.frozenFiles.find((file) => file.path === finding.path);
     if (!frozen) {
@@ -627,7 +633,7 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
     ...review,
     filesChanged: [...review.filesChanged],
     frozenFiles: review.frozenFiles.map((file) => ({ ...file })),
-    findings: [...review.findings.map(cloneFinding), { ...finding, message }],
+    findings: [...review.findings.map(cloneFinding), { ...stamped, message }],
     evidence: [...evidence, event],
     updatedAt: now,
   };
