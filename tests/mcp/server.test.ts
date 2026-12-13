@@ -266,7 +266,8 @@ describe('distribution v1', () => {
     const res = spawnSync(process.execPath, [npmCli, 'pack', '--dry-run', '--json'], { cwd: root, encoding: 'utf8', timeout: 120_000 });
     assert.equal(res.status, 0, `${res.stderr ?? ''}\n${res.stdout ?? ''}`);
     const stdout = String(res.stdout ?? '');
-    const parsed = JSON.parse(stdout.slice(stdout.indexOf('['))) as Array<{ files: Array<{ path: string }> }>;
+    // Newer npm may print notices after the JSON array; parse only the array span.
+    const parsed = JSON.parse(stdout.slice(stdout.indexOf('['), stdout.lastIndexOf(']') + 1)) as Array<{ files: Array<{ path: string }> }>;
     const files = (parsed[0]?.files ?? []).map((f) => f.path.replaceAll('\\', '/'));
     assert.ok(files.length > 0, 'npm pack must list files');
     for (const required of [
