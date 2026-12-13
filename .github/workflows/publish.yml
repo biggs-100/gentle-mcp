@@ -71,9 +71,11 @@ jobs:
         run: |
           npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
           sed -i '/_authToken/d' "$npmrc"
-
-      - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
-        run: npm install -g npm@latest
+          # setup-node also exports a placeholder NODE_AUTH_TOKEN into
+          # every later step's environment; npm 12 stays on the token
+          # path while it is set. The publish step unsets it again.
+          # No npm upgrade here: Node 24 bundles npm 11.19+, which
+          # satisfies trusted publishing (>= 11.5.1) without npm 12.
 
       - name: Check the tag matches package.json when triggered by a tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -90,4 +92,6 @@ jobs:
           name: package
 
       - name: Publish the tested tarball with provenance
-        run: npm publish --provenance --access public ./gentle-mcp-server-*.tgz
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --provenance --access public ./gentle-mcp-server-*.tgz
