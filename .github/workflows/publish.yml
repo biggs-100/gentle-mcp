@@ -58,13 +58,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # NOTE: do not set registry-url here. setup-node would then write a
-      # placeholder NODE_AUTH_TOKEN into .npmrc, and npm would take the
-      # token path instead of trusted publishing (ENEEDAUTH). The default
-      # registry is already registry.npmjs.org.
+      # registry-url is required: setup-node writes the .npmrc registry
+      # line npm needs to attempt the OIDC exchange. It also writes an
+      # _authToken line for the (unset) NODE_AUTH_TOKEN secret, which
+      # would keep npm on the token path, so strip that line below.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Drop the placeholder auth token so npm uses OIDC trusted publishing
+        run: |
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          sed -i '/_authToken/d' "$npmrc"
 
       - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
         run: npm install -g npm@latest
