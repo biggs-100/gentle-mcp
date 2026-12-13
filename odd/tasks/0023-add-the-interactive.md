@@ -8,7 +8,7 @@ R1 · "Add the interactive Ink TUI shell with a navigable main menu"
 ## Done when
 
 ## Steps
-- [ ] T1 · Add the interactive Ink TUI shell with a navigable main menu   R1
+- [x] T1 · Add the interactive Ink TUI shell with a navigable main menu   R1 · tree:8a577391ed8c060df4bd19d42d1897c0b9cd00f0
 
 ## History
 L1 · "Add the interactive Ink TUI shell with a navigable main menu"
