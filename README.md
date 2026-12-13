@@ -82,7 +82,9 @@ Review tools (lite review, ADR 0005): `review_start {projectPath?,
 taskId?, baseRef?}` captures the working-tree diff against `baseRef`
 (default `HEAD`) via `git diff --binary` plus untracked file contents,
 fingerprints it as `diffSha256`, and freezes a per-file manifest
-(`frozenFiles`: sha256, size, line count per changed file); it returns a
+(`frozenFiles`: sha256, size, line count per changed file; a file above the
+8 MiB diff cap or an unreadable one fails the capture instead of being
+frozen as deleted); it returns a
 summary and auto-initializes state; an optional `taskId` must exist.
 `review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
 appends one finding (lens: risk/readability/reliability/resilience;

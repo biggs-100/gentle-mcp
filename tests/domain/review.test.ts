@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -1470,6 +1470,40 @@ describe('git diff capture adapter', () => {
       truncateSync(file, 5 * 1024 * 1024);
     }
     await assert.rejects(() => captureDiff(root), /diff too large: .* \(cap is 8 MiB\)/);
+  });
+
+  test('a changed file larger than the cap is rejected instead of blocking the manifest read', async () => {
+    const root = await tempGitRepo();
+    // Sparse zeros keep the tracked binary diff tiny while the file itself is
+    // over the cap, so the manifest read is what rejects.
+    const big = join(root, 'big-tracked.bin');
+    writeFileSync(big, '');
+    truncateSync(big, 8 * 1024 * 1024 + 1);
+    await git(root, 'add', 'big-tracked.bin');
+    await git(root, 'commit', '-q', '-m', 'add big tracked file');
+    truncateSync(big, 8 * 1024 * 1024 + 2);
+    await assert.rejects(() => captureDiff(root), /frozen file exceeds the cap/);
+  });
+
+  // A root-run environment bypasses permission bits (CAP_DAC_OVERRIDE), so the
+  // 0o000 file stays readable and the rejection would not happen: skip there
+  // too, or the test goes red instead of proving anything. Windows has no
+  // 0o000 semantics at all.
+  const unreadableTest =
+    process.platform === 'win32' || process.getuid?.() === 0 ? test.skip : test;
+  unreadableTest('an unreadable changed file fails the capture with a clear error', async () => {
+    const root = await tempGitRepo();
+    const file = join(root, 'locked.txt');
+    writeFileSync(file, 'secret\n');
+    await git(root, 'add', 'locked.txt');
+    await git(root, 'commit', '-q', '-m', 'add locked file');
+    writeFileSync(file, 'secret v2\n');
+    chmodSync(file, 0o000);
+    try {
+      await assert.rejects(() => captureDiff(root), /cannot read frozen file locked\.txt/);
+    } finally {
+      chmodSync(file, 0o644);
+    }
   });
 
   test('an unborn HEAD capture fingerprints staged content plus the worktree delta under the empty baseRef', async () => {

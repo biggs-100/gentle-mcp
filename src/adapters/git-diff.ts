@@ -197,8 +197,15 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
 
   // Frozen-candidate manifest: one entry per changed file with the sha256
   // of its current bytes and its line count, so findings can cite exact
-  // frozen paths/lines. Missing or escaping paths record as deleted.
+  // frozen paths/lines. Missing or escaping paths record as deleted; a file
+  // that exists but cannot be read fails the capture instead, and one above
+  // the diff cap is rejected rather than read whole.
   const emptySha = createHash('sha256').digest('hex');
+  const isVanished = (error: unknown): boolean => (error as { code?: unknown }).code === 'ENOENT';
+  const unreadable = (rel: string, error: unknown): Error => {
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return new Error(`cannot read frozen file ${rel}: ${String(code ?? message)}`);
+  };
   const frozenFiles: FrozenFile[] = filesChanged.map((rel) => {
     const deleted: FrozenFile = { path: rel, sha256: emptySha, size: 0, lineCount: 0, deleted: true };
     const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
@@ -206,17 +213,20 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
     let real: string;
     try {
       real = realpathSync(candidate);
-    } catch {
-      return deleted;
+    } catch (error) {
+      if (isVanished(error)) return deleted;
+      throw unreadable(rel, error);
     }
     if (!isInside(real, rootReal)) return deleted;
     let stat;
     try {
       stat = statSync(real);
-    } catch {
-      return deleted;
+    } catch (error) {
+      if (isVanished(error)) return deleted;
+      throw unreadable(rel, error);
     }
     if (!stat.isFile()) return deleted;
+    if (stat.size > MAX_DIFF_BYTES) throw tooLarge(`frozen file exceeds the cap: ${rel}`);
     const fileHash = createHash('sha256');
     let lineCount = 0;
     let lastByte = -1;
@@ -228,13 +238,12 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
       while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
         const chunk = buffer.subarray(0, bytesRead);
         fileHash.update(chunk);
-        for (const byte of chunk) {
-          if (byte === 10) lineCount += 1;
-          lastByte = byte;
-        }
+        for (let at = chunk.indexOf(10); at !== -1; at = chunk.indexOf(10, at + 1)) lineCount += 1;
+        if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
       }
-    } catch {
-      return deleted;
+    } catch (error) {
+      if (isVanished(error)) return deleted;
+      throw unreadable(rel, error);
     } finally {
       if (fd !== undefined) closeSync(fd);
     }

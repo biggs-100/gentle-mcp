@@ -42,6 +42,9 @@ never existed in the reviewed diff.
 - Reviews started before this change have an empty manifest: they still
   seal on the diff hash alone, but path citations reject until replaced
   by a frozen review (an empty manifest is not frozen proof).
+- An unreadable changed file fails the capture with a clear error
+  instead of being frozen as deleted, and a changed file above the diff
+  cap fails instead of blocking the server on a whole-file read.
 
 ## Enforcement
 
