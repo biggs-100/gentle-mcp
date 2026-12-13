@@ -91,6 +91,20 @@ jobs:
         with:
           name: package
 
+      # Presence/status only: never print env values or the minted token.
+      - name: Diagnose the OIDC environment
+        run: |
+          node --version
+          npm --version
+          npm config get registry
+          echo "npmrc contents:"
+          cat "${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "oidc-request-url: present"; else echo "oidc-request-url: MISSING"; fi
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then echo "oidc-request-token: present"; else echo "oidc-request-token: MISSING"; fi
+          code=$(curl -s -o /tmp/oidc-response.json -w '%{http_code}' -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm" || true)
+          echo "oidc-mint-status: $code bytes=$(wc -c < /tmp/oidc-response.json)"
+          rm -f /tmp/oidc-response.json
+
       - name: Publish the tested tarball with provenance
         run: |
           unset NODE_AUTH_TOKEN
