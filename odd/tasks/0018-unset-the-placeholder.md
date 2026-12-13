@@ -8,7 +8,7 @@ R1 · "Unset the placeholder auth token in the publish step so npm uses OIDC"
 ## Done when
 
 ## Steps
-- [ ] T1 · Unset the placeholder auth token in the publish step so npm uses OIDC   R1
+- [x] T1 · Unset the placeholder auth token in the publish step so npm uses OIDC   R1 · tree:c9a59efe258652c16fb0015f7542fc08372f844d
 
 ## History
 L1 · "Unset the placeholder auth token in the publish step so npm uses OIDC"
