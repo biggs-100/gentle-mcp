@@ -8,7 +8,7 @@ R1 · "Port testing, commits and slices skills and register MCP prompts"
 ## Done when
 
 ## Steps
-- [ ] T1 · Port testing, commits and slices skills and register MCP prompts   R1
+- [x] T1 · Port testing, commits and slices skills and register MCP prompts   R1 · tree:6004dcf4e78a01ecd3b0b27b96ebc6736d710b37
 
 ## History
 L1 · "Port testing, commits and slices skills and register MCP prompts"
