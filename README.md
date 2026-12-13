@@ -225,7 +225,7 @@ node dist/cli.js context --json    # same, as structured JSON; --max-tasks N cap
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
 `--plugins-dir DIR`, `--entrypoint FILE` (default: this build's
-`dist/index.js`), `--dry-run`, `--register-engram`, and
+`dist/index.js`), `--dry-run`, `--register-engram`, `--skip-engram-plugin`, and
 `--engram-bin "<command template>"` (e.g. `node "/abs/fake.mjs" mcp`;
 implies `--register-engram`). With `--register-engram` and no template,
 `engram` is resolved on PATH and recorded as `[resolvedPath, "mcp"]`; if it
@@ -269,10 +269,16 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 - **Engram registration (`--register-engram`).** Both entries merge into one
   plan — one backup, one atomic write. After gentle-mcp verifies, Engram is
   spawned over stdio and must answer `initialize` and list `mem_save`; any
-  failure restores the original config bytes. Only then is
-  `setups.<host>.engram` recorded in state. An unresolvable binary fails
-  before any backup/write/state. `uninstall` removes the `engram` entry
-  only when state recorded it for that host; a hand-added entry survives.
+  failure restores the original config bytes. Then Engram's own host setup
+  (`engram setup claude-code|opencode`) installs its plugin, so the
+  always-on memory protocol lands in the host too; its failure rolls the
+  whole transaction back. `--skip-engram-plugin` registers only the MCP
+  entry. Only then is `setups.<host>.engram` recorded in state (including
+  `pluginSetupAt`/`pluginSetupCommand` when the plugin setup ran). An
+  unresolvable binary fails before any backup/write/state. `uninstall`
+  removes the `engram` entry only when state recorded it for that host; a
+  hand-added entry survives (the Engram host plugin itself is left in
+  place; remove it with Engram's own flow).
 - **`--dry-run`** reports what would change and writes nothing: no config
   change, no backup, no plugin copy, no skill copy, no state (with
   `--register-engram` it plans both entries).

@@ -10,7 +10,7 @@ import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
-import { initialState, withTasks } from '../../src/domain/project-state.ts';
+import { initialState, parseProjectState, withTasks } from '../../src/domain/project-state.ts';
 import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
 import { createTask } from '../../src/domain/task.ts';
 
@@ -618,6 +618,12 @@ function writeFakeEngram(base: string, opts: { failInitialize?: boolean } = {}):
     ? 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,error:{code:-32000,message:"fake engram initialize failed"}})+"\\n")'
     : 'process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:msg.id,result:{protocolVersion:"2025-06-18",capabilities:{tools:{}},serverInfo:{name:"fake-engram",version:"0.0.0"}}})+"\\n")';
   writeFileSync(fakePath, [
+    'import { appendFileSync } from "node:fs";',
+    'if (process.argv[2] === "setup") {',
+    '  if (process.env.FAKE_ENGRAM_SETUP_LOG) appendFileSync(process.env.FAKE_ENGRAM_SETUP_LOG, process.argv.slice(2).join(" ") + "\\n");',
+    '  if (process.env.FAKE_ENGRAM_SETUP_FAIL) { process.stderr.write("fake engram setup failed\\n"); process.exit(3); }',
+    '  process.exit(0);',
+    '}',
     'let buffer = "";',
     'process.stdin.setEncoding("utf8");',
     'process.stdin.on("data", (chunk) => {',
@@ -959,5 +965,68 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
     assert.equal(readFileSync(join(pluginsDir, 'gentle-mcp.ts'), 'utf8'), pluginBytes, 'plugin file must be restored');
     assert.equal(readFileSync(join(configDir, 'skills', 'workflow', 'SKILL.md'), 'utf8'), skillBytes, 'skill files must be restored');
     assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, 'prior state record must remain intact');
+  });
+
+  test('setup --register-engram also runs engram setup for the host plugin and records it', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const setupLog = join(base, 'setup.log');
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    process.env.FAKE_ENGRAM_SETUP_LOG = setupLog;
+    try {
+      const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)]);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).engramPluginSetup, true);
+    } finally {
+      delete process.env.FAKE_ENGRAM_SETUP_LOG;
+    }
+    assert.equal(readFileSync(setupLog, 'utf8'), 'setup claude-code\n', 'engram setup must run for the claude-code agent');
+    const engram = readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram;
+    assert.equal(typeof engram.pluginSetupAt, 'string');
+    assert.deepEqual(engram.pluginSetupCommand, [process.execPath, fakePath, 'setup', 'claude-code']);
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.throws(
+      () => parseProjectState({ ...state, setups: { claude: { ...state.setups.claude, engram: { ...engram, pluginSetupCommand: 'x' } } } }),
+      /pluginSetupCommand/,
+    );
+  });
+
+  test('a failing engram plugin setup rolls back the whole setup transaction', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const config = join(base, 'claude.json');
+    const original = '{"mcpServers":{"other":{"command":"other"}}}\n';
+    writeFileSync(config, original);
+    process.env.FAKE_ENGRAM_SETUP_FAIL = '1';
+    try {
+      const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)]);
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /engram plugin setup failed/);
+    } finally {
+      delete process.env.FAKE_ENGRAM_SETUP_FAIL;
+    }
+    assert.equal(readFileSync(config, 'utf8'), original, 'config must be restored when engram plugin setup fails');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'no state may be recorded after plugin setup failure');
+  });
+
+  test('--skip-engram-plugin registers only the MCP entry and records no plugin setup', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const setupLog = join(base, 'setup.log');
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    process.env.FAKE_ENGRAM_SETUP_LOG = setupLog;
+    try {
+      const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--register-engram', '--skip-engram-plugin', '--engram-bin', engramTemplate(fakePath)]);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).engramPluginSetup, false);
+    } finally {
+      delete process.env.FAKE_ENGRAM_SETUP_LOG;
+    }
+    assert.equal(existsSync(setupLog), false, 'engram setup must not run when skipped');
+    const engram = readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.engram;
+    assert.deepEqual(engram.command, [process.execPath, fakePath, 'mcp']);
+    assert.equal(engram.pluginSetupAt, undefined);
   });
 });

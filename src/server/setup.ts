@@ -37,6 +37,13 @@ export interface SetupOptions {
   registerEngram?: boolean;
   /** Full engram command template tokens (`[binary, "mcp"]`); resolved by the CLI. */
   engramCommand?: string[];
+  /**
+   * Also run `engram setup <agent>` so the host gets Engram's own plugin
+   * (always-on memory protocol), not just its MCP entry. Defaults to true
+   * whenever Engram registration is on; set false to register the MCP
+   * server only.
+   */
+  engramPluginSetup?: boolean;
 }
 
 export interface SetupResult {
@@ -57,6 +64,8 @@ export interface SetupResult {
   skillsKept?: string[];
   engramCommand?: string[];
   engramRemoved?: boolean;
+  /** True when this run installed (or, on dry-run, would install) Engram's host plugin via `engram setup`. */
+  engramPluginSetup?: boolean;
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
@@ -246,6 +255,53 @@ function planPlugin(opts: SetupOptions, entrypoint: string): PluginPlan {
   return { pluginPath, desired, previous, changed: previous !== desired };
 }
 
+/** Tokens for `engram setup <agent>` derived from the MCP command template. */
+function engramSetupTokens(engramCommand: readonly string[], host: SetupHost): string[] {
+  const base = engramCommand[engramCommand.length - 1] === 'mcp' ? engramCommand.slice(0, -1) : [...engramCommand];
+  return [...base, 'setup', host === 'claude' ? 'claude-code' : 'opencode'];
+}
+
+/**
+ * Run Engram's own host setup so its plugin (always-on memory protocol)
+ * lands in the host, using the same spawn path as verification (so .cmd
+ * shims work on Windows). Non-interactive: the agent argument is always
+ * passed, and stdin is closed immediately. Any failure throws and the
+ * caller's rollback restores every byte this setup touched.
+ */
+async function runEngramPluginSetup(tokens: readonly string[], projectRoot: string): Promise<void> {
+  const child = spawnVerifyCommand(tokens, {
+    cwd: resolve(projectRoot),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    stderr = (stderr + chunk).slice(-2048);
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', () => {});
+  child.stdin.end();
+  const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
+  try {
+    const code = await new Promise<number | null>((resolvePromise, reject) => {
+      child.on('error', reject);
+      child.on('exit', (exitCode) => resolvePromise(exitCode));
+    });
+    if (code !== 0) {
+      throw new Error(
+        `engram plugin setup failed (exit ${code})${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
+      );
+    }
+  } finally {
+    clearTimeout(timer);
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
 export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<SetupResult> {
   const store = opts.store ?? new JsonStateStore();
   const nowIso = (opts.now ?? new Date()).toISOString();
@@ -256,6 +312,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   // Engram preflight happens before any backup/write/state: an unresolvable
   // binary must leave the machine exactly as it was.
   const engramCommand = opts.registerEngram ? assertEngramCommandResolvable(opts.engramCommand) : undefined;
+  const runPluginSetup = engramCommand !== undefined && opts.engramPluginSetup !== false;
+  const pluginSetupTokens = runPluginSetup ? engramSetupTokens(engramCommand, host) : undefined;
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot); // validates the project root before any write
@@ -278,7 +336,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       changed,
       dryRun: true,
       pluginPath: plugin?.pluginPath,
-      ...(engramCommand !== undefined ? { engramCommand } : {}),
+      ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
       ...(host === 'opencode'
         ? {
             workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
@@ -296,11 +354,29 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     // Reload inside the lock: another process may have written tasks or
     // reviews while our verification ran; merge onto that freshest state.
     const fresh = store.load(projectRoot) ?? currentState ?? initialState(projectRoot, nowIso);
+    const existingEngram = fresh.setups[host]?.engram;
     const next = withSetup(fresh, host, {
       configPath,
       entrypoint,
       registeredAt: nowIso,
-      ...(engramCommand !== undefined ? { engram: { command: [...engramCommand], registeredAt: nowIso } } : {}),
+      ...(engramCommand !== undefined
+        ? {
+            engram: {
+              command: [...engramCommand],
+              registeredAt: nowIso,
+              // Plugin setup ran this run -> record it fresh; skipped this
+              // run -> preserve the previous plugin record untouched.
+              ...(runPluginSetup
+                ? { pluginSetupAt: nowIso, pluginSetupCommand: [...pluginSetupTokens!] }
+                : {
+                    ...(existingEngram?.pluginSetupAt !== undefined ? { pluginSetupAt: existingEngram.pluginSetupAt } : {}),
+                    ...(existingEngram?.pluginSetupCommand !== undefined
+                      ? { pluginSetupCommand: [...existingEngram.pluginSetupCommand] }
+                      : {}),
+                  }),
+            },
+          }
+        : {}),
     });
     store.save(projectRoot, next);
   };
@@ -318,6 +394,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     }
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
+    if (runPluginSetup) await runEngramPluginSetup(pluginSetupTokens!, projectRoot);
     if (store.withLock) store.withLock(projectRoot, saveRecord);
     else saveRecord();
   } catch (error) {
@@ -346,7 +423,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     dryRun: false,
     backupPath,
     pluginPath: plugin?.pluginPath,
-    ...(engramCommand !== undefined ? { engramCommand } : {}),
+    ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(host === 'opencode'
       ? {
           workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),

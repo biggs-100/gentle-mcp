@@ -14,6 +14,7 @@ interface Flags {
   maxTasks?: string;
   engramBin?: string;
   registerEngram: boolean;
+  skipEngramPlugin: boolean;
   json: boolean;
   dryRun: boolean;
 }
@@ -77,7 +78,7 @@ function defaultEngramCommand(): string[] {
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false, json: false, registerEngram: false };
+  const flags: Flags = { dryRun: false, json: false, registerEngram: false, skipEngramPlugin: false };
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -114,13 +115,16 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
       case '--engram-bin':
         flags.engramBin = value();
         break;
+      case '--skip-engram-plugin':
+        flags.skipEngramPlugin = true;
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -149,6 +153,7 @@ async function main(): Promise<void> {
       const registerEngram = flags.registerEngram || flags.engramBin !== undefined;
       if (registerEngram) {
         opts.registerEngram = true;
+        if (flags.skipEngramPlugin) opts.engramPluginSetup = false;
         opts.engramCommand = flags.engramBin !== undefined ? parseCommandTemplate(flags.engramBin) : defaultEngramCommand();
         if (opts.engramCommand.length === 0) throw new Error('invalid --engram-bin template: empty command');
       }

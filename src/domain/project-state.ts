@@ -8,6 +8,8 @@ export type HostKind = 'claude' | 'opencode';
 export interface EngramSetupRecord {
   readonly command: string[];
   readonly registeredAt: string;
+  readonly pluginSetupAt?: string;
+  readonly pluginSetupCommand?: string[];
 }
 
 export interface HostSetupRecord {
@@ -53,7 +55,16 @@ function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
   return {
     ...record,
     ...(record.engram !== undefined
-      ? { engram: { command: [...record.engram.command], registeredAt: record.engram.registeredAt } }
+      ? {
+          engram: {
+            command: [...record.engram.command],
+            registeredAt: record.engram.registeredAt,
+            ...(record.engram.pluginSetupAt !== undefined ? { pluginSetupAt: record.engram.pluginSetupAt } : {}),
+            ...(record.engram.pluginSetupCommand !== undefined
+              ? { pluginSetupCommand: [...record.engram.pluginSetupCommand] }
+              : {}),
+          },
+        }
       : {}),
   };
 }
@@ -288,7 +299,24 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
     if (typeof engramRegisteredAt !== 'string' || engramRegisteredAt.length === 0) {
       throw invalid(`${at}.registeredAt must be a non-empty string`);
     }
-    engram = { command: [...command], registeredAt: engramRegisteredAt };
+    const { pluginSetupAt, pluginSetupCommand } = value.engram;
+    if (pluginSetupAt !== undefined && (typeof pluginSetupAt !== 'string' || pluginSetupAt.length === 0)) {
+      throw invalid(`${at}.pluginSetupAt must be a non-empty string`);
+    }
+    if (
+      pluginSetupCommand !== undefined &&
+      (!Array.isArray(pluginSetupCommand) ||
+        pluginSetupCommand.length === 0 ||
+        pluginSetupCommand.some((token) => typeof token !== 'string' || token.length === 0))
+    ) {
+      throw invalid(`${at}.pluginSetupCommand must be a non-empty array of strings`);
+    }
+    engram = {
+      command: [...command],
+      registeredAt: engramRegisteredAt,
+      ...(pluginSetupAt !== undefined ? { pluginSetupAt } : {}),
+      ...(pluginSetupCommand !== undefined ? { pluginSetupCommand: [...pluginSetupCommand] } : {}),
+    };
   }
   return { configPath, entrypoint, registeredAt, ...(engram !== undefined ? { engram } : {}) };
 }
