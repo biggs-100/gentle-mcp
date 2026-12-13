@@ -8,7 +8,7 @@ R1 · "Fix npm pack test JSON extraction for newer npm output"
 ## Done when
 
 ## Steps
-- [ ] T1 · Fix npm pack test JSON extraction for newer npm output   R1
+- [x] T1 · Fix npm pack test JSON extraction for newer npm output   R1 · tree:4ca938c40410c7d1973b3c7d85d44d5b89ab7ac3
 
 ## History
 L1 · "Fix npm pack test JSON extraction for newer npm output"
