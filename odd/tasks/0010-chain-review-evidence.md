@@ -8,7 +8,7 @@ R1 · "Chain review evidence with a hash-linked event log and burn authority on 
 ## Done when
 
 ## Steps
-- [ ] T1 · Chain review evidence with a hash-linked event log and burn authority on acknowledgement   R1
+- [x] T1 · Chain review evidence with a hash-linked event log and burn authority on acknowledgement   R1 · tree:cf83130da0f80e759cd2fec586d63434c22734d5
 
 ## History
 L1 · "Chain review evidence with a hash-linked event log and burn authority on acknowledgement"
