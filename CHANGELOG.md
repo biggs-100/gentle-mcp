@@ -4,6 +4,26 @@ All notable changes to gentle-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+- **State lock:** project state is locked across processes, so two hosts
+  cannot lose updates.
+- **Setup registration:** the Engram host plugin is installed during
+  registration, and CodeGraph and Context7 can be registered alongside
+  Engram with the same verified, rollback-safe transaction.
+- **Skills and prompts:** canonical `testing`, `commits` and `slices`
+  skills, plus the `workflow-start`, `review-session` and `context-brief`
+  MCP prompts.
+- **Review, RDD slices:** candidates freeze with a per-file snapshot
+  manifest (ADR 0009); reviews carry a hash-linked evidence chain and
+  acknowledgement burns authority on approved verdicts only (ADR 0010);
+  a `changes_requested` review gets one bounded correction round,
+  validated against the frozen manifest (ADR 0011); blocker findings can
+  be refuted with frozen-snapshot citations and are then excluded from
+  the verdict (ADR 0012).
+- **Releases:** npm publishes run through GitHub Actions trusted
+  publishing (OIDC), with no long-lived token.
+
 ## [1.0.0] - 2026-12-12
 
 First release: an engineering environment — memory, workflow, and evidence —

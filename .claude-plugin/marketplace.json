@@ -4,12 +4,12 @@
     "name": "gentle-mcp contributors"
   },
   "description": "gentle-mcp: MCP-first engineering environment for Claude Code (workflow tasks with evidence, lite review, skills over MCP).",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "plugins": [
     {
       "name": "gentle-mcp",
       "source": "./plugins/claude-code",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "Registers the gentle-mcp server and injects its availability at SessionStart."
     }
   ]
