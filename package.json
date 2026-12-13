@@ -5,6 +5,10 @@
   "type": "module",
   "description": "MCP-first engineering environment for Claude Code and OpenCode: memory via registered Engram, evidence-gated workflow tasks, lite review, and skills served over MCP.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/biggs-100/gentle-mcp.git"
+  },
   "keywords": [
     "mcp",
     "claude-code",

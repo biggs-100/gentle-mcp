@@ -1,0 +1,87 @@
+name: Publish
+
+# Publishes to npm through trusted publishing (OIDC): no long-lived npm
+# token is stored anywhere. Configure the trusted publisher on the npm
+# package page first - see docs/trusted-publishing.md.
+#
+# Two jobs on purpose: build/test runs WITHOUT id-token permission (no
+# mintable credential is present while dependency scripts and tests run),
+# and only the publish job receives id-token: write to exchange the OIDC
+# token for publish rights. The tested tarball is the artifact published.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
+        run: npm install -g npm@latest
+
+      # npm test rebuilds dist/ and runs the bundle-freshness test against
+      # the COMMITTED bundle. Do not run build:plugin here first: rewriting
+      # the committed bundle in place would make the freshness guard pass
+      # trivially and hide a stale bundle from marketplace installs.
+      - name: Build and test the exact bytes being published
+        run: |
+          npm ci
+          npm test
+
+      - name: Pack the tested tarball
+        run: npm pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: gentle-mcp-server-*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # NOTE: do not set registry-url here. setup-node would then write a
+      # placeholder NODE_AUTH_TOKEN into .npmrc, and npm would take the
+      # token path instead of trusted publishing (ENEEDAUTH). The default
+      # registry is already registry.npmjs.org.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Upgrade npm (trusted publishing needs npm >= 11.5.1)
+        run: npm install -g npm@latest
+
+      - name: Check the tag matches package.json when triggered by a tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          expected="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$expected" ]; then
+            echo "Tag v$tag does not match package.json version $expected" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      - name: Publish the tested tarball with provenance
+        run: npm publish --provenance --access public ./gentle-mcp-server-*.tgz

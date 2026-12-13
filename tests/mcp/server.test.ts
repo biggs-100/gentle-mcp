@@ -244,7 +244,8 @@ describe('toolchain floor', () => {
 describe('distribution v1', () => {
   test('.claude-plugin/marketplace.json and the plugin manifest sync name/version with package.json', () => {
     const pkg = readJson('package.json');
-    assert.equal(pkg.version, '1.0.0');
+    assert.equal(typeof pkg.version, 'string');
+    assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
     assert.equal(pkg.private, false);
     const marketplace = readJson('.claude-plugin/marketplace.json') as any;
     assert.equal(marketplace.name, 'gentle-mcp');

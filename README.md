@@ -301,12 +301,13 @@ without one the hook still exits 0 with the static notice. Regenerate the
 bundle after touching `src/` with `npm run build:plugin` — a freshness test
 in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
 
-**npm (post-publish).** v1.0.0 is shaped for publishing (`bin`:
-`gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`, `skills`,
-`README.md`, `LICENSE`) but has not been published yet. Once it is,
-`npx gentle-mcp-server setup claude --register-engram` (or `setup opencode`)
-registers both servers without a checkout. Do not treat that command as
-available before the publish actually happens.
+**npm.** v1.0.0 is published as [`gentle-mcp-server`](https://www.npmjs.com/package/gentle-mcp-server)
+(`bin`: `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`,
+`skills`, `README.md`, `LICENSE`).
+`npx -p gentle-mcp-server gentle-mcp setup claude --register-engram` (or `setup opencode`)
+registers both servers without a checkout. Future releases publish
+through GitHub Actions trusted publishing — see
+[`docs/trusted-publishing.md`](docs/trusted-publishing.md).
 
 ## Done-when completeness matrix
 
