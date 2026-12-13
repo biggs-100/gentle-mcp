@@ -1390,3 +1390,11 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
     }
   });
 });
+
+describe('CLI tui command', () => {
+  test('tui with piped stdio refuses with a one-line message and a non-zero exit', () => {
+    const res = runCli(['tui']);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /^gentle-mcp: the TUI needs an interactive terminal/m);
+  });
+});

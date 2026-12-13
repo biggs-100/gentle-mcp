@@ -341,6 +341,23 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   change, no backup, no plugin copy, no skill copy, no state (with
   `--register-engram` it plans both entries).
 
+## Interactive TUI
+
+`node dist/cli.js tui` opens an interactive terminal UI built with
+[Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
+menu with Setup, Status, Uninstall and Exit, moved with the arrow keys or
+`k`/`j`, selected with Enter, and left with `q` or Escape. This slice ships
+the shell only — the menu is navigable and each action opens a placeholder
+screen (Esc or backspace goes back) — the actual setup/status/uninstall flows
+land in the next slice.
+
+The TUI needs a real terminal on both stdin and stdout. Piped or
+non-interactive stdio exits non-zero with
+`gentle-mcp: the TUI needs an interactive terminal; use the setup flags instead`,
+so scripts and CI keep using the plain subcommands above. It is loaded lazily
+from the `tui` verb only: the MCP server path never imports Ink or React, and
+the Claude Code bundle does not grow because of it.
+
 ## Distribution
 
 **Build from this repo (today).** Clone, `npm install && npm run build`,

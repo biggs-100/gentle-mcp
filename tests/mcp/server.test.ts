@@ -239,6 +239,12 @@ describe('toolchain floor', () => {
     const pkg = readJson('package.json');
     assert.equal((pkg.engines as any)?.node, '>=22.18.0');
   });
+
+  test('the single VERSION constant matches package.json so a bump cannot be forgotten', async () => {
+    const pkg = readJson('package.json');
+    const { VERSION } = (await import('../../dist/version.js')) as { VERSION: string };
+    assert.equal(VERSION, pkg.version, 'update src/version.ts when bumping package.json');
+  });
 });
 
 describe('distribution v1', () => {

@@ -149,7 +149,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -216,6 +216,13 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (command === 'tui') {
+    // Loaded here, never at module top level: the Ink UI must stay out of the
+    // MCP server path and its bundle.
+    const { runTui } = await import('./tui/run.js');
+    process.exitCode = await runTui();
+    return;
+  }
   if (command === 'status') {
     const state = new JsonStateStore().load(projectPath);
     const summary = state === null
@@ -230,7 +237,7 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui)`);
 }
 
 main().catch((error: unknown) => {

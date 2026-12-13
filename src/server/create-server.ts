@@ -7,6 +7,7 @@ import { JsonStateStore } from '../adapters/json-state-store.js';
 import { getHealth } from '../domain/health.js';
 import { GENTLE_MCP_NOTICE } from '../domain/notice.js';
 import { initialState, type ProjectState } from '../domain/project-state.js';
+import { VERSION } from '../version.js';
 import type { StateStore } from '../ports/state-store.js';
 import {
   buildContext,
@@ -262,7 +263,7 @@ export function createServer(
   const reviews = createReviewService(store);
   const skills = createSkillService(catalogLoader);
   const server = new McpServer(
-    { name: 'gentle-mcp', version: '0.1.0' },
+    { name: 'gentle-mcp', version: VERSION },
     { instructions: SERVER_INSTRUCTIONS, capabilities: { tools: {} } },
   );
 
