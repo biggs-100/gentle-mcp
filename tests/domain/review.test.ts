@@ -12,6 +12,7 @@ import { initialState, parseProjectState } from '../../src/domain/project-state.
 import { assessRisk, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
   REVIEW_EVIDENCE_GENESIS,
+  abandonReview,
   acknowledgeReview,
   canonicalFrozenManifest,
   captureFinding,
@@ -19,6 +20,7 @@ import {
   createReview,
   frozenManifestMoved,
   hashEvidenceEvent,
+  invalidateReview,
   markFindingAddressed,
   receiptIdFor,
   refuteFinding,
@@ -2032,5 +2034,194 @@ describe('git diff capture adapter', () => {
     assert.notEqual(restaged.diffSha256, captured.diffSha256, 're-staged content must change the hash');
     assert.notEqual(restaged.diffSha256, unstaged.diffSha256);
     assert.deepEqual(restaged.filesChanged, ['staged.txt']);
+  });
+});
+
+describe('review abandon and invalidate recovery', () => {
+  const T_RELEASE = '2026-01-01T07:00:00.000Z';
+
+  function correctingForRelease(): Review {
+    let review = createReview({
+      id: 'r-release-corr',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [{ path: 'src/app.ts', sha256: 'b'.repeat(64), size: 10, lineCount: 2 }],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return startCorrection(sealReview(review, EVEN_LATER), '2026-01-01T03:00:00.000Z');
+  }
+
+  test('abandonReview releases a capturing review with reason, by and an abandoned event, and the chain verifies', () => {
+    const capturing = captureFinding(baseReview(), finding('risk'), LATER);
+    const abandoned = abandonReview(capturing, { reason: '  stuck forever  ', by: '  ada  ', now: T_RELEASE });
+    assert.equal(abandoned.status, 'abandoned');
+    assert.equal(abandoned.abandonReason, 'stuck forever');
+    assert.equal(abandoned.abandonedBy, 'ada');
+    assert.equal(abandoned.abandonedAt, T_RELEASE);
+    assert.equal(abandoned.verdict, undefined, 'abandoning a capturing review sets no verdict');
+    assert.equal(abandoned.receipt, undefined, 'abandoning sets no receipt');
+    assert.equal(abandoned.updatedAt, T_RELEASE);
+    const event = abandoned.evidence[abandoned.evidence.length - 1];
+    assert.equal(event.kind, 'abandoned');
+    assert.equal(event.at, T_RELEASE);
+    assert.equal(event.abandonBy, 'ada');
+    assert.equal(event.abandonReason, 'stuck forever');
+    assert.equal(event.seq, capturing.evidence.length);
+    assert.equal(verifyReviewEvidence(abandoned), true);
+    assert.equal(capturing.status, 'capturing', 'abandon must not mutate the source review');
+    assert.equal(capturing.evidence.length, abandoned.evidence.length - 1);
+  });
+
+  test('abandonReview treats a whitespace-only by as absent instead of storing it', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'no longer needed', by: '   ', now: T_RELEASE });
+    assert.equal(abandoned.abandonedBy, undefined);
+    assert.equal(abandoned.evidence[abandoned.evidence.length - 1].abandonBy, undefined);
+    assert.equal(verifyReviewEvidence(abandoned), true);
+  });
+
+  test('abandonReview releases a verdict_ready review without clearing its verdict or minting a receipt', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    const abandoned = abandonReview(sealed, { reason: 'candidate replaced', now: T_RELEASE });
+    assert.equal(abandoned.status, 'abandoned');
+    assert.equal(abandoned.verdict, 'approved', 'the sealed verdict stays as history');
+    assert.equal(abandoned.receipt, undefined);
+    assert.equal(abandoned.evidence[abandoned.evidence.length - 1].kind, 'abandoned');
+    assert.equal(verifyReviewEvidence(abandoned), true);
+  });
+
+  test('abandonReview releases a correcting review and the chain still verifies', () => {
+    const correcting = correctingForRelease();
+    const abandoned = abandonReview(correcting, { reason: 'correction going nowhere', by: 'ada', now: T_RELEASE });
+    assert.equal(abandoned.status, 'abandoned');
+    assert.equal(abandoned.verdict, 'changes_requested');
+    assert.equal(abandoned.evidence[abandoned.evidence.length - 1].kind, 'abandoned');
+    assert.equal(verifyReviewEvidence(abandoned), true);
+  });
+
+  test('abandonReview refuses an acknowledged review so an approved receipt can never be released', () => {
+    const acked = acknowledgeReview(sealReview(reviewWithAllLenses(), LATER), { now: EVEN_LATER, by: 'ada' });
+    assert.throws(() => abandonReview(acked, { reason: 'trying to undo', now: T_RELEASE }), /cannot abandon a acknowledged review/);
+  });
+
+  test('abandonReview refuses an already abandoned or invalidated review', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'first release', now: T_RELEASE });
+    assert.throws(() => abandonReview(abandoned, { reason: 'second release', now: T_RELEASE }), /cannot abandon a abandoned review/);
+    const invalidated = invalidateReview(baseReview(), { reason: 'started by mistake', now: T_RELEASE });
+    assert.throws(() => abandonReview(invalidated, { reason: 'second release', now: T_RELEASE }), /cannot abandon a invalidated review/);
+  });
+
+  test('abandonReview and invalidateReview refuse an empty or whitespace-only reason', () => {
+    assert.throws(() => abandonReview(baseReview(), { reason: '', now: T_RELEASE }), /reason/);
+    assert.throws(() => abandonReview(baseReview(), { reason: '   ', now: T_RELEASE }), /reason/);
+    assert.throws(() => invalidateReview(baseReview(), { reason: '  ', now: T_RELEASE }), /reason/);
+  });
+
+  test('an abandoned status whose terminal event is missing or mismatched does not verify', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'stuck', by: 'ada', now: T_RELEASE });
+    const missingEvent: Review = { ...abandoned, evidence: abandoned.evidence.slice(0, -1) };
+    assert.equal(verifyReviewEvidence(missingEvent), false);
+    const reasonTampered: Review = { ...abandoned, abandonReason: 'a different reason' };
+    assert.equal(verifyReviewEvidence(reasonTampered), false);
+    const byTampered: Review = { ...abandoned, abandonedBy: 'mallory' };
+    assert.equal(verifyReviewEvidence(byTampered), false);
+  });
+
+  test('terminal guards refuse capture, refute, seal and correction on an abandoned review', () => {
+    const abandoned = abandonReview(captureFinding(baseReview(), finding('risk', { severity: 'blocker' }), LATER), {
+      reason: 'stuck',
+      now: T_RELEASE,
+    });
+    assert.throws(() => captureFinding(abandoned, finding('readability'), T_RELEASE), /cannot capture findings on a abandoned review/);
+    assert.throws(
+      () => refuteFinding(abandoned, 0, { by: 'ada', reason: 'not real', now: T_RELEASE }),
+      /cannot refute findings on a abandoned review/,
+    );
+    assert.throws(() => sealReview(abandoned, T_RELEASE), /cannot seal a abandoned review/);
+    assert.throws(() => startCorrection(abandoned, T_RELEASE), /cannot start correction on a abandoned review/);
+    assert.throws(() => acknowledgeReview(abandoned, { now: T_RELEASE }), /cannot acknowledge a abandoned review/);
+  });
+
+  test('invalidateReview releases a pristine capturing review and the chain verifies', () => {
+    const pristine = baseReview();
+    const invalidated = invalidateReview(pristine, { reason: '  started against the wrong base  ', by: '  ada  ', now: T_RELEASE });
+    assert.equal(invalidated.status, 'invalidated');
+    assert.equal(invalidated.invalidateReason, 'started against the wrong base');
+    assert.equal(invalidated.invalidatedBy, 'ada');
+    assert.equal(invalidated.invalidatedAt, T_RELEASE);
+    assert.equal(invalidated.verdict, undefined);
+    assert.equal(invalidated.receipt, undefined);
+    assert.equal(invalidated.evidence.length, 2);
+    const event = invalidated.evidence[1];
+    assert.equal(event.kind, 'invalidated');
+    assert.equal(event.at, T_RELEASE);
+    assert.equal(event.invalidateBy, 'ada');
+    assert.equal(event.invalidateReason, 'started against the wrong base');
+    assert.equal(verifyReviewEvidence(invalidated), true);
+    assert.equal(pristine.status, 'capturing', 'invalidate must not mutate the source review');
+  });
+
+  test('invalidateReview refuses when a finding was captured because the review is no longer pristine', () => {
+    const withFinding = captureFinding(baseReview(), finding('risk'), LATER);
+    assert.throws(() => invalidateReview(withFinding, { reason: 'pretend nothing happened', now: T_RELEASE }), /pristine/);
+  });
+
+  test('invalidateReview refuses from verdict_ready, correcting and acknowledged because none are pristine', () => {
+    const sealed = sealReview(reviewWithAllLenses(), LATER);
+    assert.throws(() => invalidateReview(sealed, { reason: 'too late', now: T_RELEASE }), /pristine/);
+    assert.throws(() => invalidateReview(correctingForRelease(), { reason: 'too late', now: T_RELEASE }), /pristine/);
+    const acked = acknowledgeReview(sealed, { now: EVEN_LATER });
+    assert.throws(() => invalidateReview(acked, { reason: 'too late', now: T_RELEASE }), /pristine/);
+  });
+
+  test('invalidateReview refuses an already abandoned review', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'stuck', now: T_RELEASE });
+    assert.throws(() => invalidateReview(abandoned, { reason: 'wrong verb', now: T_RELEASE }), /pristine/);
+  });
+
+  test('an invalidated status whose terminal event is missing or mismatched does not verify', () => {
+    const invalidated = invalidateReview(baseReview(), { reason: 'wrong base', by: 'ada', now: T_RELEASE });
+    const missingEvent: Review = { ...invalidated, evidence: invalidated.evidence.slice(0, -1) };
+    assert.equal(verifyReviewEvidence(missingEvent), false);
+    const reasonTampered: Review = { ...invalidated, invalidateReason: 'a different reason' };
+    assert.equal(verifyReviewEvidence(reasonTampered), false);
+  });
+
+  test('resolveSupersession allows abandoned and invalidated predecessors and inherits their lineage', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'stuck', now: T_RELEASE });
+    const fromAbandoned = resolveSupersession([abandoned], abandoned.id);
+    assert.equal(fromAbandoned.supersedes, abandoned.id);
+    assert.equal(fromAbandoned.lineageId, abandoned.id);
+    const invalidated = invalidateReview(baseReview(), { reason: 'wrong base', now: T_RELEASE });
+    const fromInvalidated = resolveSupersession([invalidated], invalidated.id);
+    assert.equal(fromInvalidated.supersedes, invalidated.id);
+    assert.equal(fromInvalidated.lineageId, invalidated.id);
+  });
+
+  test('abandoned and invalidated reviews round-trip through project state parsing', () => {
+    const abandoned = abandonReview(baseReview(), { reason: 'stuck', by: 'ada', now: T_RELEASE });
+    const invalidated = invalidateReview({ ...baseReview(), id: 'r-2' }, { reason: 'wrong base', now: T_RELEASE });
+    const state = {
+      ...initialState('/project', NOW),
+      reviews: [abandoned, invalidated],
+    };
+    const parsed = parseProjectState(JSON.parse(JSON.stringify(state)));
+    assert.equal(parsed.reviews[0].status, 'abandoned');
+    assert.equal(parsed.reviews[0].abandonReason, 'stuck');
+    assert.equal(parsed.reviews[0].abandonedBy, 'ada');
+    assert.equal(parsed.reviews[0].abandonedAt, T_RELEASE);
+    assert.equal(parsed.reviews[0].evidence[parsed.reviews[0].evidence.length - 1].kind, 'abandoned');
+    assert.equal(parsed.reviews[1].status, 'invalidated');
+    assert.equal(parsed.reviews[1].invalidateReason, 'wrong base');
+    assert.equal(parsed.reviews[1].invalidatedAt, T_RELEASE);
+    assert.equal(verifyReviewEvidence(parsed.reviews[0]), true);
+    assert.equal(verifyReviewEvidence(parsed.reviews[1]), true);
+    const shaped = validateReviewShape(JSON.parse(JSON.stringify(abandoned)));
+    assert.equal(shaped.status, 'abandoned');
+    assert.equal(shaped.abandonReason, 'stuck');
   });
 });

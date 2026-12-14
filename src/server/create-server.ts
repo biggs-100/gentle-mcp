@@ -138,7 +138,7 @@ const contextOutputSchema = z.union([
 ]);
 const reviewLensSchema = z.enum(['risk', 'readability', 'reliability', 'resilience']);
 const findingSeveritySchema = z.enum(['blocker', 'warning', 'suggestion']);
-const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
+const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'correcting', 'acknowledged', 'abandoned', 'invalidated']);
 const reviewFindingSchema = z.object({
   lens: reviewLensSchema,
   severity: findingSeveritySchema,
@@ -165,7 +165,7 @@ const frozenFileSchema = z.object({
 });
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
-  kind: z.enum(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']),
+  kind: z.enum(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged', 'abandoned', 'invalidated']),
   at: z.string(),
   prevHash: z.string(),
   hash: z.string(),
@@ -180,6 +180,10 @@ const reviewEvidenceEventSchema = z.object({
   findingsCount: z.number().int().optional(),
   diffSha256: z.string().optional(),
   ackBy: z.string().optional(),
+  abandonBy: z.string().optional(),
+  abandonReason: z.string().optional(),
+  invalidateBy: z.string().optional(),
+  invalidateReason: z.string().optional(),
   addressedCount: z.number().int().optional(),
   riskTier: z.enum(['passive', 'medium', 'high']).optional(),
 });
@@ -206,6 +210,12 @@ const reviewSchema = z.object({
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
   ackBy: z.string().optional(),
+  abandonedAt: z.string().optional(),
+  abandonedBy: z.string().optional(),
+  abandonReason: z.string().optional(),
+  invalidatedAt: z.string().optional(),
+  invalidatedBy: z.string().optional(),
+  invalidateReason: z.string().optional(),
   receipt: z
     .object({
       id: z.string(),
@@ -244,6 +254,12 @@ const reviewSummarySchema = z.object({
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
   ackBy: z.string().optional(),
+  abandonedAt: z.string().optional(),
+  abandonedBy: z.string().optional(),
+  abandonReason: z.string().optional(),
+  invalidatedAt: z.string().optional(),
+  invalidatedBy: z.string().optional(),
+  invalidateReason: z.string().optional(),
 });
 const reviewOutputSchema = z.union([z.object({ ok: z.literal(true), review: reviewSchema }), toolErrorSchema]);
 const reviewStartOutputSchema = z.union([
@@ -759,6 +775,50 @@ export function createServer(
     async ({ projectPath, reviewId, by }) => {
       try {
         return success({ review: reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, by) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_abandon',
+    {
+      description: 'Abandon a stuck review (capturing, verdict_ready or correcting) with a required reason and optional by, releasing it terminally: the captured findings stay as history, but the review can no longer be sealed, corrected or acknowledged, and it never covers a diff. An acknowledged approved review can never be abandoned — its receipt is never touched.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        reason: z.string().min(1),
+        by: z.string().optional(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, reason, by }) => {
+      try {
+        return success({ review: reviews.abandon(resolve(projectPath ?? process.cwd()), reviewId, { reason, by }) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_invalidate',
+    {
+      description: 'Invalidate a pristine review with a required reason and optional by: pristine means still capturing, no findings captured and only the started evidence event, so nothing admitted is destroyed. Once a finding was captured the review is no longer pristine — use review_abandon instead. An acknowledged approved review can never be invalidated — its receipt is never touched.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        reason: z.string().min(1),
+        by: z.string().optional(),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, reason, by }) => {
+      try {
+        return success({ review: reviews.invalidate(resolve(projectPath ?? process.cwd()), reviewId, { reason, by }) });
       } catch (error) {
         return failure(error);
       }

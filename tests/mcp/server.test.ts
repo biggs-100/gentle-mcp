@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -1515,6 +1515,121 @@ describe('review tools over stdio', () => {
       assert.equal(uncovered.parsed?.ok, true, JSON.stringify(uncovered.result));
       assert.equal(uncovered.parsed.coverage.covered, false);
       assert.equal(uncovered.parsed.coverage.reviewId, undefined);
+    });
+  });
+
+  test('review_abandon releases a stuck review: status is abandoned, seal rejects and coverage stays uncovered', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'partial progress',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+
+      const abandoned = await call('review_abandon', { projectPath: project, reviewId, reason: 'reviewer went missing', by: 'operator' });
+      assert.equal(abandoned.parsed?.ok, true, JSON.stringify(abandoned.result));
+      assert.equal(abandoned.parsed.review.status, 'abandoned');
+      assert.equal(abandoned.parsed.review.abandonReason, 'reviewer went missing');
+      assert.equal(abandoned.parsed.review.abandonedBy, 'operator');
+      assert.equal(typeof abandoned.parsed.review.abandonedAt, 'string');
+      assert.equal(abandoned.parsed.review.receipt, undefined);
+      const lastEvent = abandoned.parsed.review.evidence[abandoned.parsed.review.evidence.length - 1];
+      assert.equal(lastEvent.kind, 'abandoned');
+      assert.equal(lastEvent.abandonReason, 'reviewer went missing');
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.result?.isError, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed?.ok, false);
+      assert.match(String(sealed.parsed?.error), /cannot seal a abandoned review/);
+
+      const coverage = await call('review_coverage', { projectPath: project });
+      assert.equal(coverage.parsed?.ok, true, JSON.stringify(coverage.result));
+      assert.equal(coverage.parsed.coverage.covered, false);
+    });
+  });
+
+  test('review_invalidate succeeds on a pristine review and rejects once a finding was captured', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+
+      const invalidated = await call('review_invalidate', { projectPath: project, reviewId, reason: 'started against the wrong base' });
+      assert.equal(invalidated.parsed?.ok, true, JSON.stringify(invalidated.result));
+      assert.equal(invalidated.parsed.review.status, 'invalidated');
+      assert.equal(invalidated.parsed.review.invalidateReason, 'started against the wrong base');
+      assert.equal(typeof invalidated.parsed.review.invalidatedAt, 'string');
+      assert.equal(invalidated.parsed.review.evidence.length, 2);
+      assert.equal(invalidated.parsed.review.evidence[1].kind, 'invalidated');
+
+      const second = await call('review_start', { projectPath: project });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      const secondId = second.parsed.review.id as string;
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId: secondId, lens: 'risk', severity: 'warning', message: 'evidence exists now',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      const rejected = await call('review_invalidate', { projectPath: project, reviewId: secondId, reason: 'pretend nothing happened' });
+      assert.equal(rejected.result?.isError, true, JSON.stringify(rejected.result));
+      assert.equal(rejected.parsed?.ok, false);
+      assert.match(String(rejected.parsed?.error), /pristine/);
+    });
+  });
+
+  test('a new review can supersede an abandoned review and inherits its lineage id', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const first = await call('review_start', { projectPath: project });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      const firstId = first.parsed.review.id as string;
+
+      const abandoned = await call('review_abandon', { projectPath: project, reviewId: firstId, reason: 'stale attempt' });
+      assert.equal(abandoned.parsed?.ok, true, JSON.stringify(abandoned.result));
+      assert.equal(abandoned.parsed.review.status, 'abandoned');
+
+      const second = await call('review_start', { projectPath: project, consent: true, supersedes: firstId });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      assert.equal(second.parsed.review.supersedes, firstId);
+      assert.equal(second.parsed.review.lineageId, firstId, 'the replacement inherits the released lineage');
+    });
+  });
+
+  test('abandon and invalidate refuse an acknowledged approved review and its receipt still covers', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(typeof acked.parsed.review.receipt?.id, 'string');
+
+      const abandon = await call('review_abandon', { projectPath: project, reviewId, reason: 'trying to release it anyway' });
+      assert.equal(abandon.result?.isError, true, JSON.stringify(abandon.result));
+      assert.equal(abandon.parsed?.ok, false);
+      assert.match(String(abandon.parsed?.error), /cannot abandon a acknowledged review/);
+
+      const invalidate = await call('review_invalidate', { projectPath: project, reviewId, reason: 'trying to release it anyway' });
+      assert.equal(invalidate.result?.isError, true, JSON.stringify(invalidate.result));
+      assert.equal(invalidate.parsed?.ok, false);
+      assert.match(String(invalidate.parsed?.error), /pristine/);
+
+      const coverage = await call('review_coverage', { projectPath: project });
+      assert.equal(coverage.parsed?.ok, true, JSON.stringify(coverage.result));
+      assert.equal(coverage.parsed.coverage.covered, true, 'a refused release must not disturb the approved receipt');
+      assert.equal(coverage.parsed.coverage.reviewId, reviewId);
     });
   });
 });

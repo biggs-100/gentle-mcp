@@ -11,6 +11,7 @@ import {
 } from '../domain/review-mode.js';
 import { assessRisk, type RiskAssessment, type RiskTier } from '../domain/risk.js';
 import {
+  abandonReview as abandonReviewInDomain,
   acknowledgeReview as acknowledgeReviewInDomain,
   captureFinding as captureFindingInDomain,
   capturedLenses,
@@ -18,6 +19,7 @@ import {
   receiptIdFor,
   createReview as createReviewInDomain,
   frozenManifestMoved,
+  invalidateReview as invalidateReviewInDomain,
   markFindingAddressed as markFindingAddressedInDomain,
   refuteFinding as refuteFindingInDomain,
   resolveSupersession,
@@ -75,6 +77,12 @@ export interface ReviewSummary {
   updatedAt: string;
   acknowledgedAt?: string;
   ackBy?: string;
+  abandonedAt?: string;
+  abandonedBy?: string;
+  abandonReason?: string;
+  invalidatedAt?: string;
+  invalidatedBy?: string;
+  invalidateReason?: string;
 }
 
 export function summarizeReview(review: Review): ReviewSummary {
@@ -107,6 +115,12 @@ export function summarizeReview(review: Review): ReviewSummary {
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
     ...(review.ackBy !== undefined ? { ackBy: review.ackBy } : {}),
+    ...(review.abandonedAt !== undefined ? { abandonedAt: review.abandonedAt } : {}),
+    ...(review.abandonedBy !== undefined ? { abandonedBy: review.abandonedBy } : {}),
+    ...(review.abandonReason !== undefined ? { abandonReason: review.abandonReason } : {}),
+    ...(review.invalidatedAt !== undefined ? { invalidatedAt: review.invalidatedAt } : {}),
+    ...(review.invalidatedBy !== undefined ? { invalidatedBy: review.invalidatedBy } : {}),
+    ...(review.invalidateReason !== undefined ? { invalidateReason: review.invalidateReason } : {}),
   };
 }
 
@@ -444,6 +458,36 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
         const updated = acknowledgeReviewInDomain(review, { now: now(), by });
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    /**
+     * Release a stuck review (capturing, verdict_ready or correcting) with a
+     * required reason. An acknowledged review — and its approved receipt —
+     * can never be released this way; the domain guard refuses it.
+     */
+    abandon(projectRoot: string, reviewId: string, input: { reason: string; by?: string }): Review {
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = abandonReviewInDomain(review, { reason: input.reason, by: input.by, now: now() });
+        store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    /**
+     * Invalidate a pristine review: still capturing, no findings captured and
+     * only the started evidence event. The lighter release verb — it destroys
+     * nothing admitted, so a reason suffices.
+     */
+    invalidate(projectRoot: string, reviewId: string, input: { reason: string; by?: string }): Review {
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        const updated = invalidateReviewInDomain(review, { reason: input.reason, by: input.by, now: now() });
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
       });

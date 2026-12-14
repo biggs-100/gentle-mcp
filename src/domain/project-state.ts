@@ -52,6 +52,12 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     findings: review.findings.map((finding) => ({ ...finding })),
     evidence: (review.evidence ?? []).map((event) => ({ ...event })),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
+    ...(review.abandonedAt !== undefined ? { abandonedAt: review.abandonedAt } : {}),
+    ...(review.abandonedBy !== undefined ? { abandonedBy: review.abandonedBy } : {}),
+    ...(review.abandonReason !== undefined ? { abandonReason: review.abandonReason } : {}),
+    ...(review.invalidatedAt !== undefined ? { invalidatedAt: review.invalidatedAt } : {}),
+    ...(review.invalidatedBy !== undefined ? { invalidatedBy: review.invalidatedBy } : {}),
+    ...(review.invalidateReason !== undefined ? { invalidateReason: review.invalidateReason } : {}),
     ...(review.risk !== undefined
       ? { risk: { tier: review.risk.tier, reasons: [...review.risk.reasons], requiredLenses: [...review.risk.requiredLenses] } }
       : {}),
@@ -230,9 +236,9 @@ const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience
 const REVIEW_LENS_ORDER = ['risk', 'readability', 'reliability', 'resilience'] as const;
 const RISK_TIERS = new Set(['passive', 'medium', 'high']);
 const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
-const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
+const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'correcting', 'acknowledged', 'abandoned', 'invalidated']);
 const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
-const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']);
+const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged', 'abandoned', 'invalidated']);
 
 function expectedLensesForTier(tier: string): string[] {
   if (tier === 'passive') return [];
@@ -349,6 +355,26 @@ function parseReviews(value: unknown): Review[] {
     if (entry.ackBy !== undefined && (typeof entry.ackBy !== 'string' || entry.ackBy.length > 200)) {
       throw invalid(`${at}.ackBy must be a string of at most 200 characters`);
     }
+    if (entry.abandonedAt !== undefined && typeof entry.abandonedAt !== 'string') throw invalid(`${at}.abandonedAt must be a string`);
+    if (entry.abandonedBy !== undefined && (typeof entry.abandonedBy !== 'string' || entry.abandonedBy.length > 200)) {
+      throw invalid(`${at}.abandonedBy must be a string of at most 200 characters`);
+    }
+    if (
+      entry.abandonReason !== undefined &&
+      (typeof entry.abandonReason !== 'string' || entry.abandonReason.trim().length < 1 || entry.abandonReason.trim().length > 2000)
+    ) {
+      throw invalid(`${at}.abandonReason must be a string of 1..2000 trimmed characters`);
+    }
+    if (entry.invalidatedAt !== undefined && typeof entry.invalidatedAt !== 'string') throw invalid(`${at}.invalidatedAt must be a string`);
+    if (entry.invalidatedBy !== undefined && (typeof entry.invalidatedBy !== 'string' || entry.invalidatedBy.length > 200)) {
+      throw invalid(`${at}.invalidatedBy must be a string of at most 200 characters`);
+    }
+    if (
+      entry.invalidateReason !== undefined &&
+      (typeof entry.invalidateReason !== 'string' || entry.invalidateReason.trim().length < 1 || entry.invalidateReason.trim().length > 2000)
+    ) {
+      throw invalid(`${at}.invalidateReason must be a string of 1..2000 trimmed characters`);
+    }
     if ((entry.status === 'verdict_ready' || entry.status === 'acknowledged') && entry.verdict === undefined) {
       throw invalid(`${at}.verdict is required once a review is sealed`);
     }
@@ -357,6 +383,18 @@ function parseReviews(value: unknown): Review[] {
     }
     if (entry.status === 'acknowledged' && typeof entry.acknowledgedAt !== 'string') {
       throw invalid(`${at}.acknowledgedAt is required once a review is acknowledged`);
+    }
+    if (entry.status === 'abandoned' && typeof entry.abandonedAt !== 'string') {
+      throw invalid(`${at}.abandonedAt is required once a review is abandoned`);
+    }
+    if (entry.status === 'abandoned' && (typeof entry.abandonReason !== 'string' || entry.abandonReason.trim().length === 0)) {
+      throw invalid(`${at}.abandonReason is required once a review is abandoned`);
+    }
+    if (entry.status === 'invalidated' && typeof entry.invalidatedAt !== 'string') {
+      throw invalid(`${at}.invalidatedAt is required once a review is invalidated`);
+    }
+    if (entry.status === 'invalidated' && (typeof entry.invalidateReason !== 'string' || entry.invalidateReason.trim().length === 0)) {
+      throw invalid(`${at}.invalidateReason is required once a review is invalidated`);
     }
     let receipt: Review['receipt'];
     if (entry.receipt !== undefined) {
@@ -540,6 +578,30 @@ function parseReviews(value: unknown): Review[] {
         throw invalid(`${itemAt}.ackBy must be at most 200 characters`);
       }
       if (
+        item.abandonBy !== undefined &&
+        (typeof item.abandonBy !== 'string' || item.abandonBy.trim().length > 200)
+      ) {
+        throw invalid(`${itemAt}.abandonBy must be at most 200 characters`);
+      }
+      if (
+        item.abandonReason !== undefined &&
+        (typeof item.abandonReason !== 'string' || item.abandonReason.trim().length < 1 || item.abandonReason.trim().length > 2000)
+      ) {
+        throw invalid(`${itemAt}.abandonReason must be a string of 1..2000 trimmed characters`);
+      }
+      if (
+        item.invalidateBy !== undefined &&
+        (typeof item.invalidateBy !== 'string' || item.invalidateBy.trim().length > 200)
+      ) {
+        throw invalid(`${itemAt}.invalidateBy must be at most 200 characters`);
+      }
+      if (
+        item.invalidateReason !== undefined &&
+        (typeof item.invalidateReason !== 'string' || item.invalidateReason.trim().length < 1 || item.invalidateReason.trim().length > 2000)
+      ) {
+        throw invalid(`${itemAt}.invalidateReason must be a string of 1..2000 trimmed characters`);
+      }
+      if (
         item.addressedCount !== undefined &&
         (typeof item.addressedCount !== 'number' || !Number.isInteger(item.addressedCount) || item.addressedCount < 0)
       ) {
@@ -564,6 +626,10 @@ function parseReviews(value: unknown): Review[] {
         ...(item.findingsCount !== undefined ? { findingsCount: item.findingsCount as number } : {}),
         ...(item.diffSha256 !== undefined ? { diffSha256: item.diffSha256 as string } : {}),
         ...(item.ackBy !== undefined ? { ackBy: item.ackBy as string } : {}),
+        ...(item.abandonBy !== undefined ? { abandonBy: item.abandonBy as string } : {}),
+        ...(item.abandonReason !== undefined ? { abandonReason: (item.abandonReason as string).trim() } : {}),
+        ...(item.invalidateBy !== undefined ? { invalidateBy: item.invalidateBy as string } : {}),
+        ...(item.invalidateReason !== undefined ? { invalidateReason: (item.invalidateReason as string).trim() } : {}),
         ...(item.addressedCount !== undefined ? { addressedCount: item.addressedCount as number } : {}),
         ...(item.riskTier !== undefined ? { riskTier: item.riskTier as NonNullable<Review['evidence'][number]['riskTier']> } : {}),
         hash: item.hash,
@@ -591,6 +657,12 @@ function parseReviews(value: unknown): Review[] {
       updatedAt: entry.updatedAt,
       ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),
       ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+      ...(entry.abandonedAt !== undefined ? { abandonedAt: entry.abandonedAt as string } : {}),
+      ...(entry.abandonedBy !== undefined ? { abandonedBy: entry.abandonedBy as string } : {}),
+      ...(entry.abandonReason !== undefined ? { abandonReason: (entry.abandonReason as string).trim() } : {}),
+      ...(entry.invalidatedAt !== undefined ? { invalidatedAt: entry.invalidatedAt as string } : {}),
+      ...(entry.invalidatedBy !== undefined ? { invalidatedBy: entry.invalidatedBy as string } : {}),
+      ...(entry.invalidateReason !== undefined ? { invalidateReason: (entry.invalidateReason as string).trim() } : {}),
       ...(receipt !== undefined ? { receipt } : {}),
     };
   });

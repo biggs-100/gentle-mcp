@@ -114,6 +114,11 @@ otherwise `approved`. `review_ack {reviewId, by?}` burns the review's
 authority terminally — only an `approved` verdict can be acknowledged,
 and acknowledging a `changes_requested` review is rejected (it records
 the outcome only; it does not fix code or transition the linked task).
+`review_invalidate {reviewId, reason, by?}` releases a pristine review
+(still capturing, no findings captured) started by mistake, and
+`review_abandon {reviewId, reason, by?}` releases a stuck capturing,
+verdict_ready or correcting review terminally with a required reason.
+Neither touches an approved acknowledged receipt (ADR 0017).
 A `changes_requested` review has one bounded correction round instead
 of a new review (ADR 0011): `review_correction_start {reviewId}` moves
 it to `correcting`, `review_finding_addressed {reviewId, findingIndex,

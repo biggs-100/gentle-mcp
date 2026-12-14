@@ -10,7 +10,7 @@ import type { RiskAssessment, RiskLens, RiskTier } from './risk.js';
 // alternative to a broken test run.
 export type ReviewLens = RiskLens;
 export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
-export type ReviewStatus = 'capturing' | 'verdict_ready' | 'correcting' | 'acknowledged';
+export type ReviewStatus = 'capturing' | 'verdict_ready' | 'correcting' | 'acknowledged' | 'abandoned' | 'invalidated';
 export type ReviewVerdict = 'approved' | 'changes_requested';
 
 export interface ReviewRisk {
@@ -53,7 +53,9 @@ export type ReviewEvidenceKind =
   | 'correction_started'
   | 'finding_addressed'
   | 'correction_validated'
-  | 'acknowledged';
+  | 'acknowledged'
+  | 'abandoned'
+  | 'invalidated';
 
 export interface ReviewEvidenceEvent {
   readonly seq: number;
@@ -72,6 +74,10 @@ export interface ReviewEvidenceEvent {
   readonly findingsCount?: number;
   readonly diffSha256?: string;
   readonly ackBy?: string;
+  readonly abandonBy?: string;
+  readonly abandonReason?: string;
+  readonly invalidateBy?: string;
+  readonly invalidateReason?: string;
   readonly addressedCount?: number;
   readonly riskTier?: RiskTier;
 }
@@ -102,6 +108,12 @@ export interface Review {
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
   readonly ackBy?: string;
+  readonly abandonedAt?: string;
+  readonly abandonedBy?: string;
+  readonly abandonReason?: string;
+  readonly invalidatedAt?: string;
+  readonly invalidatedBy?: string;
+  readonly invalidateReason?: string;
   readonly receipt?: ReviewReceipt;
 }
 
@@ -122,7 +134,14 @@ export interface ReviewCoverage {
 
 export const REVIEW_LENSES: readonly ReviewLens[] = ['risk', 'readability', 'reliability', 'resilience'];
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ['blocker', 'warning', 'suggestion'];
-export const REVIEW_STATUSES: readonly ReviewStatus[] = ['capturing', 'verdict_ready', 'correcting', 'acknowledged'];
+export const REVIEW_STATUSES: readonly ReviewStatus[] = [
+  'capturing',
+  'verdict_ready',
+  'correcting',
+  'acknowledged',
+  'abandoned',
+  'invalidated',
+];
 export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approved', 'changes_requested'];
 export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
   'started',
@@ -133,6 +152,8 @@ export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
   'finding_addressed',
   'correction_validated',
   'acknowledged',
+  'abandoned',
+  'invalidated',
 ];
 export const REVIEW_EVIDENCE_GENESIS = '0'.repeat(64);
 export const RISK_TIERS: readonly RiskTier[] = ['passive', 'medium', 'high'];
@@ -166,6 +187,10 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.findingsCount !== undefined) payload.findingsCount = event.findingsCount;
   if (event.diffSha256 !== undefined) payload.diffSha256 = event.diffSha256;
   if (event.ackBy !== undefined) payload.ackBy = event.ackBy;
+  if (event.abandonBy !== undefined) payload.abandonBy = event.abandonBy;
+  if (event.abandonReason !== undefined) payload.abandonReason = event.abandonReason;
+  if (event.invalidateBy !== undefined) payload.invalidateBy = event.invalidateBy;
+  if (event.invalidateReason !== undefined) payload.invalidateReason = event.invalidateReason;
   if (event.addressedCount !== undefined) payload.addressedCount = event.addressedCount;
   if (event.riskTier !== undefined) payload.riskTier = event.riskTier;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
@@ -197,6 +222,10 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.findingsCount !== undefined ? { findingsCount: draft.findingsCount } : {}),
     ...(draft.diffSha256 !== undefined ? { diffSha256: draft.diffSha256 } : {}),
     ...(draft.ackBy !== undefined ? { ackBy: draft.ackBy } : {}),
+    ...(draft.abandonBy !== undefined ? { abandonBy: draft.abandonBy } : {}),
+    ...(draft.abandonReason !== undefined ? { abandonReason: draft.abandonReason } : {}),
+    ...(draft.invalidateBy !== undefined ? { invalidateBy: draft.invalidateBy } : {}),
+    ...(draft.invalidateReason !== undefined ? { invalidateReason: draft.invalidateReason } : {}),
     ...(draft.addressedCount !== undefined ? { addressedCount: draft.addressedCount } : {}),
     ...(draft.riskTier !== undefined ? { riskTier: draft.riskTier } : {}),
   };
@@ -225,7 +254,15 @@ function appendEvidenceEvent(
 export function verifyReviewEvidence(review: Review): boolean {
   const evidence = review.evidence ?? [];
   if (!Array.isArray(evidence) || evidence.length === 0) {
-    return review.status !== 'correcting' && review.risk === undefined;
+    // A released review always carries its terminal event (`abandonReview` and
+    // `invalidateReview` rebuild a legacy chain before appending), so an empty
+    // chain beside a released status is broken, never legacy.
+    return (
+      review.status !== 'correcting' &&
+      review.status !== 'abandoned' &&
+      review.status !== 'invalidated' &&
+      review.risk === undefined
+    );
   }
   for (let index = 0; index < evidence.length; index += 1) {
     const event = evidence[index];
@@ -282,6 +319,16 @@ export function verifyReviewEvidence(review: Review): boolean {
   let acknowledgedEvent: ReviewEvidenceEvent | undefined;
   if (cursor < evidence.length && evidence[cursor].kind === 'acknowledged') {
     acknowledgedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  let abandonedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'abandoned') {
+    abandonedEvent = evidence[cursor];
+    cursor += 1;
+  }
+  let invalidatedEvent: ReviewEvidenceEvent | undefined;
+  if (cursor < evidence.length && evidence[cursor].kind === 'invalidated') {
+    invalidatedEvent = evidence[cursor];
     cursor += 1;
   }
   if (cursor !== evidence.length) return false;
@@ -359,7 +406,7 @@ export function verifyReviewEvidence(review: Review): boolean {
   }
 
   if (correctionValidatedEvent) {
-    if (review.status !== 'verdict_ready' && review.status !== 'acknowledged') return false;
+    if (review.status !== 'verdict_ready' && review.status !== 'acknowledged' && review.status !== 'abandoned') return false;
     if (correctionValidatedEvent.verdict !== review.verdict) return false;
     if (correctionValidatedEvent.findingsCount !== findings.length) return false;
     if (correctionValidatedEvent.diffSha256 !== review.diffSha256) return false;
@@ -369,7 +416,15 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (correctionValidatedEvent.addressedCount !== addressedBlockers) return false;
   }
   if (review.status === 'correcting' && (!correctionStartedEvent || correctionValidatedEvent)) return false;
-  if (correctionStartedEvent && !correctionValidatedEvent && review.status !== 'correcting') return false;
+  // A review abandoned mid-correction keeps its correction_started event with
+  // no correction_validated after it; abandoning is the exit it left by.
+  if (
+    correctionStartedEvent &&
+    !correctionValidatedEvent &&
+    review.status !== 'correcting' &&
+    review.status !== 'abandoned'
+  )
+    return false;
   if (acknowledgedEvent && correctionStartedEvent && !correctionValidatedEvent) return false;
 
   if (acknowledgedEvent) {
@@ -380,6 +435,31 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (acknowledgedEvent.at !== review.acknowledgedAt) return false;
   }
   if (review.status === 'acknowledged' && !acknowledgedEvent) return false;
+
+  // The release events cross-check exactly like the acknowledged event: the
+  // stored release fields must match the terminal event, a released status
+  // without its event must not verify, and at most one terminal event may
+  // close a chain.
+  if (abandonedEvent) {
+    if (review.status !== 'abandoned') return false;
+    if (acknowledgedEvent || invalidatedEvent) return false;
+    if (abandonedEvent.abandonBy !== review.abandonedBy) return false;
+    if (abandonedEvent.abandonReason !== review.abandonReason) return false;
+    if (abandonedEvent.at !== review.abandonedAt) return false;
+  }
+  if (review.status === 'abandoned' && !abandonedEvent) return false;
+  if (invalidatedEvent) {
+    if (review.status !== 'invalidated') return false;
+    if (acknowledgedEvent || abandonedEvent) return false;
+    // Invalidation destroys nothing admitted: a genuine invalidated chain is
+    // only the started event plus the terminal one, with no findings, seal or
+    // correction round before it.
+    if (sealedEvent || correctionStartedEvent || findingEvents.length > 0) return false;
+    if (invalidatedEvent.invalidateBy !== review.invalidatedBy) return false;
+    if (invalidatedEvent.invalidateReason !== review.invalidateReason) return false;
+    if (invalidatedEvent.at !== review.invalidatedAt) return false;
+  }
+  if (review.status === 'invalidated' && !invalidatedEvent) return false;
   return true;
 }
 
@@ -654,6 +734,9 @@ export interface Supersession {
  * review must exist and must not have been acknowledged (acknowledgement is
  * terminal), and the replacement inherits the superseded review's lineage id
  * (its own id when it is a root), so the whole correction chain keeps one id.
+ * A released (abandoned or invalidated) predecessor may be superseded: it can
+ * never cover a diff (coverage counts only acknowledged approved reviews), so
+ * letting its replacement inherit the lineage keeps the chain honest.
  * This is metadata only: it is not part of the evidence chain (ADR 0014).
  */
 export function resolveSupersession(reviews: readonly Review[], supersededId: string): Supersession {
@@ -1183,6 +1266,106 @@ export function acknowledgeReview(review: Review, input: { now: string; by?: str
   };
 }
 
+/**
+ * Shared release-input normalization for abandon/invalidate: the reason is
+ * always required (trimmed, 1..2000 characters) because a release without a
+ * stated cause is indistinguishable from a lost review; `by` is optional and
+ * a whitespace-only value normalizes to absent, mirroring how an omitted
+ * `by` behaves on acknowledgement.
+ */
+function normalizeReleaseInput(
+  verb: 'abandon' | 'invalidate',
+  input: { reason: string; by?: string },
+): { reason: string; by?: string } {
+  if (typeof input.reason !== 'string' || input.reason.trim().length === 0 || input.reason.trim().length > 2000) {
+    throw new Error(`invalid review ${verb}: reason must be 1..2000 trimmed characters`);
+  }
+  let by: string | undefined;
+  if (input.by !== undefined) {
+    if (typeof input.by !== 'string') {
+      throw new Error(`invalid review ${verb}: by must be at most 200 characters`);
+    }
+    const trimmed = input.by.trim();
+    if (trimmed.length > 200) {
+      throw new Error(`invalid review ${verb}: by must be at most 200 characters`);
+    }
+    by = trimmed.length > 0 ? trimmed : undefined;
+  }
+  return { reason: input.reason.trim(), by };
+}
+
+/**
+ * Release a stuck review without touching any approved receipt: abandoning
+ * is allowed from capturing, verdict_ready and correcting — the states a
+ * review can be stranded in — and is refused from every terminal status, so
+ * an acknowledged review (and its receipt) can never be released after the
+ * fact. Captured findings stay in place as history; only the status and the
+ * terminal evidence event change, and neither a verdict nor a receipt is
+ * ever set here. `invalidateReview` is the lighter verb for the pristine
+ * case where nothing was admitted yet.
+ */
+export function abandonReview(review: Review, input: { reason: string; by?: string; now: string }): Review {
+  if (review.status !== 'capturing' && review.status !== 'verdict_ready' && review.status !== 'correcting') {
+    throw new Error(`cannot abandon a ${review.status} review`);
+  }
+  const { reason, by } = normalizeReleaseInput('abandon', input);
+  const evidence = evidenceForTransition(review);
+  const event = appendEvidenceEvent(evidence, {
+    kind: 'abandoned',
+    at: input.now,
+    abandonReason: reason,
+    ...(by !== undefined ? { abandonBy: by } : {}),
+  });
+  return {
+    ...cloneReview(review),
+    status: 'abandoned',
+    abandonedAt: input.now,
+    abandonReason: reason,
+    ...(by !== undefined ? { abandonedBy: by } : {}),
+    evidence: [...evidence, event],
+    updatedAt: input.now,
+  };
+}
+
+/**
+ * Invalidate a review that never got going. Pristine — the only state this
+ * lite model admits here — means still capturing, zero captured findings and
+ * an evidence chain holding only the started event (an empty legacy chain
+ * counts, because the transition rebuilds it to exactly that before
+ * appending). Anything else refuses with a `pristine` message: once findings
+ * were captured, abandoning is the honest verb, because invalidation must
+ * never pretend admitted evidence does not exist.
+ */
+export function invalidateReview(review: Review, input: { reason: string; by?: string; now: string }): Review {
+  const evidence = review.evidence ?? [];
+  const pristine =
+    review.status === 'capturing' &&
+    review.findings.length === 0 &&
+    (evidence.length === 0 || (evidence.length === 1 && evidence[0].kind === 'started'));
+  if (!pristine) {
+    throw new Error(
+      'cannot invalidate a non-pristine review: invalidate requires a pristine capturing review with no findings captured',
+    );
+  }
+  const { reason, by } = normalizeReleaseInput('invalidate', input);
+  const chain = evidenceForTransition(review);
+  const event = appendEvidenceEvent(chain, {
+    kind: 'invalidated',
+    at: input.now,
+    invalidateReason: reason,
+    ...(by !== undefined ? { invalidateBy: by } : {}),
+  });
+  return {
+    ...cloneReview(review),
+    status: 'invalidated',
+    invalidatedAt: input.now,
+    invalidateReason: reason,
+    ...(by !== undefined ? { invalidatedBy: by } : {}),
+    evidence: [...chain, event],
+    updatedAt: input.now,
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1269,10 +1452,19 @@ function validateEvidenceEvents(
     if (entry.riskTier !== undefined && (typeof entry.riskTier !== 'string' || !RISK_TIERS.includes(entry.riskTier as RiskTier))) {
       throw fail(`${at}.riskTier is invalid`);
     }
-    for (const field of ['attestedBy', 'ackBy'] as const) {
+    for (const field of ['attestedBy', 'ackBy', 'abandonBy', 'invalidateBy'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
         throw fail(`${at}.${field} must be at most 200 characters`);
+      }
+    }
+    for (const field of ['abandonReason', 'invalidateReason'] as const) {
+      const fieldValue = entry[field];
+      if (
+        fieldValue !== undefined &&
+        (typeof fieldValue !== 'string' || fieldValue.trim().length < 1 || fieldValue.trim().length > 2000)
+      ) {
+        throw fail(`${at}.${field} must be a string of 1..2000 trimmed characters`);
       }
     }
     return {
@@ -1291,6 +1483,10 @@ function validateEvidenceEvents(
       ...(entry.findingsCount !== undefined ? { findingsCount: entry.findingsCount as number } : {}),
       ...(entry.diffSha256 !== undefined ? { diffSha256: entry.diffSha256 as string } : {}),
       ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+      ...(entry.abandonBy !== undefined ? { abandonBy: entry.abandonBy as string } : {}),
+      ...(entry.abandonReason !== undefined ? { abandonReason: (entry.abandonReason as string).trim() } : {}),
+      ...(entry.invalidateBy !== undefined ? { invalidateBy: entry.invalidateBy as string } : {}),
+      ...(entry.invalidateReason !== undefined ? { invalidateReason: (entry.invalidateReason as string).trim() } : {}),
       ...(entry.addressedCount !== undefined ? { addressedCount: entry.addressedCount as number } : {}),
       ...(entry.riskTier !== undefined ? { riskTier: entry.riskTier as RiskTier } : {}),
       hash: entry.hash,
@@ -1393,6 +1589,28 @@ export function validateReviewShape(value: unknown): Review {
   if (value.ackBy !== undefined && (typeof value.ackBy !== 'string' || value.ackBy.length > 200)) {
     throw fail('ackBy must be a string of at most 200 characters');
   }
+  if (value.abandonedAt !== undefined && typeof value.abandonedAt !== 'string') throw fail('abandonedAt must be a string');
+  if (value.abandonedBy !== undefined && (typeof value.abandonedBy !== 'string' || value.abandonedBy.length > 200)) {
+    throw fail('abandonedBy must be a string of at most 200 characters');
+  }
+  if (
+    value.abandonReason !== undefined &&
+    (typeof value.abandonReason !== 'string' || value.abandonReason.trim().length < 1 || value.abandonReason.trim().length > 2000)
+  ) {
+    throw fail('abandonReason must be a string of 1..2000 trimmed characters');
+  }
+  if (value.invalidatedAt !== undefined && typeof value.invalidatedAt !== 'string') throw fail('invalidatedAt must be a string');
+  if (value.invalidatedBy !== undefined && (typeof value.invalidatedBy !== 'string' || value.invalidatedBy.length > 200)) {
+    throw fail('invalidatedBy must be a string of at most 200 characters');
+  }
+  if (
+    value.invalidateReason !== undefined &&
+    (typeof value.invalidateReason !== 'string' ||
+      value.invalidateReason.trim().length < 1 ||
+      value.invalidateReason.trim().length > 2000)
+  ) {
+    throw fail('invalidateReason must be a string of 1..2000 trimmed characters');
+  }
   if (!Array.isArray(value.findings)) throw fail('findings must be an array');
   const findings = value.findings.map((entry, index) => {
     if (!isRecord(entry)) throw fail(`findings[${index}] must be an object`);
@@ -1430,6 +1648,18 @@ export function validateReviewShape(value: unknown): Review {
   if (status === 'acknowledged' && typeof value.acknowledgedAt !== 'string') {
     throw fail('acknowledgedAt is required once a review is acknowledged');
   }
+  if (status === 'abandoned' && typeof value.abandonedAt !== 'string') {
+    throw fail('abandonedAt is required once a review is abandoned');
+  }
+  if (status === 'abandoned' && (typeof value.abandonReason !== 'string' || value.abandonReason.trim().length === 0)) {
+    throw fail('abandonReason is required once a review is abandoned');
+  }
+  if (status === 'invalidated' && typeof value.invalidatedAt !== 'string') {
+    throw fail('invalidatedAt is required once a review is invalidated');
+  }
+  if (status === 'invalidated' && (typeof value.invalidateReason !== 'string' || value.invalidateReason.trim().length === 0)) {
+    throw fail('invalidateReason is required once a review is invalidated');
+  }
   const receipt = validateReceipt(value.receipt, fail);
   if (receipt !== undefined && status !== 'acknowledged') {
     throw fail('receipt is only valid on an acknowledged review');
@@ -1452,6 +1682,12 @@ export function validateReviewShape(value: unknown): Review {
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),
     ...(value.ackBy !== undefined ? { ackBy: value.ackBy as string } : {}),
+    ...(value.abandonedAt !== undefined ? { abandonedAt: value.abandonedAt as string } : {}),
+    ...(value.abandonedBy !== undefined ? { abandonedBy: value.abandonedBy as string } : {}),
+    ...(value.abandonReason !== undefined ? { abandonReason: (value.abandonReason as string).trim() } : {}),
+    ...(value.invalidatedAt !== undefined ? { invalidatedAt: value.invalidatedAt as string } : {}),
+    ...(value.invalidatedBy !== undefined ? { invalidatedBy: value.invalidatedBy as string } : {}),
+    ...(value.invalidateReason !== undefined ? { invalidateReason: (value.invalidateReason as string).trim() } : {}),
     ...(receipt !== undefined ? { receipt } : {}),
   };
 }
