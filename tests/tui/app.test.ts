@@ -339,6 +339,23 @@ describe('Status screen', () => {
     assert.ok(frame.includes('Initialized: no'), `status must say the project is not initialized; frame:\n${frame}`);
   });
 
+  test('a throwing runStatus shows the error with the retry hint, and r retries', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runStatus: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('invalid state file');
+        return INITIALIZED_SUMMARY;
+      },
+    });
+    await openStatus(stdin, waitFor);
+    const frame = await waitFor((current) => current.includes('invalid state file'));
+    assert.ok(frame.includes('press r to retry'), `the error must hint that r retries; frame:\n${frame}`);
+    stdin.write('r');
+    await waitFor((current) => current.includes('Initialized: yes'));
+    assert.equal(calls, 2, 'r must retry after an error');
+  });
+
   test('Esc returns to the menu', async () => {
     const { stdin, waitFor } = await renderApp({ runStatus: () => INITIALIZED_SUMMARY });
     await openStatus(stdin, waitFor);
