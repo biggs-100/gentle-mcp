@@ -8,7 +8,7 @@ R1 · "Let the agent select review lenses at start and freeze the selection with
 ## Done when
 
 ## Steps
-- [ ] T1 · Let the agent select review lenses at start and freeze the selection with its reason   R1
+- [x] T1 · Let the agent select review lenses at start and freeze the selection with its reason   R1 · tree:335280c8302a89bc2f1a3f9f278a437bd7db24ec
 
 ## History
 L1 · "Let the agent select review lenses at start and freeze the selection with its reason"
