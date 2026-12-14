@@ -8,7 +8,7 @@ R1 · "Require review consent to name the exact candidate instead of a bare bool
 ## Done when
 
 ## Steps
-- [ ] T1 · Require review consent to name the exact candidate instead of a bare boolean   R1
+- [x] T1 · Require review consent to name the exact candidate instead of a bare boolean   R1 · tree:f4847389dc0d37b0d44285006a4c4c6fbe016df1
 
 ## History
 L1 · "Require review consent to name the exact candidate instead of a bare boolean"
