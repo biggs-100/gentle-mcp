@@ -8,7 +8,7 @@ R1 · "Add review abandon and invalidate recovery so stuck reviews can be releas
 ## Done when
 
 ## Steps
-- [ ] T1 · Add review abandon and invalidate recovery so stuck reviews can be released without touching approved receipts   R1
+- [x] T1 · Add review abandon and invalidate recovery so stuck reviews can be released without touching approved receipts   R1 · tree:e90972774af9c6d6408aab5186e18ecfdf3d3b1f
 
 ## History
 L1 · "Add review abandon and invalidate recovery so stuck reviews can be released without touching approved receipts"
