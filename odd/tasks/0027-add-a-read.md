@@ -8,7 +8,7 @@ R1 · "Add a read-only context screen to the TUI"
 ## Done when
 
 ## Steps
-- [ ] T1 · Add a read-only context screen to the TUI   R1
+- [x] T1 · Add a read-only context screen to the TUI   R1 · tree:eee6ed2690e7dcb0c4378a1682f230db0b5ddcb7
 
 ## History
 L1 · "Add a read-only context screen to the TUI"
