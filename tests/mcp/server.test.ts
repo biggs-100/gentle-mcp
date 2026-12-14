@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -628,8 +628,13 @@ describe('workflow task tools over stdio', () => {
 // and returns the raw responses, so protocol errors stay visible.
 async function runGenericSession(
   requests: Array<{ method: string; params: unknown }>,
+  env?: Record<string, string>,
 ): Promise<{ initialize: RpcResponse; responses: RpcResponse[] }> {
-  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: env === undefined ? process.env : { ...process.env, ...env },
+  });
   try {
     const pending = new Map<number, (msg: RpcResponse) => void>();
     let buffer = '';
@@ -1663,6 +1668,118 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     assert.equal(context.openReviewsTotal, 12);
     assert.equal(context.openReviewsTruncated, true);
     assert.ok(String(text).includes('open reviews (12):'), `text: ${text}`);
+  });
+});
+
+describe('review_mode tool over stdio', () => {
+  function tempHome(): string {
+    const home = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-home-')), 'home');
+    mkdirSync(home, { recursive: true });
+    return home;
+  }
+
+  function writeCloneState(project: string, reviewMode: string): void {
+    mkdirSync(join(project, '.gentle-mcp'), { recursive: true });
+    writeFileSync(
+      join(project, '.gentle-mcp', 'state.json'),
+      `${JSON.stringify({
+        schemaVersion: 1,
+        project: { rootPath: project, name: 'project' },
+        createdAt: '2026-01-01T00:00:00.000Z',
+        setups: {},
+        tasks: [],
+        reviews: [],
+        reviewMode,
+      }, null, 2)}\n`,
+    );
+  }
+
+  test('tools/list names review_mode as read-only CLI-only status; default is on by default and creates no state', async () => {
+    const project = tempProject();
+    const home = tempHome();
+    const { responses } = await runGenericSession([
+      { method: 'tools/list', params: {} },
+      { method: 'tools/call', params: { name: 'review_mode', arguments: { projectPath: project } } },
+    ], { GENTLE_MCP_HOME: home });
+    const tool = (responses[0].result?.tools ?? []).find((candidate: any) => candidate.name === 'review_mode');
+    assert.ok(tool, `tools/list must include review_mode: ${JSON.stringify(responses[0].result)}`);
+    assert.equal(tool.annotations?.readOnlyHint, true);
+    assert.match(String(tool.description), /CLI-only/, 'review_mode description must state writes are CLI-only');
+    const parsed = parsedTool(responses[1]);
+    assert.equal(parsed?.ok, true, JSON.stringify(responses[1].result));
+    assert.deepEqual(parsed.mode, { effective: 'on', source: 'default', global: 'unset', clone: 'unset' });
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'review_mode status must be read-only');
+    assert.equal(existsSync(join(home, '.gentle-mcp')), false, 'review_mode status must not create the global store');
+  });
+
+  test('a temp clone state with reviewMode off reports off and review_start rejects with disabled naming the CLI reversal', async () => {
+    // Not a git project on purpose: the disabled check runs before capture,
+    // so the rejection must be the disabled error, never a git error, and
+    // nothing may be written.
+    const project = tempProject();
+    const home = tempHome();
+    writeCloneState(project, 'off');
+    const { responses } = await runGenericSession([
+      { method: 'tools/call', params: { name: 'review_mode', arguments: { projectPath: project } } },
+      { method: 'tools/call', params: { name: 'review_start', arguments: { projectPath: project } } },
+    ], { GENTLE_MCP_HOME: home });
+    const [modeRes, startRes] = responses;
+    const parsedMode = parsedTool(modeRes);
+    assert.equal(parsedMode?.ok, true, JSON.stringify(modeRes.result));
+    assert.deepEqual(parsedMode.mode, { effective: 'off', source: 'clone', global: 'unset', clone: 'off' });
+    assert.equal(startRes.result?.isError, true, JSON.stringify(startRes.result));
+    assert.equal(parsedTool(startRes)?.ok, false);
+    assert.match(String(parsedTool(startRes)?.error), /disabled/);
+    assert.match(String(parsedTool(startRes)?.error), /gentle-mcp review-mode enable/);
+    const state = JSON.parse(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8'));
+    assert.deepEqual(state.reviews, [], 'a disabled review_start must write nothing');
+    assert.equal(state.reviewMode, 'off');
+  });
+
+  test('review_coverage reports disabled:true when the clone mode is off', async () => {
+    const project = await tempGitProject();
+    const home = tempHome();
+    writeCloneState(project, 'off');
+    writeFileSync(join(project, 'app.txt'), 'v2\n');
+    const { responses } = await runGenericSession([
+      { method: 'tools/call', params: { name: 'review_coverage', arguments: { projectPath: project } } },
+    ], { GENTLE_MCP_HOME: home });
+    const parsed = parsedTool(responses[0]);
+    assert.equal(parsed?.ok, true, JSON.stringify(responses[0].result));
+    assert.equal(parsed.coverage.covered, false);
+    assert.equal(parsed.coverage.disabled, true);
+    assert.match(String(parsed.coverage.diffSha256), /^[0-9a-f]{64}$/);
+    assert.equal(responses[0].result?.structuredContent?.coverage?.disabled, true);
+  });
+
+  test('a global store injected via deps pointing at a temp dir drives mode, and a corrupt global file fails closed', async () => {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const { JsonReviewModeStore } = (await import('../../dist/adapters/json-review-mode-store.js')) as any;
+    const project = tempProject();
+    const dir = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-global-mode-')), 'store');
+    const globalStore = new JsonReviewModeStore(dir);
+    assert.equal(globalStore.load(), undefined, 'a missing global review-mode file is unset');
+    const reviews = createReviewService(new JsonStateStore(), { globalModeStore: globalStore });
+    assert.deepEqual(reviews.mode(project), { effective: 'on', source: 'default', global: 'unset', clone: 'unset' });
+
+    assert.deepEqual(reviews.setMode(project, 'global', 'off'), {
+      effective: 'off',
+      source: 'global',
+      global: 'off',
+      clone: 'unset',
+    });
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'review-mode.json'), 'utf8')), { schemaVersion: 1, mode: 'off' });
+
+    writeFileSync(join(dir, 'review-mode.json'), '{broken json');
+    assert.equal(globalStore.load(), 'off', 'a corrupt global file must fail closed to off');
+    assert.deepEqual(reviews.mode(project), { effective: 'off', source: 'global', global: 'off', clone: 'unset' });
+
+    // Writing again through the store repairs the file; an invalid mode value fails closed too.
+    assert.equal(reviews.setMode(project, 'global', 'on').effective, 'on');
+    writeFileSync(join(dir, 'review-mode.json'), `${JSON.stringify({ schemaVersion: 1, mode: 'banana' })}\n`);
+    assert.equal(reviews.mode(project).effective, 'off');
+    assert.equal(reviews.mode(project).source, 'global');
   });
 });
 

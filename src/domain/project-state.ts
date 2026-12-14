@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 
+import type { ReviewModePreference } from './review-mode.js';
 import type { Review } from './review.js';
 import type { Task } from './task.js';
 
@@ -35,6 +36,8 @@ export interface ProjectState {
   readonly setups: { readonly claude?: HostSetupRecord; readonly opencode?: HostSetupRecord };
   readonly tasks: readonly Task[];
   readonly reviews: readonly Review[];
+  /** Clone-scoped review mode preference (ADR 0016); absent means unset. */
+  readonly reviewMode?: ReviewModePreference;
 }
 
 function cloneTasks(tasks: readonly Task[]): Task[] {
@@ -143,6 +146,19 @@ export function withReviews(state: ProjectState, reviews: readonly Review[]): Pr
     setups: { ...state.setups },
     tasks: cloneTasks(state.tasks),
     reviews: cloneReviews(reviews),
+  };
+}
+
+/** Clone the state with the clone review-mode preference set, or removed when undefined. */
+export function withReviewMode(state: ProjectState, preference: ReviewModePreference | undefined): ProjectState {
+  const { reviewMode: _reviewMode, ...rest } = state;
+  return {
+    ...rest,
+    ...(preference !== undefined ? { reviewMode: preference } : {}),
+    project: { ...state.project },
+    setups: { ...state.setups },
+    tasks: cloneTasks(state.tasks),
+    reviews: cloneReviews(state.reviews),
   };
 }
 
@@ -663,6 +679,18 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
   };
 }
 
+/**
+ * Coerce a stored reviewMode value. The narrow rule is duplicated from
+ * `coerceReviewModePreference` in review-mode.ts, exactly like the review
+ * parsing above: this module is executed directly as TypeScript by the
+ * src-level tests, where a runtime sibling import of `./review-mode.js`
+ * cannot resolve, and the tests pin both sides so they cannot drift apart.
+ * A present but invalid value fails closed to `off` and never throws.
+ */
+function parseReviewModePreference(value: unknown): ReviewModePreference {
+  return value === 'on' || value === 'off' ? value : 'off';
+}
+
 /** Validate an untrusted parsed value into a ProjectState, or throw. Never repairs silently. */
 export function parseProjectState(value: unknown): ProjectState {
   if (!isRecord(value)) throw invalid('state must be an object');
@@ -682,5 +710,6 @@ export function parseProjectState(value: unknown): ProjectState {
     setups,
     tasks: parseTasks(value.tasks),
     reviews: parseReviews(value.reviews),
+    ...(value.reviewMode !== undefined ? { reviewMode: parseReviewModePreference(value.reviewMode) } : {}),
   };
 }

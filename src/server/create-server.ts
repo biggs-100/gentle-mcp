@@ -276,6 +276,19 @@ const reviewCoverageOutputSchema = z.union([
       receiptId: z.string().optional(),
       lineageId: z.string().optional(),
       diffSha256: z.string(),
+      disabled: z.literal(true).optional(),
+    }),
+  }),
+  toolErrorSchema,
+]);
+const reviewModeOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    mode: z.object({
+      effective: z.enum(['on', 'off']),
+      source: z.enum(['default', 'global', 'clone']),
+      global: z.enum(['on', 'off', 'unset']),
+      clone: z.enum(['on', 'off', 'unset']),
     }),
   }),
   toolErrorSchema,
@@ -554,6 +567,25 @@ export function createServer(
     async ({ projectPath, baseRef }) => {
       try {
         return success({ coverage: await reviews.coverage(resolve(projectPath ?? process.cwd()), { baseRef }) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_mode',
+    {
+      description: 'Report the user-owned receipt-driven review mode for a project: the effective on/off, which scope decided it (default/global/clone), and each scope value (on/off/unset). Any off wins and failures fail closed. Read-only status only: writes (enable/disable) are CLI-only via `gentle-mcp review-mode enable|disable --scope global|clone`; this tool never changes the mode.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+      }),
+      outputSchema: reviewModeOutputSchema,
+    },
+    async ({ projectPath }) => {
+      try {
+        return success({ mode: reviews.mode(resolve(projectPath ?? process.cwd())) });
       } catch (error) {
         return failure(error);
       }

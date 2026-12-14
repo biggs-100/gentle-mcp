@@ -27,8 +27,12 @@ function sandbox() {
   return { base, project };
 }
 
-function runCli(args: string[]) {
-  const res = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', timeout: 60_000 });
+function runCli(args: string[], env?: Record<string, string>) {
+  const res = spawnSync(process.execPath, [CLI, ...args], {
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: env === undefined ? process.env : { ...process.env, ...env },
+  });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
 }
 
@@ -1631,6 +1635,151 @@ describe('CLI gate command', () => {
     const edited = runCli(['gate', '--project', project, '--base', first]);
     assert.equal(edited.status, 1, edited.stderr);
     assert.match(edited.stdout, /not covered/);
+  });
+});
+
+describe('CLI review-mode command', () => {
+  const git = (cwd: string, ...args: string[]) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return String(res.stdout ?? '').trim();
+  };
+
+  function sandboxWithHome() {
+    const { base, project } = sandbox();
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    return { base, project, home, env: { GENTLE_MCP_HOME: home } };
+  }
+
+  function tempGitProjectWithHome() {
+    const fixture = sandboxWithHome();
+    git(fixture.project, 'init', '-q');
+    git(fixture.project, 'config', 'user.email', 'test@gentle-mcp.local');
+    git(fixture.project, 'config', 'user.name', 'gentle-mcp test');
+    git(fixture.project, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(fixture.project, 'app.txt'), 'v1\n');
+    git(fixture.project, 'add', '.');
+    git(fixture.project, 'commit', '-q', '-m', 'initial');
+    writeFileSync(join(fixture.project, 'app.txt'), 'v2\n');
+    return fixture;
+  }
+
+  test('review-mode status defaults to on decided by default, in human and --json shapes', () => {
+    const { project, env } = sandboxWithHome();
+    const human = runCli(['review-mode', 'status', '--project', project], env);
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /receipt-driven development: on \(decided by default\)/);
+    assert.match(human.stdout, /^global: unset$/m);
+    assert.match(human.stdout, /^clone: unset$/m);
+
+    const json = runCli(['review-mode', 'status', '--project', project, '--json'], env);
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout), {
+      effective: 'on',
+      source: 'default',
+      global: 'unset',
+      clone: 'unset',
+    });
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'status must not create clone state');
+  });
+
+  test('review-mode disable/enable for clone records reviewMode in project state and prints the resulting status', () => {
+    const { project, env } = sandboxWithHome();
+    const disabled = runCli(['review-mode', 'disable', '--project', project], env);
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.match(disabled.stdout, /receipt-driven development: off \(decided by clone\)/);
+    assert.match(disabled.stdout, /^global: unset$/m);
+    assert.match(disabled.stdout, /^clone: off$/m);
+    assert.equal(JSON.parse(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8')).reviewMode, 'off');
+
+    const jsonOff = runCli(['review-mode', 'status', '--project', project, '--json'], env);
+    assert.equal(jsonOff.status, 0, jsonOff.stderr);
+    assert.deepEqual(JSON.parse(jsonOff.stdout), {
+      effective: 'off',
+      source: 'clone',
+      global: 'unset',
+      clone: 'off',
+    });
+
+    const enabled = runCli(['review-mode', 'enable', '--project', project, '--json'], env);
+    assert.equal(enabled.status, 0, enabled.stderr);
+    assert.deepEqual(JSON.parse(enabled.stdout), {
+      effective: 'on',
+      source: 'clone',
+      global: 'unset',
+      clone: 'on',
+    });
+    assert.equal(JSON.parse(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8')).reviewMode, 'on');
+  });
+
+  test('review-mode --scope global writes the home store, and any off wins over the other scope being on', () => {
+    const { project, home, env } = sandboxWithHome();
+    // Clone on first, so global off below must beat a clone on.
+    assert.equal(runCli(['review-mode', 'enable', '--project', project], env).status, 0);
+
+    const globalOff = runCli(['review-mode', 'disable', '--scope', 'global', '--project', project, '--json'], env);
+    assert.equal(globalOff.status, 0, globalOff.stderr);
+    assert.deepEqual(JSON.parse(globalOff.stdout), {
+      effective: 'off',
+      source: 'global',
+      global: 'off',
+      clone: 'on',
+    });
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(home, '.gentle-mcp', 'review-mode.json'), 'utf8')),
+      { schemaVersion: 1, mode: 'off' },
+      'the global preference must land under GENTLE_MCP_HOME/.gentle-mcp/review-mode.json',
+    );
+
+    const statusJson = runCli(['review-mode', 'status', '--project', project, '--json'], env);
+    assert.equal(statusJson.status, 0, statusJson.stderr);
+    assert.equal(JSON.parse(statusJson.stdout).effective, 'off');
+
+    const globalOn = runCli(['review-mode', 'enable', '--scope', 'global', '--project', project], env);
+    assert.equal(globalOn.status, 0, globalOn.stderr);
+    assert.match(globalOn.stdout, /receipt-driven development: on \(decided by clone\)/);
+    assert.match(globalOn.stdout, /^global: on$/m);
+    assert.match(globalOn.stdout, /^clone: on$/m);
+  });
+
+  test('gate exits 0 printing disabled/unmanaged when clone mode is off, in human and --json shapes', () => {
+    const { project, env } = tempGitProjectWithHome();
+    assert.equal(runCli(['review-mode', 'disable', '--project', project], env).status, 0);
+
+    const human = runCli(['gate', '--project', project], env);
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /disabled\/unmanaged/);
+    assert.doesNotMatch(human.stdout, /not covered/);
+
+    const json = runCli(['gate', '--project', project, '--json'], env);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.covered, false);
+    assert.equal(parsed.disabled, true);
+    assert.match(String(parsed.diffSha256), /^[0-9a-f]{64}$/);
+
+    // Re-enabling restores the ordinary gate: no approved receipt, exit 1.
+    assert.equal(runCli(['review-mode', 'enable', '--project', project], env).status, 0);
+    const backOn = runCli(['gate', '--project', project], env);
+    assert.equal(backOn.status, 1, backOn.stderr);
+    assert.match(backOn.stdout, /not covered/);
+  });
+
+  test('review-mode rejects a missing or invalid action and an invalid --scope as usage errors', () => {
+    const { project, env } = sandboxWithHome();
+    const missing = runCli(['review-mode', '--project', project], env);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /status\|enable\|disable/);
+
+    const bogusAction = runCli(['review-mode', 'bogus', '--project', project], env);
+    assert.notEqual(bogusAction.status, 0);
+    assert.match(bogusAction.stderr, /status\|enable\|disable/);
+
+    const bogusScope = runCli(['review-mode', 'status', '--scope', 'bogus', '--project', project], env);
+    assert.notEqual(bogusScope.status, 0);
+    assert.match(bogusScope.stderr, /--scope global\|clone/);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a usage error must write nothing');
   });
 });
 

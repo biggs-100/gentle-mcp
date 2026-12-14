@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import { captureDiff as captureDiffAdapter, type CaptureDiff } from '../adapters/git-diff.js';
-import { initialState, withReviews, type ProjectState } from '../domain/project-state.js';
+import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
+import { initialState, withReviewMode, withReviews, type ProjectState } from '../domain/project-state.js';
+import {
+  resolveReviewMode,
+  type ReviewModePreference,
+  type ReviewModeScope,
+  type ReviewModeStatus,
+} from '../domain/review-mode.js';
 import { assessRisk, type RiskAssessment, type RiskTier } from '../domain/risk.js';
 import {
   acknowledgeReview as acknowledgeReviewInDomain,
@@ -23,15 +30,21 @@ import {
   type Finding,
   type FindingSeverity,
   type Review,
+  type ReviewCoverage,
   type ReviewLens,
   type ReviewStatus,
 } from '../domain/review.js';
+import type { ReviewModeStore } from '../ports/review-mode-store.js';
 import type { StateStore } from '../ports/state-store.js';
+
+export type { ReviewCoverage, ReviewModePreference, ReviewModeScope, ReviewModeStatus };
 
 export interface ReviewServiceDeps {
   newId?: () => string;
   now?: () => string;
   captureDiff?: CaptureDiff;
+  /** Global review-mode store; defaults to the JSON store under the user's home. */
+  globalModeStore?: ReviewModeStore;
 }
 
 export interface ReviewSummary {
@@ -97,14 +110,6 @@ export function summarizeReview(review: Review): ReviewSummary {
   };
 }
 
-export interface ReviewCoverage {
-  covered: boolean;
-  reviewId?: string;
-  receiptId?: string;
-  lineageId?: string;
-  diffSha256: string;
-}
-
 export interface CaptureFindingInput {
   lens: ReviewLens;
   severity: FindingSeverity;
@@ -134,6 +139,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   const newId = deps.newId ?? (() => randomUUID());
   const now = deps.now ?? (() => new Date().toISOString());
   const captureDiff = deps.captureDiff ?? captureDiffAdapter;
+  const globalModeStore = deps.globalModeStore ?? new JsonReviewModeStore();
 
   function findReview(state: ProjectState, reviewId: string): Review {
     const review = state.reviews.find((candidate) => candidate.id === reviewId);
@@ -154,11 +160,60 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     return state;
   }
 
+  /**
+   * Resolve the effective review mode (ADR 0016): the global store plus the
+   * loaded clone state (a null state means the clone scope is unset). A
+   * missing or corrupt global store never throws here: it fails closed.
+   */
+  function modeStatus(projectRoot: string): ReviewModeStatus {
+    let globalPreference: ReviewModePreference | undefined;
+    try {
+      globalPreference = globalModeStore.load();
+    } catch {
+      globalPreference = 'off';
+    }
+    const state = store.load(projectRoot);
+    return resolveReviewMode({ global: globalPreference, clone: state?.reviewMode });
+  }
+
   return {
+    /** The effective review mode for a project: any off wins, on by default. */
+    mode(projectRoot: string): ReviewModeStatus {
+      return modeStatus(projectRoot);
+    },
+
+    /**
+     * Set the review mode in one scope and return the resulting status.
+     * Clone writes ride the project state lock; global writes go to the
+     * global store. The MCP surface exposes status only — writes are
+     * CLI-only so an agent call can never undo a standing opt-out.
+     */
+    setMode(projectRoot: string, scope: ReviewModeScope, preference: ReviewModePreference): ReviewModeStatus {
+      if (scope === 'global') {
+        globalModeStore.save(preference);
+      } else {
+        locked(store, projectRoot, () => {
+          const existing = store.load(projectRoot);
+          const state = existing ?? initialState(projectRoot, now());
+          store.save(projectRoot, withReviewMode(state, preference));
+        });
+      }
+      return modeStatus(projectRoot);
+    },
+
     async start(
       projectRoot: string,
       input: { taskId?: string; baseRef?: string; consent?: boolean; supersedes?: string },
     ): Promise<ReviewSummary> {
+      // The user-owned review mode switch (ADR 0016) is checked FIRST,
+      // before any capture: when it is off, no new review starts and nothing
+      // is written. In-flight operations (capture/seal/correction/ack) are
+      // unaffected; off blocks new starts only.
+      if (modeStatus(projectRoot).effective === 'off') {
+        throw new Error(
+          'review mode is disabled for this project (receipt-driven development is off): run `gentle-mcp review-mode enable` to re-enable it',
+        );
+      }
       // Capture before loading: no snapshot is held across the git await, so
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
@@ -221,6 +276,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       input: { baseRef?: string } = {},
     ): Promise<ReviewCoverage> {
       const captured = await captureDiff(projectRoot, input.baseRef);
+      // Off means the gate is unmanaged (ADR 0016): never covered, but
+      // distinctly disabled so callers can exit 0 instead of blocking.
+      if (modeStatus(projectRoot).effective === 'off') {
+        return { covered: false, diffSha256: captured.diffSha256, disabled: true };
+      }
       const state = store.load(projectRoot);
       if (state === null) return { covered: false, diffSha256: captured.diffSha256 };
       // A receipt is only evidence while its chain verifies and the receipt id

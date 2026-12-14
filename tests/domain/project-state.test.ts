@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import {
   initialState,
   parseProjectState,
+  withReviewMode,
   withSetup,
   withoutSetup,
   type HostSetupRecord,
@@ -68,6 +69,37 @@ describe('project state', () => {
         /invalid gentle-mcp state/,
         `engram ${JSON.stringify(engram)} must reject`,
       );
+    }
+  });
+
+  test('reviewMode roundtrips through withReviewMode and parseProjectState; absent stays omitted', () => {
+    const base = initialState('/work/my-project', CREATED);
+    assert.equal(base.reviewMode, undefined);
+    assert.equal('reviewMode' in base, false, 'initialState must leave reviewMode absent');
+    assert.equal(parseProjectState(base).reviewMode, undefined);
+    assert.equal('reviewMode' in parseProjectState(base), false);
+
+    const off = withReviewMode(base, 'off');
+    assert.equal(off.reviewMode, 'off');
+    assert.equal(base.reviewMode, undefined, 'withReviewMode must not mutate the previous state');
+    assert.deepEqual(parseProjectState(off), off);
+
+    const on = withReviewMode(base, 'on');
+    assert.equal(on.reviewMode, 'on');
+    assert.deepEqual(parseProjectState(on), on);
+
+    const cleared = withReviewMode(off, undefined);
+    assert.equal(cleared.reviewMode, undefined);
+    assert.equal('reviewMode' in cleared, false, 'withReviewMode(undefined) must remove the field');
+    assert.equal(off.reviewMode, 'off', 'clearing must not mutate the previous state');
+    assert.deepEqual(parseProjectState(cleared), cleared);
+  });
+
+  test('parseProjectState fails closed on an invalid stored reviewMode instead of throwing', () => {
+    const valid = initialState('/work/p', CREATED);
+    for (const reviewMode of ['banana', 'ON', '', 42, true, null, {}, []]) {
+      const parsed = parseProjectState({ ...valid, reviewMode });
+      assert.equal(parsed.reviewMode, 'off', `reviewMode ${JSON.stringify(reviewMode)} must fail closed to off`);
     }
   });
 

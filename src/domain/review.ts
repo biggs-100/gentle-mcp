@@ -105,6 +105,21 @@ export interface Review {
   readonly receipt?: ReviewReceipt;
 }
 
+/**
+ * Whether the current diff is already covered by an approved review.
+ * `disabled` is present only when the user-owned review mode is off
+ * (ADR 0016): coverage then answers `covered: false` with `disabled: true`
+ * and the delivery gate reports `disabled/unmanaged` instead of blocking.
+ */
+export interface ReviewCoverage {
+  readonly covered: boolean;
+  readonly reviewId?: string;
+  readonly receiptId?: string;
+  readonly lineageId?: string;
+  readonly diffSha256: string;
+  readonly disabled?: true;
+}
+
 export const REVIEW_LENSES: readonly ReviewLens[] = ['risk', 'readability', 'reliability', 'resilience'];
 export const FINDING_SEVERITIES: readonly FindingSeverity[] = ['blocker', 'warning', 'suggestion'];
 export const REVIEW_STATUSES: readonly ReviewStatus[] = ['capturing', 'verdict_ready', 'correcting', 'acknowledged'];

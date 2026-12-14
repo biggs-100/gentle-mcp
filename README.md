@@ -402,6 +402,17 @@ From a checkout without a global install, call the build instead:
 exact-diff: any edit needs a new review. A missing project state is not an
 error, it is not covered.
 
+The whole review flow has a user-owned mode switch (ADR 0016):
+`gentle-mcp review-mode status|enable|disable [--scope global|clone]`
+(default scope clone; `--json` prints the status object). Any `off` wins,
+failures fail closed, and the mode is on by default. When it is off,
+`review_start` refuses as disabled, `review_coverage` answers
+`disabled: true`, and `gate` prints `disabled/unmanaged` and exits 0.
+Writes are CLI-only: the MCP `review_mode` tool reports status and never
+changes it. The global preference lives in
+`$GENTLE_MCP_HOME/.gentle-mcp/review-mode.json` (your home directory when
+the variable is unset); the clone preference lives in project state.
+
 ## Interactive TUI
 
 `node dist/cli.js tui` opens an interactive terminal UI built with

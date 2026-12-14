@@ -29,6 +29,7 @@ interface Flags {
   context7Url?: string;
   registerContext7: boolean;
   base?: string;
+  scope?: string;
   json: boolean;
   dryRun: boolean;
 }
@@ -97,7 +98,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode> [claude|opencode|status|enable|disable] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -158,6 +159,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
         // would silently capture a different diff than the human asked for. A
         // hook or CI job must never read that as "the base was honored".
         if (flags.base.trim().length === 0) throw new Error('--base requires a non-empty ref');
+        break;
+      case '--scope':
+        flags.scope = value();
         break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
@@ -244,6 +248,32 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
   }
+  if (command === 'review-mode') {
+    // The second positional is the action. Writes are CLI-only (ADR 0016):
+    // the operator surface is the one place an agent-callable enable can
+    // never undo a standing opt-out unbidden.
+    const action = host;
+    if (action !== 'status' && action !== 'enable' && action !== 'disable') {
+      throw new Error(`expected review-mode action status|enable|disable, got ${action ?? '(none)'}`);
+    }
+    const scope = flags.scope ?? 'clone';
+    if (scope !== 'global' && scope !== 'clone') {
+      throw new Error(`expected --scope global|clone, got ${flags.scope}`);
+    }
+    const reviews = createReviewService(new JsonStateStore());
+    const status =
+      action === 'status'
+        ? reviews.mode(projectPath)
+        : reviews.setMode(projectPath, scope, action === 'enable' ? 'on' : 'off');
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    } else {
+      process.stdout.write(`receipt-driven development: ${status.effective} (decided by ${status.source})\n`);
+      process.stdout.write(`global: ${status.global}\n`);
+      process.stdout.write(`clone: ${status.clone}\n`);
+    }
+    return;
+  }
   if (command === 'gate') {
     // One implementation, no duplicated matching: the gate is the same
     // coverage check the review_coverage MCP tool answers with.
@@ -253,6 +283,18 @@ async function main(): Promise<void> {
     } catch (error) {
       console.error(`gentle-mcp: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;
+      return;
+    }
+    if (coverage.disabled) {
+      // The user switched review mode off (ADR 0016): the gate is unmanaged
+      // and exits 0 before the covered check, so a standing opt-out never
+      // blocks delivery as if approval were merely missing.
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(coverage, null, 2)}\n`);
+      } else {
+        process.stdout.write('disabled/unmanaged: receipt-driven development is off\n');
+      }
+      process.exitCode = 0;
       return;
     }
     if (flags.json) {
@@ -267,7 +309,7 @@ async function main(): Promise<void> {
     process.exitCode = coverage.covered ? 0 : 1;
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode)`);
 }
 
 main().catch((error: unknown) => {
