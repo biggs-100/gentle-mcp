@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { captureDiff as captureDiffAdapter, type CaptureDiff } from '../adapters/git-diff.js';
 import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
 import { initialState, withReviewMode, withReviews, type ProjectState } from '../domain/project-state.js';
+import { checkConsent, ConsentRequiredError } from '../domain/consent.js';
 import {
   resolveReviewMode,
   type ReviewModePreference,
@@ -225,7 +226,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
 
     async start(
       projectRoot: string,
-      input: { taskId?: string; baseRef?: string; consent?: boolean; supersedes?: string },
+      input: { taskId?: string; baseRef?: string; consent?: { diffSha256: string }; supersedes?: string },
     ): Promise<ReviewSummary> {
       // The user-owned review mode switch (ADR 0016) is checked FIRST,
       // before any capture: when it is off, no new review starts and nothing
@@ -240,14 +241,14 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
       const assessment = assessRisk(captured.frozenFiles ?? []);
-      // Consent is the human's decision about THIS candidate: a medium or high
-      // tier refuses to start until the caller passes consent, and a refused
-      // start writes nothing (the lock below is never entered).
-      if (assessment.tier !== 'passive' && input.consent !== true) {
-        throw new Error(
-          `review risk is ${assessment.tier} (${assessment.reasons.join(', ')}): call review_start with consent: true to proceed, or leave this candidate unreviewed`,
-        );
-      }
+      // Consent is the human's decision about THIS exact candidate, named by
+      // its diff hash: a medium or high tier refuses to start until the caller
+      // passes consent for the assessed diff, and a refused start writes
+      // nothing (the lock below is never entered). A bare boolean no longer
+      // grants it - it can be sent without ever relaying the envelope to the
+      // human, while the exact hash binds the decision to the reviewed bytes.
+      const decision = checkConsent(assessment, captured.diffSha256, input.consent);
+      if (!decision.ok) throw new ConsentRequiredError(decision.request, decision.reason);
       return locked(store, projectRoot, () => {
         const existing = store.load(projectRoot);
         if (input.taskId !== undefined) {

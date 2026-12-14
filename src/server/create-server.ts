@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import * as z from 'zod/v4';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
+import { ConsentRequiredError } from '../domain/consent.js';
 import { getHealth } from '../domain/health.js';
 import { GENTLE_MCP_NOTICE } from '../domain/notice.js';
 import { initialState, type ProjectState } from '../domain/project-state.js';
@@ -137,6 +138,14 @@ const contextOutputSchema = z.union([
   toolErrorSchema,
 ]);
 const reviewLensSchema = z.enum(['risk', 'readability', 'reliability', 'resilience']);
+const consentRequestSchema = z.object({
+  required: z.literal(true),
+  tier: z.enum(['medium', 'high']),
+  reasons: z.array(z.string()),
+  requiredLenses: z.array(reviewLensSchema),
+  diffSha256: z.string(),
+  offPath: z.string(),
+});
 const findingSeveritySchema = z.enum(['blocker', 'warning', 'suggestion']);
 const reviewStatusSchema = z.enum(['capturing', 'verdict_ready', 'correcting', 'acknowledged', 'abandoned', 'invalidated']);
 const reviewFindingSchema = z.object({
@@ -264,7 +273,7 @@ const reviewSummarySchema = z.object({
 const reviewOutputSchema = z.union([z.object({ ok: z.literal(true), review: reviewSchema }), toolErrorSchema]);
 const reviewStartOutputSchema = z.union([
   z.object({ ok: z.literal(true), review: reviewSummarySchema }),
-  toolErrorSchema,
+  z.object({ ok: z.literal(false), error: z.string(), consent: consentRequestSchema.optional() }),
 ]);
 const reviewListOutputSchema = z.union([
   z.object({ ok: z.literal(true), reviews: z.array(reviewSummarySchema) }),
@@ -521,16 +530,18 @@ export function createServer(
   server.registerTool(
     'review_start',
     {
-      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent: true, which is the consent envelope for this candidate (use review_assess to preview the tier and reasons without writing anything). Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
         taskId: z.string().optional(),
         baseRef: z.string().optional(),
         consent: z
-          .boolean()
+          .object({ diffSha256: z.string().regex(/^[0-9a-f]{64}$/) })
           .optional()
-          .describe('Required for medium/high risk candidates: true accepts the tier and its required lenses for this review'),
+          .describe(
+            'Required for medium/high risk candidates: it must name the exact diffSha256 from review_assess (or from the refusal envelope), accepting the tier and its required lenses for that candidate. A bare boolean is not accepted.',
+          ),
         supersedes: z
           .string()
           .optional()
@@ -544,6 +555,14 @@ export function createServer(
           review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef, consent, supersedes }),
         });
       } catch (error) {
+        if (error instanceof ConsentRequiredError) {
+          const structuredContent = { ok: false as const, error: error.message, consent: error.request };
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify(structuredContent) }],
+            structuredContent,
+            isError: true,
+          };
+        }
         return failure(error);
       }
     },

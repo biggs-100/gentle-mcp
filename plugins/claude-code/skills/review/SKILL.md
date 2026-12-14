@@ -22,9 +22,12 @@ The server enforces the state machine; the findings are yours.
    longer exists. The start also assesses the candidate's risk:
    `review_assess` previews it without writing anything (tier, reasons,
    required lenses). A passive candidate (documents only) starts freely;
-   a medium or high one refuses until you pass `consent: true`, which
-   accepts the tier and its lens plan for this review. The refusal names
-   the tier and the reasons and creates no review.
+   a medium or high one refuses until you pass
+   `consent: { diffSha256 }` naming the exact candidate hash from
+   `review_assess` (or from the refusal's `structuredContent.consent`),
+   which accepts the tier and its lens plan for this review. A bare
+   boolean is not accepted. The refusal names the tier and the reasons
+   and creates no review.
 2. Capture findings with `review_capture` in one separate pass per
    required lens (the risk plan: none for passive, `risk` for medium, all
    four for high), in canonical order risk, readability, reliability,

@@ -931,7 +931,15 @@ async function withReviewSession<T>(fn: (call: (name: string, args: Record<strin
     const call = async (name: string, args: Record<string, unknown>) => {
       const res = await send('tools/call', { name, arguments: args });
       const text = res.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
-      return { result: res.result, parsed: text ? JSON.parse(text) : undefined };
+      let parsed: any;
+      if (text !== undefined) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = undefined; // protocol-level failures surface as plain isError text
+        }
+      }
+      return { result: res.result, error: res.error, parsed };
     };
     return await fn(call);
   } finally {
@@ -1238,7 +1246,11 @@ describe('review tools over stdio', () => {
     await withReviewSession(async (call) => {
       // A high-risk candidate (an executable script) requires all four lenses.
       writeFileSync(join(project, 'deploy.sh'), '#!/bin/sh\n');
-      const started = await call('review_start', { projectPath: project, consent: true });
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
       const captured = await call('review_capture', {
@@ -1285,11 +1297,60 @@ describe('review tools over stdio', () => {
       const listed = await call('review_list', { projectPath: project });
       assert.deepEqual(listed.parsed.reviews, [], 'a refused start must create no review');
 
-      const started = await call('review_start', { projectPath: project, consent: true });
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       assert.equal(started.parsed.review.riskTier, 'medium');
       assert.deepEqual(started.parsed.review.riskReasons, ['source code']);
       assert.deepEqual(started.parsed.review.requiredLenses, ['risk']);
+    });
+  });
+
+  test('review_start consent names the exact candidate: the refusal carries the typed envelope', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const currentHash = assessed.parsed.assessment.diffSha256 as string;
+      assert.match(currentHash, /^[0-9a-f]{64}$/);
+
+      // (a) no consent: the structuredContent carries the complete envelope.
+      const refused = await call('review_start', { projectPath: project });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.deepEqual(refused.result?.structuredContent?.consent, {
+        required: true,
+        tier: 'medium',
+        reasons: ['source code'],
+        requiredLenses: ['risk'],
+        diffSha256: currentHash,
+        offPath: 'leave this candidate unreviewed',
+      });
+
+      // (b) a bare boolean is not a decision about a candidate: the input schema refuses it.
+      const boolean = await call('review_start', { projectPath: project, consent: true });
+      assert.equal(boolean.result?.isError, true, JSON.stringify(boolean.result));
+      assert.match(String(boolean.result?.content?.[0]?.text), /Invalid arguments for tool review_start/);
+      assert.equal(boolean.result?.structuredContent, undefined);
+
+      // (c) a hash for another candidate is stale and names the current one.
+      const stale = await call('review_start', { projectPath: project, consent: { diffSha256: 'b'.repeat(64) } });
+      assert.equal(stale.result?.isError, true, JSON.stringify(stale.result));
+      assert.equal(stale.parsed?.ok, false);
+      assert.match(String(stale.parsed?.error), /consent names a different candidate/);
+      assert.ok(String(stale.parsed?.error).includes(currentHash), stale.parsed?.error);
+      assert.equal(stale.result?.structuredContent?.consent?.diffSha256, currentHash);
+
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'no refusal may create a review');
+
+      // (d) the exact assessed hash starts the review.
+      const started = await call('review_start', { projectPath: project, consent: { diffSha256: currentHash } });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.equal(started.parsed.review.diffSha256, currentHash);
     });
   });
 
@@ -1435,7 +1496,11 @@ describe('review tools over stdio', () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
       writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
-      const first = await call('review_start', { projectPath: project, consent: true });
+      const assessedFirst = await call('review_assess', { projectPath: project });
+      const first = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessedFirst.parsed.assessment.diffSha256 },
+      });
       assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
       const firstId = first.parsed.review.id as string;
       assert.equal(first.parsed.review.lineageId, undefined, 'a root review carries no lineage id');
@@ -1447,7 +1512,11 @@ describe('review tools over stdio', () => {
       const sealedFirst = await call('review_seal', { projectPath: project, reviewId: firstId });
       assert.equal(sealedFirst.parsed.review.verdict, 'changes_requested');
 
-      const second = await call('review_start', { projectPath: project, consent: true, supersedes: firstId });
+      const second = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessedFirst.parsed.assessment.diffSha256 },
+        supersedes: firstId,
+      });
       assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
       const secondId = second.parsed.review.id as string;
       assert.equal(second.parsed.review.supersedes, firstId);
@@ -1595,7 +1664,12 @@ describe('review tools over stdio', () => {
       assert.equal(abandoned.parsed?.ok, true, JSON.stringify(abandoned.result));
       assert.equal(abandoned.parsed.review.status, 'abandoned');
 
-      const second = await call('review_start', { projectPath: project, consent: true, supersedes: firstId });
+      const assessed = await call('review_assess', { projectPath: project });
+      const second = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+        supersedes: firstId,
+      });
       assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
       assert.equal(second.parsed.review.supersedes, firstId);
       assert.equal(second.parsed.review.lineageId, firstId, 'the replacement inherits the released lineage');

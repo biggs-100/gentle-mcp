@@ -45,9 +45,11 @@ path, size, deletion flag and (now) whether its bytes contain a NUL.
   unless a blocker was recorded.
 - `review_start` assesses the captured candidate before writing
   anything. A medium or high candidate refuses to start unless the
-  caller passes `consent: true`; the refusal names the tier and the
-  reasons. Consent is caller-provided - a host may pre-grant it - and a
-  declined or absent consent creates no review at all.
+  caller passes `consent: { diffSha256 }` naming the exact assessed
+  candidate; the refusal names the tier, the reasons and the full
+  envelope. Consent is caller-provided - a host may pre-grant it - and a
+  declined or absent consent creates no review at all. ADR 0018 replaced
+  the original boolean consent with this target-bound object.
 - The tier is part of the evidence chain: the `started` event carries
   `riskTier` as a new canonical field appended after `addressedCount`.
   Old events hash unchanged (undefined fields are omitted), and

@@ -92,8 +92,13 @@ candidate without writing anything: it returns `tier`
 (passive/medium/high), the `reasons` that drove it, the `requiredLenses`
 plan, `filesChangedCount` and `diffSha256`. Passive candidates
 (documents only) start freely; medium and high candidates require
-`review_start` with `consent: true`, otherwise the call fails naming the
-tier and reasons and creates no review. The tier sets the lens plan:
+`review_start` with `consent: { diffSha256 }` naming that exact assessed
+fingerprint, otherwise the call fails naming the tier and reasons and
+creates no review - and its `structuredContent.consent` carries the full
+envelope (tier, reasons, required lenses, hash, off path) for the host to
+relay. A bare `consent: true` is no longer accepted, and a hash that no
+longer matches the current diff is refused as stale (ADR 0018). The tier
+sets the lens plan:
 passive requires no lens, medium requires `risk`, high requires all four
 (ADR 0013).
 `review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
