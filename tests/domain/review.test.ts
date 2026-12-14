@@ -11,6 +11,8 @@ import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
 import { assessRisk, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
+  CorrectionContextExceededError,
+  MAX_CORRECTION_CONTEXT_LINES,
   REVIEW_EVIDENCE_GENESIS,
   abandonReview,
   acknowledgeReview,
@@ -858,6 +860,90 @@ describe('correction round', () => {
       () => validateCorrection(correcting, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
       /unaddressed blocker findings: 0, 1/,
     );
+  });
+
+  // Two blockers, one per frozen path, so a correction can change both files.
+  function twoPathBlockerSealed(): Review {
+    let review = createReview({
+      id: 'r-corr-two-path',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('readability', { severity: 'blocker', path: 'src/other.ts', line: 1 }), LATER);
+    review = captureFinding(review, finding('reliability'), LATER);
+    review = captureFinding(review, finding('resilience'), LATER);
+    return sealReview(review, EVEN_LATER);
+  }
+
+  function twoPathAddressed(): Review {
+    let review = startCorrection(twoPathBlockerSealed(), T_CORRECTION);
+    review = markFindingAddressed(review, 0, { by: 'fixer', now: T_ADDRESSED });
+    review = markFindingAddressed(review, 1, { by: 'fixer', now: T_ADDRESSED });
+    return review;
+  }
+
+  test('validateCorrection refuses an over-budget correction with a message that names abandon', () => {
+    const input = addressed();
+    const before = JSON.parse(JSON.stringify(input)) as Review;
+    const overBudget = { ...appFixed, lineCount: MAX_CORRECTION_CONTEXT_LINES + 1 };
+    assert.throws(
+      () => validateCorrection(input, { diffSha256: NEW_SHA, frozenFiles: [overBudget, otherFrozen] }, T_VALIDATED),
+      (error: unknown) => {
+        assert.ok(error instanceof CorrectionContextExceededError, `expected CorrectionContextExceededError, got: ${String(error)}`);
+        assert.equal(error.name, 'CorrectionContextExceededError');
+        assert.equal(error.lines, 20_001);
+        assert.equal(error.limit, 20_000);
+        assert.deepEqual(error.paths, ['src/app.ts']);
+        assert.equal(
+          error.message,
+          'correction context exceeds the budget: 20001 lines across 1 changed file(s) (limit 20000) - ' +
+            'the evidence is never truncated, so retrying cannot succeed: abandon this review (review_abandon) ' +
+            'and review the change as smaller candidates',
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(input, before, 'a refused correction must not mutate the review it was given');
+  });
+
+  test('validateCorrection allows a correction exactly at the context budget', () => {
+    const atLimit = { ...appFixed, lineCount: MAX_CORRECTION_CONTEXT_LINES };
+    const validated = validateCorrection(
+      addressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [atLimit, otherFrozen] },
+      T_VALIDATED,
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.deepEqual(validated.frozenFiles, [atLimit, otherFrozen]);
+  });
+
+  test('validateCorrection sums every changed blocker-cited file and names them all', () => {
+    const app = { ...appFixed, lineCount: MAX_CORRECTION_CONTEXT_LINES };
+    const other = { ...otherChanged, lineCount: 2 };
+    assert.throws(
+      () => validateCorrection(twoPathAddressed(), { diffSha256: NEW_SHA, frozenFiles: [app, other] }, T_VALIDATED),
+      (error: unknown) => {
+        assert.ok(error instanceof CorrectionContextExceededError, `expected CorrectionContextExceededError, got: ${String(error)}`);
+        assert.equal(error.lines, MAX_CORRECTION_CONTEXT_LINES + 2);
+        assert.deepEqual(error.paths, ['src/app.ts', 'src/other.ts']);
+        assert.match(error.message, /20002 lines across 2 changed file\(s\)/);
+        return true;
+      },
+    );
+  });
+
+  test('validateCorrection counts a deleted blocker-cited file as zero lines', () => {
+    // app.ts drops out of the manifest (deleted) while other.ts sits exactly at
+    // the budget: counting the deleted file's old lines would exceed it.
+    const other = { ...otherChanged, lineCount: MAX_CORRECTION_CONTEXT_LINES };
+    const validated = validateCorrection(twoPathAddressed(), { diffSha256: NEW_SHA, frozenFiles: [other] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
   });
 
   test('validateCorrection rejects a malformed recaptured manifest', () => {

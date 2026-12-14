@@ -134,7 +134,10 @@ blocker-cited frozen paths changed, and every cited path actually
 changed (targeted validation). Success recomputes the verdict over the
 recaptured manifest (approved once all blockers are addressed), so the
 corrected review can then be acknowledged and burned; summaries surface
-`inCorrection` and `correctionValidated`. `review_get` returns the full
+`inCorrection` and `correctionValidated`. A correction whose changed
+blocker-cited files exceed 20_000 lines is refused rather than truncated: the
+error says retrying cannot succeed and names `review_abandon` plus reviewing
+the change as smaller candidates (ADR 0020). `review_get` returns the full
 review and `review_list {status?,
 taskId?}` summaries. Every transition also appends to a hash-linked
 evidence chain (`evidence`: `started` → `finding_captured` per finding

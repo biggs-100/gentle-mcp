@@ -158,6 +158,38 @@ export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
 export const REVIEW_EVIDENCE_GENESIS = '0'.repeat(64);
 export const RISK_TIERS: readonly RiskTier[] = ['passive', 'medium', 'high'];
 
+/**
+ * Correction context budget, measured in lines of the changed blocker-cited
+ * frozen files. An MCP server has no model context to measure, so the lines
+ * the targeted validator must read are the unbounded dimension we can measure
+ * deterministically. The evidence is never truncated: an over-budget
+ * correction is refused, not shortened.
+ */
+export const MAX_CORRECTION_CONTEXT_LINES = 20_000;
+
+/**
+ * A correction that would make the validator read more than the context
+ * budget. Deterministic only: it is thrown from a fully assembled manifest,
+ * never from a doubt about what the validator would need.
+ */
+export class CorrectionContextExceededError extends Error {
+  readonly lines: number;
+  readonly limit: number;
+  readonly paths: readonly string[];
+
+  constructor(lines: number, limit: number, paths: readonly string[]) {
+    super(
+      `correction context exceeds the budget: ${lines} lines across ${paths.length} changed file(s) ` +
+        `(limit ${limit}) - the evidence is never truncated, so retrying cannot succeed: ` +
+        `abandon this review (review_abandon) and review the change as smaller candidates`,
+    );
+    this.name = 'CorrectionContextExceededError';
+    this.lines = lines;
+    this.limit = limit;
+    this.paths = paths;
+  }
+}
+
 /** The lens plan a risk tier requires: none, risk only, or all four in canonical order. */
 export function requiredLensesForTier(tier: RiskTier): ReviewLens[] {
   if (tier === 'passive') return [];
@@ -1192,6 +1224,16 @@ export function validateCorrection(
     if (!changed.includes(path)) {
       throw new Error(`blocker-cited file unchanged by correction: ${path}`);
     }
+  }
+
+  // The evidence is never truncated, so the lines the validator would have to
+  // read are a hard budget: a deleted file contributes nothing to read.
+  let correctionContextLines = 0;
+  for (const path of changed) {
+    correctionContextLines += recapturedByPath.get(path)?.lineCount ?? 0;
+  }
+  if (correctionContextLines > MAX_CORRECTION_CONTEXT_LINES) {
+    throw new CorrectionContextExceededError(correctionContextLines, MAX_CORRECTION_CONTEXT_LINES, changed);
   }
 
   // The unaddressed-blocker guard above already threw for every blocker that

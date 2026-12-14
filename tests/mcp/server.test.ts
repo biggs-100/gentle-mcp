@@ -1169,6 +1169,45 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('correction validation refuses an over-budget correction naming abandon and the review stays correcting', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      // 20_001 one-character lines: the corrected manifest stays above the budget.
+      writeFileSync(join(project, 'app.txt'), 'x\n'.repeat(20_001));
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call(
+        'review_start',
+        assessed.parsed.assessment.tier === 'passive'
+          ? { projectPath: project }
+          : { projectPath: project, consent: { diffSha256: assessed.parsed.assessment.diffSha256 } },
+      );
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId);
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested', JSON.stringify(sealed.result));
+
+      const correctingStarted = await call('review_correction_start', { projectPath: project, reviewId });
+      assert.equal(correctingStarted.parsed?.ok, true, JSON.stringify(correctingStarted.result));
+      const addressedFinding = await call('review_finding_addressed', {
+        projectPath: project, reviewId, findingIndex: 0, by: 'fixer',
+      });
+      assert.equal(addressedFinding.parsed?.ok, true, JSON.stringify(addressedFinding.result));
+
+      // A real edit that keeps the file at 20_001 lines.
+      writeFileSync(join(project, 'app.txt'), `y\n${'x\n'.repeat(20_000)}`);
+      const validated = await call('review_correction_validate', { projectPath: project, reviewId });
+      assert.equal(validated.result?.isError, true, JSON.stringify(validated.result));
+      assert.equal(validated.parsed?.ok, false);
+      assert.match(String(validated.parsed?.error), /abandon/);
+      assert.match(String(validated.parsed?.error), /never truncated/);
+
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed.review.status, 'correcting');
+    });
+  });
+
+
   test('refutation flow: a cited refutation of the sole blocker seals approved and burns on ack', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
