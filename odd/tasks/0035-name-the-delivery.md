@@ -8,7 +8,7 @@ R1 · "Name the delivery gate on the gate verb so hooks and CI ask the right que
 ## Done when
 
 ## Steps
-- [ ] T1 · Name the delivery gate on the gate verb so hooks and CI ask the right question   R1
+- [x] T1 · Name the delivery gate on the gate verb so hooks and CI ask the right question   R1 · tree:071f87d412aea35a93c10436802c2c0b10bcd559
 
 ## History
 L1 · "Name the delivery gate on the gate verb so hooks and CI ask the right question"
