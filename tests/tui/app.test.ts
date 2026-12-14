@@ -433,6 +433,34 @@ describe('Uninstall flow', () => {
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
   });
 
+  test('the plugin suffix says removed, kept or nothing per the result', async () => {
+    const cases = [
+      { result: { ...FAKE_UNINSTALL, pluginRemoved: true, pluginKept: false }, suffix: '(removed)' },
+      { result: { ...FAKE_UNINSTALL, pluginRemoved: false, pluginKept: true }, suffix: '(kept: not ours)' },
+      { result: { ...FAKE_UNINSTALL, pluginRemoved: false, pluginKept: false }, suffix: '' },
+    ];
+    for (const { result, suffix } of cases) {
+      const { stdin, waitFor } = await renderApp({ runUninstall: async () => result });
+      await openUninstallHostPicker(stdin, waitFor);
+      stdin.write('\r');
+      await waitFor((frame) => frame.includes('This removes gentle-mcp from Claude Code'));
+      stdin.write('\r');
+      const done = await waitFor((frame) => frame.includes('Uninstall complete'));
+      const pluginLine = done.split('\n').find((line) => line.includes(`Plugin: ${FAKE_UNINSTALL.pluginPath}`));
+      assert.ok(pluginLine !== undefined, `done must list the plugin path; frame:\n${done}`);
+      // The panel border and padding follow the text on the same line.
+      const text = pluginLine.replaceAll('│', '').trimEnd();
+      if (suffix) {
+        assert.ok(text.endsWith(suffix), `plugin line must end with ${JSON.stringify(suffix)}; got ${JSON.stringify(text)}`);
+      } else {
+        assert.ok(!text.includes('('), `plugin line must carry no suffix; got ${JSON.stringify(text)}`);
+      }
+      // Leave the result screen so the next case starts from the menu.
+      stdin.write('\r');
+      await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
+    }
+  });
+
   test('a rejected runUninstall shows the error and the hint', async () => {
     const { stdin, waitFor } = await renderApp({
       runUninstall: async () => {
