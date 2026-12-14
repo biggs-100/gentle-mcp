@@ -8,7 +8,7 @@ R1 · "Project the review mode as off when the project state file is corrupt ins
 ## Done when
 
 ## Steps
-- [ ] T1 · Project the review mode as off when the project state file is corrupt instead of throwing   R1
+- [x] T1 · Project the review mode as off when the project state file is corrupt instead of throwing   R1 · tree:6a1291198ec9e20a67222aad4999d75636b466de
 
 ## History
 L1 · "Project the review mode as off when the project state file is corrupt instead of throwing"
