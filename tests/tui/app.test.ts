@@ -122,20 +122,6 @@ describe('TUI app shell', () => {
     assert.equal(exits, 1);
   });
 
-  test('Enter on Status shows the placeholder and Esc returns to the menu', async () => {
-    const { stdin, waitFor } = await renderApp();
-    stdin.write('j');
-    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
-    stdin.write('\r');
-    let frame = await waitFor((current) => /coming in the next slice/i.test(current));
-    assert.ok(frame.includes('Status'), `placeholder must keep the title; frame:\n${frame}`);
-    assert.ok(!frame.includes('Uninstall'), `placeholder must replace the menu; frame:\n${frame}`);
-
-    stdin.write('\u001B');
-    frame = await waitFor((current) => current.includes('Uninstall'));
-    assert.ok(!/coming in the next slice/i.test(frame), `placeholder must be gone; frame:\n${frame}`);
-  });
-
   test('q exits from the menu', async () => {
     let exits = 0;
     const { stdin, waitFor } = await renderApp({
@@ -303,6 +289,158 @@ describe('Setup flow', () => {
   });
 });
 
+describe('Status screen', () => {
+  const INITIALIZED_SUMMARY = {
+    initialized: true,
+    projectPath: '/work/project',
+    name: 'project',
+    createdAt: '2026-01-02T03:04:05.000Z',
+    setups: {
+      claude: { configPath: '/home/u/.claude.json', entrypoint: '/work/dist/index.js', registeredAt: '2026-01-02T03:04:05.000Z', engram: { command: ['/usr/bin/engram', 'mcp'], registeredAt: '2026-01-02T03:04:05.000Z' } },
+      opencode: { configPath: '/home/u/.config/opencode/opencode.json', entrypoint: '/work/dist/index.js', registeredAt: '2026-01-02T03:04:05.000Z' },
+    },
+  };
+
+  /** Move the menu pointer to Status and open it. */
+  async function openStatus(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('\r');
+  }
+
+  test('an initialized project lists the path, the name and one line per setup, and r refreshes', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runStatus: () => {
+        calls += 1;
+        return INITIALIZED_SUMMARY;
+      },
+    });
+    await openStatus(stdin, waitFor);
+    const frame = await waitFor((current) => current.includes('Initialized: yes'));
+    assert.ok(frame.includes('Project path: /work/project'), `status must show the project path; frame:\n${frame}`);
+    assert.ok(frame.includes('Name: project'), `status must show the project name; frame:\n${frame}`);
+    assert.ok(frame.includes('Created: 2026-01-02T03:04:05.000Z'), `status must show the creation date; frame:\n${frame}`);
+    assert.ok(frame.includes('claude · gentle-mcp, engram'), `status must summarize the claude setup; frame:\n${frame}`);
+    assert.ok(frame.includes('opencode · gentle-mcp'), `status must summarize the opencode setup; frame:\n${frame}`);
+    assert.equal(calls, 1, 'opening the screen loads it once');
+
+    stdin.write('r');
+    await waitFor(() => calls === 2);
+    assert.equal(calls, 2, 'r must re-run runStatus');
+  });
+
+  test('an uninitialized project shows the empty state', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runStatus: () => ({ initialized: false, projectPath: '/work/empty' }),
+    });
+    await openStatus(stdin, waitFor);
+    const frame = await waitFor((current) => current.includes('No project state in /work/empty'));
+    assert.ok(frame.includes('Initialized: no'), `status must say the project is not initialized; frame:\n${frame}`);
+  });
+
+  test('Esc returns to the menu', async () => {
+    const { stdin, waitFor } = await renderApp({ runStatus: () => INITIALIZED_SUMMARY });
+    await openStatus(stdin, waitFor);
+    await waitFor((current) => current.includes('Initialized: yes'));
+    stdin.write('\u001B');
+    await waitFor((current) => pointerLine(current, 'Status') !== undefined);
+  });
+});
+
+describe('Uninstall flow', () => {
+  const FAKE_UNINSTALL = {
+    host: 'opencode',
+    configPath: '/home/u/.config/opencode/opencode.json',
+    entrypoint: '/work/dist/index.js',
+    changed: true,
+    dryRun: false,
+    backupPath: '/home/u/.config/opencode/opencode.json.bak-2026',
+    pluginPath: '/home/u/.config/opencode/plugins/gentle-mcp.ts',
+    pluginRemoved: true,
+    engramRemoved: true,
+    codegraphRemoved: false,
+    context7Removed: false,
+    skillsRemoved: ['workflow'],
+  };
+
+  /** From the menu, open Uninstall and stop on the host picker. */
+  async function openUninstallHostPicker(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode'));
+  }
+
+  test('menu -> host -> confirm -> running -> done -> menu, calling runUninstall once', async () => {
+    const calls: string[] = [];
+    let resolveUninstall: (value: unknown) => void = () => {};
+    const pending = new Promise<unknown>((resolve) => {
+      resolveUninstall = resolve;
+    });
+    const { stdin, waitFor } = await renderApp({
+      runUninstall: (host) => {
+        calls.push(host);
+        return pending;
+      },
+    });
+    await openUninstallHostPicker(stdin, waitFor);
+
+    // Pick OpenCode (second row), then Enter opens the confirm screen.
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+    stdin.write('\r');
+    const confirm = await waitFor((frame) => frame.includes('This removes gentle-mcp from OpenCode'));
+    assert.ok(confirm.includes('backup'), `confirm must say the backup is restored; frame:\n${confirm}`);
+    assert.deepEqual(calls, [], 'nothing runs before the confirm');
+
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Running uninstall for OpenCode'));
+    assert.deepEqual(calls, ['opencode'], 'the chosen host reaches runUninstall');
+
+    // While running, keys do nothing.
+    stdin.write('q');
+    stdin.write('\u001B');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls.length, 1, 'runUninstall must run exactly once');
+
+    resolveUninstall(FAKE_UNINSTALL);
+    const done = await waitFor((frame) => frame.includes('Uninstall complete'));
+    for (const line of [FAKE_UNINSTALL.configPath, FAKE_UNINSTALL.backupPath, FAKE_UNINSTALL.pluginPath, 'Registered Engram: removed']) {
+      assert.ok(done.includes(line), `done must list ${line}; frame:\n${done}`);
+    }
+
+    stdin.write('\r');
+    await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
+  });
+
+  test('a rejected runUninstall shows the error and the hint', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runUninstall: async () => {
+        throw new Error('boom: config locked');
+      },
+    });
+    await openUninstallHostPicker(stdin, waitFor);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('This removes gentle-mcp from Claude Code'));
+    stdin.write('\r');
+    const done = await waitFor((frame) => frame.includes('Uninstall failed'));
+    assert.ok(done.includes('boom: config locked'), `done must show the error; frame:\n${done}`);
+    assert.ok(done.includes('Fix the error above'), `done must show the hint; frame:\n${done}`);
+  });
+
+  test('Esc from the confirm screen returns to the host picker', async () => {
+    const { stdin, waitFor } = await renderApp({ runUninstall: async () => FAKE_UNINSTALL });
+    await openUninstallHostPicker(stdin, waitFor);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('This removes gentle-mcp from Claude Code'));
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, 'Claude Code') !== undefined);
+  });
+});
+
 describe('runTui', () => {
   test('renders the shell on an interactive terminal, forwards its deps and resolves 0 once it exits', async () => {
     let captured: any;
@@ -317,6 +455,8 @@ describe('runTui', () => {
       };
     };
     const fakeRunSetup = async () => ({});
+    const fakeRunStatus = () => ({ initialized: false, projectPath: '/work/project' });
+    const fakeRunUninstall = async () => ({});
     const code = await runTui({
       stdin: { isTTY: true } as any,
       stdout: { isTTY: true } as any,
@@ -324,6 +464,8 @@ describe('runTui', () => {
       projectPath: '/work/project',
       entrypoint: '/work/dist/index.js',
       runSetup: fakeRunSetup,
+      runStatus: fakeRunStatus,
+      runUninstall: fakeRunUninstall,
     });
     assert.equal(code, 0);
     assert.equal(captured.type, TuiApp);
@@ -332,6 +474,8 @@ describe('runTui', () => {
     assert.equal(captured.props.projectPath, '/work/project');
     assert.equal(captured.props.entrypoint, '/work/dist/index.js');
     assert.equal(captured.props.runSetup, fakeRunSetup, 'the injected runSetup must reach the app');
+    assert.equal(captured.props.runStatus, fakeRunStatus, 'the injected runStatus must reach the app');
+    assert.equal(captured.props.runUninstall, fakeRunUninstall, 'the injected runUninstall must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');
   });

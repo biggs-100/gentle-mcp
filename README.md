@@ -353,8 +353,15 @@ complete request, confirm, and read the result. The review screen is the only
 place that executes: nothing is written before its explicit confirm, and the
 running screen ignores every key (a setup cannot be cancelled halfway). The
 done screen lists what was registered (host config, plugin, external servers,
-backup) or the error with what to do next; Enter returns to the menu. Status
-and Uninstall still open placeholder screens (Esc or backspace goes back).
+backup) or the error with what to do next; Enter returns to the menu.
+
+Status is read-only: it prints whether the project is initialized, its path,
+name and creation date, and one line per recorded host setup (`claude ·
+gentle-mcp, engram`); `r` reloads it and Esc goes back. Uninstall is a
+four-screen flow: pick the host, confirm on a warning that names the host and
+says the config backup is restored, wait (keys ignored, like setup), and read
+the result (config path, backup, plugin and external servers removed, skills
+removed or kept) or the error with what to do next; Enter returns to the menu.
 
 The TUI needs a real terminal on both stdin and stdout. Piped or
 non-interactive stdio exits non-zero with

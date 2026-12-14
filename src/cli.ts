@@ -12,6 +12,7 @@ import {
   type SetupOptions,
 } from './server/setup.js';
 import { buildContext, defaultCatalogLoader } from './server/skills.js';
+import { summarizeStatus } from './server/status.js';
 
 interface Flags {
   project?: string;
@@ -213,16 +214,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'status') {
-    const state = new JsonStateStore().load(projectPath);
-    const summary = state === null
-      ? { initialized: false, projectPath }
-      : {
-          initialized: true,
-          projectPath: state.project.rootPath,
-          name: state.project.name,
-          createdAt: state.createdAt,
-          setups: state.setups,
-        };
+    const summary = summarizeStatus(new JsonStateStore(), projectPath);
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
   }

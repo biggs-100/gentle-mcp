@@ -3,14 +3,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 
+import { JsonStateStore } from '../adapters/json-state-store.js';
+import { summarizeStatus } from '../server/status.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
   setupHost,
+  uninstallHost,
   type SetupOptions,
 } from '../server/setup.js';
 import { VERSION } from '../version.js';
-import { TuiApp, type SetupDraft } from './app.js';
+import { TuiApp, type SetupDraft, type SetupHostChoice } from './app.js';
 
 /**
  * Build the SetupOptions for one TUI request: exactly what the CLI builds
@@ -42,12 +45,16 @@ export interface RunTuiDeps {
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
   render?: typeof render;
-  /** Project the setup registers for; defaults to the current directory. */
+  /** Project the actions target; defaults to the current directory. */
   projectPath?: string;
   /** Server entrypoint the setup registers; defaults to this build's dist/index.js. */
   entrypoint?: string;
   /** Runs one setup request; defaults to `setupHost` with the CLI's options. */
   runSetup?: (draft: SetupDraft) => Promise<unknown>;
+  /** Loads the status summary; defaults to the `status` command's own summary. */
+  runStatus?: () => unknown;
+  /** Runs one uninstall request; defaults to `uninstallHost` with the CLI's options. */
+  runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
 
 /**
@@ -65,6 +72,10 @@ export async function runTui({
   // async on purpose: a synchronous throw from the option builders becomes a
   // rejection the TUI renders, never an uncaught crash.
   runSetup = async (draft) => setupHost(draft.host ?? 'claude', optionsForDraft(draft, projectPath, entrypoint)),
+  runStatus = () => summarizeStatus(new JsonStateStore(), projectPath),
+  // Uninstall takes the same options the CLI builds for its branch: the
+  // project and entrypoint, with config and plugins dir left to their defaults.
+  runUninstall = async (host) => uninstallHost(host, { projectPath, entrypoint, dryRun: false }),
 }: RunTuiDeps = {}): Promise<number> {
   if (!stdin.isTTY || !stdout.isTTY) {
     process.stderr.write('gentle-mcp: the TUI needs an interactive terminal; use the setup flags instead\n');
@@ -74,7 +85,15 @@ export async function runTui({
   // `useApp()` inside the component, which already handles q/Esc): unmounting
   // from `onExit` makes the Exit menu item settle `waitUntilExit` the same way.
   const app = renderApp(
-    createElement(TuiApp, { version: VERSION, onExit: () => app.unmount(), projectPath, entrypoint, runSetup }),
+    createElement(TuiApp, {
+      version: VERSION,
+      onExit: () => app.unmount(),
+      projectPath,
+      entrypoint,
+      runSetup,
+      runStatus,
+      runUninstall,
+    }),
     { stdin, stdout },
   );
   await app.waitUntilExit();

@@ -16,7 +16,7 @@ const MENU_ITEMS: MenuItem[] = [
 
 const EXIT_INDEX = MENU_ITEMS.length - 1;
 
-/** Hosts the setup flow can register into: the value setupHost takes and its display name. */
+/** Hosts the setup and uninstall flows can target: the value they take and its display name. */
 export type SetupHostChoice = 'claude' | 'opencode';
 
 const HOSTS: Array<{ value: SetupHostChoice; label: string }> = [
@@ -68,10 +68,67 @@ export interface SetupSummary {
   context7Url?: string;
 }
 
-type SetupOutcome = { ok: true; result: SetupSummary } | { ok: false; error: string };
+/**
+ * The fields of `uninstallHost`'s result the done screen reads, structurally:
+ * every field is optional so a fake or a dry run renders what it returned.
+ */
+export interface UninstallSummary {
+  host?: string;
+  configPath?: string;
+  entrypoint?: string;
+  changed?: boolean;
+  dryRun?: boolean;
+  backupPath?: string;
+  pluginPath?: string;
+  pluginRemoved?: boolean;
+  pluginKept?: boolean;
+  engramRemoved?: boolean;
+  codegraphRemoved?: boolean;
+  context7Removed?: boolean;
+  skillsRemoved?: string[];
+  skillsKept?: string[];
+  workflowSkillRemoved?: boolean;
+  workflowSkillKept?: boolean;
+}
 
-/** Which screen of the setup flow is showing; `menu` is the shell's main list. */
-type Screen = 'menu' | 'host' | 'components' | 'review' | 'running' | 'done';
+/**
+ * The fields of the status summary the status screen reads, structurally: the
+ * TUI never imports the server module, so every field is optional.
+ */
+export interface StatusSetup {
+  configPath?: string;
+  entrypoint?: string;
+  registeredAt?: string;
+  engram?: unknown;
+  codegraph?: unknown;
+  context7?: unknown;
+}
+
+/** What the CLI `status` command prints, read structurally by the status screen. */
+export interface StatusSummary {
+  initialized?: boolean;
+  projectPath?: string;
+  name?: string;
+  createdAt?: string;
+  setups?: Record<string, StatusSetup>;
+}
+
+type SetupOutcome = { ok: true; result: SetupSummary } | { ok: false; error: string };
+type UninstallOutcome = { ok: true; result: UninstallSummary } | { ok: false; error: string };
+
+/** Which screen is showing; `menu` is the shell's main list. */
+type Screen =
+  | 'menu'
+  | 'host'
+  | 'components'
+  | 'review'
+  | 'running'
+  | 'done'
+  | 'status'
+  | 'uninstall-host'
+  | 'uninstall-confirm'
+  | 'uninstall-running'
+  | 'uninstall-done';
 
 const hostLabel = (host: SetupHostChoice | undefined): string =>
   HOSTS.find((candidate) => candidate.value === host)?.label ?? '(none)';
@@ -81,17 +138,37 @@ const yesNo = (value: boolean): string => (value ? 'yes' : 'no');
 const toSummary = (result: unknown): SetupSummary =>
   typeof result === 'object' && result !== null ? (result as SetupSummary) : {};
 
+const toUninstall = (result: unknown): UninstallSummary =>
+  typeof result === 'object' && result !== null ? (result as UninstallSummary) : {};
+
+const toStatus = (result: unknown): StatusSummary =>
+  typeof result === 'object' && result !== null ? (result as StatusSummary) : {};
+
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** The servers one host record says gentle-mcp registered there. */
+const setupServers = (setup: StatusSetup): string[] => [
+  'gentle-mcp',
+  ...(setup.engram !== undefined ? ['engram'] : []),
+  ...(setup.codegraph !== undefined ? ['codegraph'] : []),
+  ...(setup.context7 !== undefined ? ['context7'] : []),
+];
+
 export interface TuiAppProps {
   /** Installed gentle-mcp version, shown in the header. */
   version: string;
   /** Called when the user leaves the shell (Exit item, q or Escape on the menu). */
   onExit: () => void;
-  /** Project the setup registers for; shown on review. */
+  /** Project the actions target; shown on review and in the status screen. */
   projectPath?: string;
   /** Server entrypoint the setup registers; shown on review. */
   entrypoint?: string;
   /** Runs one setup request. Injected by `runTui` (and by tests). */
   runSetup?: (draft: SetupDraft) => Promise<unknown>;
+  /** Loads the project state summary. Injected by `runTui` (and by tests). */
+  runStatus?: () => unknown;
+  /** Runs one uninstall request. Injected by `runTui` (and by tests). */
+  runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
 
 /** A footer line: the keys that do something on the current screen. */
@@ -123,21 +200,65 @@ function Row({ active, children }: { active: boolean; children: ReactNode }) {
 }
 
 /**
- * The shell: a main menu plus the five-screen setup flow (host, components,
- * review, running, done). One question per screen; Esc always mirrors the
- * Back row; the request runs only after the review screen's explicit confirm.
+ * The waiting screen shared by setup and uninstall: a spinner and the running
+ * label. It owns its timer, so it starts on mount and stops on unmount.
  */
-export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: TuiAppProps) {
+function RunningPanel({ title, label }: { title: string; label: string }) {
+  const [frame, setFrame] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setFrame((current) => current + 1), 100);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <Panel title={title}>
+      <Text>
+        {SPINNER[frame % SPINNER.length]} {label}
+      </Text>
+      <Text dimColor>This cannot be cancelled; wait for it to finish.</Text>
+    </Panel>
+  );
+}
+
+/** The result screen shared by setup and uninstall: a verdict, its details, Enter back. */
+function ResultPanel({
+  title,
+  ok,
+  heading,
+  children,
+}: {
+  title: string;
+  ok: boolean;
+  heading: string;
+  children: ReactNode;
+}) {
+  return (
+    <Panel title={title}>
+      <Text color={ok ? 'green' : 'red'}>{heading}</Text>
+      {children}
+      <Keys>enter return to the menu</Keys>
+    </Panel>
+  );
+}
+
+/**
+ * The shell: a main menu plus the setup flow (host, components, review,
+ * running, done), the read-only status screen and the uninstall flow
+ * (host, confirm, running, done). One question per screen; Esc always goes
+ * back one screen; a request runs only after an explicit confirm.
+ */
+export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runUninstall }: TuiAppProps) {
   const { exit } = useApp();
   const [selected, setSelected] = useState(0);
-  const [placeholder, setPlaceholder] = useState<string | null>(null);
   const [screen, setScreen] = useState<Screen>('menu');
   const [hostIndex, setHostIndex] = useState(0);
   const [componentIndex, setComponentIndex] = useState(0);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [draft, setDraft] = useState<SetupDraft>(EMPTY_DRAFT);
   const [outcome, setOutcome] = useState<SetupOutcome | null>(null);
-  const [spinnerFrame, setSpinnerFrame] = useState(0);
+  const [status, setStatus] = useState<StatusSummary | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [uninstallHostIndex, setUninstallHostIndex] = useState(0);
+  const [uninstallOutcome, setUninstallOutcome] = useState<UninstallOutcome | null>(null);
 
   const leave = () => {
     onExit();
@@ -147,16 +268,8 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
   const projectPathLabel = projectPath ?? process.cwd();
   const entrypointLabel = entrypoint ?? 'dist/index.js (this build)';
 
-  // Spins only while setup runs; the cleanup clears the interval as soon as the
-  // screen changes, so a finished run leaves no timer behind.
-  useEffect(() => {
-    if (screen !== 'running') return;
-    const timer = setInterval(() => setSpinnerFrame((frame) => frame + 1), 100);
-    return () => clearInterval(timer);
-  }, [screen]);
-
   const startSetup = () => {
-    setSpinnerFrame(0);
+    setOutcome(null);
     setScreen('running');
     if (runSetup === undefined) {
       setOutcome({ ok: false, error: 'setup is not available in this build' });
@@ -169,15 +282,52 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
     Promise.resolve()
       .then(() => runSetup({ ...draft }))
       .then(
-      (result) => {
-        setOutcome({ ok: true, result: toSummary(result) });
-        setScreen('done');
-      },
-      (error: unknown) => {
-        setOutcome({ ok: false, error: error instanceof Error ? error.message : String(error) });
-        setScreen('done');
-      },
-    );
+        (result) => {
+          setOutcome({ ok: true, result: toSummary(result) });
+          setScreen('done');
+        },
+        (error: unknown) => {
+          setOutcome({ ok: false, error: errorMessage(error) });
+          setScreen('done');
+        },
+      );
+  };
+
+  const refreshStatus = () => {
+    if (runStatus === undefined) {
+      setStatus(null);
+      setStatusError('status is not available in this build');
+      return;
+    }
+    try {
+      setStatus(toStatus(runStatus()));
+      setStatusError(null);
+    } catch (error) {
+      setStatus(null);
+      setStatusError(errorMessage(error));
+    }
+  };
+
+  const startUninstall = (host: SetupHostChoice) => {
+    setUninstallOutcome(null);
+    setScreen('uninstall-running');
+    if (runUninstall === undefined) {
+      setUninstallOutcome({ ok: false, error: 'uninstall is not available in this build' });
+      setScreen('uninstall-done');
+      return;
+    }
+    Promise.resolve()
+      .then(() => runUninstall(host))
+      .then(
+        (result) => {
+          setUninstallOutcome({ ok: true, result: toUninstall(result) });
+          setScreen('uninstall-done');
+        },
+        (error: unknown) => {
+          setUninstallOutcome({ ok: false, error: errorMessage(error) });
+          setScreen('uninstall-done');
+        },
+      );
   };
 
   const backFromDone = () => {
@@ -189,16 +339,41 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
     setScreen('menu');
   };
 
+  const backFromUninstallDone = () => {
+    setUninstallOutcome(null);
+    setUninstallHostIndex(0);
+    setScreen('menu');
+  };
+
   useInput((input, key) => {
     const back = key.escape || key.backspace;
     const up = key.upArrow || input === 'k';
     const down = key.downArrow || input === 'j';
 
-    // Running ignores every key: no cancel, no exit, no navigation.
-    if (screen === 'running') return;
+    // A running operation ignores every key: no cancel, no exit, no navigation.
+    if (screen === 'running' || screen === 'uninstall-running') return;
 
-    if (placeholder !== null) {
-      if (back) setPlaceholder(null);
+    if (screen === 'status') {
+      if (input === 'r') refreshStatus();
+      else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'uninstall-host') {
+      if (up || down) setUninstallHostIndex((current) => (current + (up ? -1 : 1) + HOSTS.length) % HOSTS.length);
+      else if (key.return) setScreen('uninstall-confirm');
+      else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'uninstall-confirm') {
+      if (key.return) startUninstall(HOSTS[uninstallHostIndex].value);
+      else if (back) setScreen('uninstall-host');
+      return;
+    }
+
+    if (screen === 'uninstall-done') {
+      if (key.return) backFromUninstallDone();
       return;
     }
 
@@ -242,9 +417,116 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
     else if (key.return) {
       if (selected === EXIT_INDEX) leave();
       else if (MENU_ITEMS[selected].label === 'Setup') setScreen('host');
-      else setPlaceholder(MENU_ITEMS[selected].label);
+      else if (MENU_ITEMS[selected].label === 'Status') {
+        refreshStatus();
+        setScreen('status');
+      } else setScreen('uninstall-host');
     } else if (back || input === 'q') leave();
   });
+
+  const renderStatus = () => (
+    <Panel title="Status">
+      {statusError !== null ? (
+        <>
+          <Text color="red">Could not read the project state</Text>
+          <Text>{statusError}</Text>
+          <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+        </>
+      ) : status === null ? (
+        <Text dimColor>Loading...</Text>
+      ) : (
+        <>
+          <Text>Initialized: {yesNo(status.initialized === true)}</Text>
+          <Text>Project path: {status.projectPath ?? projectPathLabel}</Text>
+          {status.initialized === true ? (
+            <>
+              {status.name !== undefined ? <Text>Name: {status.name}</Text> : null}
+              {status.createdAt !== undefined ? <Text>Created: {status.createdAt}</Text> : null}
+              {Object.entries(status.setups ?? {}).map(([host, setup]) => (
+                <Text key={host}>
+                  {host} · {setupServers(setup ?? {}).join(', ')}
+                </Text>
+              ))}
+            </>
+          ) : (
+            <Text dimColor>No project state in {status.projectPath ?? projectPathLabel}</Text>
+          )}
+        </>
+      )}
+      <Keys>r refresh · esc back</Keys>
+    </Panel>
+  );
+
+  const renderUninstall = () => {
+    if (screen === 'uninstall-host') {
+      return (
+        <Panel title="Uninstall · host">
+          {HOSTS.map((host, index) => (
+            <Row key={host.value} active={index === uninstallHostIndex}>
+              {host.label}
+            </Row>
+          ))}
+          <Keys>↑/↓ or k/j move · enter select · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (screen === 'uninstall-confirm') {
+      const host = HOSTS[uninstallHostIndex].value;
+      return (
+        <Panel title="Uninstall · confirm">
+          <Text>
+            This removes gentle-mcp from {hostLabel(host)} and restores its config backup.
+          </Text>
+          <Text dimColor>
+            Every entry gentle-mcp recorded for that host goes with it (Engram, CodeGraph, Context7, the plugin and
+            copied skills). Servers someone else registered stay.
+          </Text>
+          <Text dimColor>Press Enter to confirm, Esc to go back.</Text>
+          <Keys>enter confirm · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (screen === 'uninstall-running') {
+      return (
+        <RunningPanel
+          title="Uninstall · running"
+          label={`Running uninstall for ${hostLabel(HOSTS[uninstallHostIndex].value)}...`}
+        />
+      );
+    }
+    // uninstall-done
+    if (uninstallOutcome === null) return null;
+    if (!uninstallOutcome.ok) {
+      return (
+        <ResultPanel title="Uninstall · result" ok={false} heading="Uninstall failed">
+          <Text>{uninstallOutcome.error}</Text>
+          <Text dimColor>Fix the error above (often a config permission) and try again.</Text>
+        </ResultPanel>
+      );
+    }
+    const result = uninstallOutcome.result;
+    const skillsRemoved = result.skillsRemoved ?? [];
+    const skillsKept = result.skillsKept ?? [];
+    return (
+      <ResultPanel title="Uninstall · result" ok heading="Uninstall complete">
+        {result.dryRun ? <Text dimColor>Dry run: nothing was written.</Text> : null}
+        {result.changed === false ? <Text dimColor>Nothing to change: the host config already matched.</Text> : null}
+        {result.configPath !== undefined ? <Text>Host config: {result.configPath}</Text> : null}
+        {result.backupPath !== undefined ? <Text>Backup of the previous config: {result.backupPath}</Text> : null}
+        {result.pluginPath !== undefined ? (
+          <Text>
+            Plugin: {result.pluginPath}
+            {result.pluginRemoved ? ' (removed)' : result.pluginKept ? ' (kept: not ours)' : ''}
+          </Text>
+        ) : null}
+        {result.engramRemoved ? <Text>Registered Engram: removed</Text> : null}
+        {result.codegraphRemoved ? <Text>Registered CodeGraph: removed</Text> : null}
+        {result.context7Removed ? <Text>Registered Context7: removed</Text> : null}
+        {skillsRemoved.length > 0 ? <Text>Skills removed: {skillsRemoved.join(', ')}</Text> : null}
+        {skillsKept.length > 0 ? <Text>Skills kept: {skillsKept.join(', ')}</Text> : null}
+      </ResultPanel>
+    );
+  };
 
   const renderSetup = () => {
     if (screen === 'host') {
@@ -293,31 +575,21 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
       );
     }
     if (screen === 'running') {
-      return (
-        <Panel title="Setup · running">
-          <Text>
-            {SPINNER[spinnerFrame % SPINNER.length]} Running setup for {hostLabel(draft.host)}...
-          </Text>
-          <Text dimColor>This cannot be cancelled; wait for it to finish.</Text>
-        </Panel>
-      );
+      return <RunningPanel title="Setup · running" label={`Running setup for ${hostLabel(draft.host)}...`} />;
     }
     // done
     if (outcome === null) return null;
     if (!outcome.ok) {
       return (
-        <Panel title="Setup · result">
-          <Text color="red">Setup failed</Text>
+        <ResultPanel title="Setup · result" ok={false} heading="Setup failed">
           <Text>{outcome.error}</Text>
           <Text dimColor>Fix the error above (often a missing binary or a config permission) and try again.</Text>
-          <Keys>enter return to the menu</Keys>
-        </Panel>
+        </ResultPanel>
       );
     }
     const result = outcome.result;
     return (
-      <Panel title="Setup · result">
-        <Text color="green">Setup complete</Text>
+      <ResultPanel title="Setup · result" ok heading="Setup complete">
         {result.dryRun ? <Text dimColor>Dry run: nothing was written.</Text> : null}
         {result.changed === false ? <Text dimColor>Nothing to change: the host config already matched.</Text> : null}
         {result.configPath !== undefined ? <Text>Host config: {result.configPath}</Text> : null}
@@ -327,9 +599,16 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
         {result.codegraphCommand !== undefined ? <Text>Registered CodeGraph: {result.codegraphCommand.join(' ')}</Text> : null}
         {result.context7Url !== undefined ? <Text>Registered Context7: {result.context7Url}</Text> : null}
         {result.backupPath !== undefined ? <Text>Backup: {result.backupPath}</Text> : null}
-        <Keys>enter return to the menu</Keys>
-      </Panel>
+      </ResultPanel>
     );
+  };
+
+  const renderScreen = () => {
+    if (screen === 'status') return renderStatus();
+    if (screen === 'uninstall-host' || screen === 'uninstall-confirm' || screen === 'uninstall-running' || screen === 'uninstall-done') {
+      return renderUninstall();
+    }
+    return renderSetup();
   };
 
   return (
@@ -338,12 +617,7 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup }: T
         gentle-mcp <Text dimColor>v{version}</Text>
       </Text>
       {screen !== 'menu' ? (
-        renderSetup()
-      ) : placeholder !== null ? (
-        <Panel title={placeholder}>
-          <Text dimColor>coming in the next slice</Text>
-          <Keys>esc/backspace back</Keys>
-        </Panel>
+        renderScreen()
       ) : (
         <>
           <Box borderStyle="round" borderColor="cyan" flexDirection="column" paddingX={1} marginTop={1}>
