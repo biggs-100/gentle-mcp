@@ -8,7 +8,7 @@ R1 · "Stop a correction that exceeds the context budget with a refusal that nam
 ## Done when
 
 ## Steps
-- [ ] T1 · Stop a correction that exceeds the context budget with a refusal that names abandon   R1
+- [x] T1 · Stop a correction that exceeds the context budget with a refusal that names abandon   R1 · tree:a957b0be37b4c4307bf5ed1a8007d684faed2f88
 
 ## History
 L1 · "Stop a correction that exceeds the context budget with a refusal that names abandon"
