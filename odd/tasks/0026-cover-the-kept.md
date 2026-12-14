@@ -8,7 +8,7 @@ R1 · "Cover the kept-plugin branch of the uninstall result in the TUI"
 ## Done when
 
 ## Steps
-- [ ] T1 · Cover the kept-plugin branch of the uninstall result in the TUI   R1
+- [x] T1 · Cover the kept-plugin branch of the uninstall result in the TUI   R1 · tree:027bbea425e1d03b544971731776613fed7ff468
 
 ## History
 L1 · "Cover the kept-plugin branch of the uninstall result in the TUI"
