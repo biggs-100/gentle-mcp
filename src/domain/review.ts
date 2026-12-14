@@ -1,9 +1,23 @@
 import { createHash } from 'node:crypto';
 
-export type ReviewLens = 'risk' | 'readability' | 'reliability' | 'resilience';
+import type { RiskAssessment, RiskLens, RiskTier } from './risk.js';
+
+// The lens union is owned by risk.ts (declared once, there); review.ts only
+// aliases the type. The runtime list and plan stay here because review.ts is
+// executed directly as TypeScript by the src-level tests, and a value import
+// of `./risk.js` cannot be resolved by Node's type stripping (only type-only
+// imports are erased) - so duplicating the literal at runtime would be the
+// alternative to a broken test run.
+export type ReviewLens = RiskLens;
 export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
 export type ReviewStatus = 'capturing' | 'verdict_ready' | 'correcting' | 'acknowledged';
 export type ReviewVerdict = 'approved' | 'changes_requested';
+
+export interface ReviewRisk {
+  readonly tier: RiskTier;
+  readonly reasons: readonly string[];
+  readonly requiredLenses: readonly ReviewLens[];
+}
 
 export interface FrozenFile {
   readonly path: string;
@@ -11,6 +25,7 @@ export interface FrozenFile {
   readonly size: number;
   readonly lineCount: number;
   readonly deleted?: boolean;
+  readonly binary?: boolean;
 }
 
 export interface Finding {
@@ -58,6 +73,7 @@ export interface ReviewEvidenceEvent {
   readonly diffSha256?: string;
   readonly ackBy?: string;
   readonly addressedCount?: number;
+  readonly riskTier?: RiskTier;
 }
 
 export interface Review {
@@ -71,6 +87,7 @@ export interface Review {
   readonly evidence: readonly ReviewEvidenceEvent[];
   readonly status: ReviewStatus;
   readonly verdict?: ReviewVerdict;
+  readonly risk?: ReviewRisk;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -92,6 +109,14 @@ export const REVIEW_EVIDENCE_KINDS: readonly ReviewEvidenceKind[] = [
   'acknowledged',
 ];
 export const REVIEW_EVIDENCE_GENESIS = '0'.repeat(64);
+export const RISK_TIERS: readonly RiskTier[] = ['passive', 'medium', 'high'];
+
+/** The lens plan a risk tier requires: none, risk only, or all four in canonical order. */
+export function requiredLensesForTier(tier: RiskTier): ReviewLens[] {
+  if (tier === 'passive') return [];
+  if (tier === 'medium') return ['risk'];
+  return [...REVIEW_LENSES];
+}
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
@@ -116,6 +141,7 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.diffSha256 !== undefined) payload.diffSha256 = event.diffSha256;
   if (event.ackBy !== undefined) payload.ackBy = event.ackBy;
   if (event.addressedCount !== undefined) payload.addressedCount = event.addressedCount;
+  if (event.riskTier !== undefined) payload.riskTier = event.riskTier;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -146,6 +172,7 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.diffSha256 !== undefined ? { diffSha256: draft.diffSha256 } : {}),
     ...(draft.ackBy !== undefined ? { ackBy: draft.ackBy } : {}),
     ...(draft.addressedCount !== undefined ? { addressedCount: draft.addressedCount } : {}),
+    ...(draft.riskTier !== undefined ? { riskTier: draft.riskTier } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -160,16 +187,20 @@ function appendEvidenceEvent(
 }
 
 /**
- * Verify the hash-linked evidence chain. A missing or empty chain (a review
- * persisted before evidence existed) verifies trivially — except in
- * `correcting` status, which never predates evidence: `correcting` is only
- * entered through `startCorrection`, which seeds the chain, so an empty
- * chain there is broken, not legacy. Transitions rebuild such a legacy
- * (non-correcting) chain deterministically before appending.
+ * Verify the hash-linked evidence chain. A missing or empty chain verifies
+ * trivially only for a genuine legacy review: one that predates evidence
+ * (no chain) AND predates risk (no stored risk). Legacy chains predate both.
+ * A `correcting` review never predates evidence (`startCorrection` seeds the
+ * chain), and a risk-carrying review never predates it either (`createReview`
+ * seeds the started event with the tier), so an empty chain beside either is
+ * broken, not legacy. Transitions rebuild a legacy chain deterministically
+ * before appending.
  */
 export function verifyReviewEvidence(review: Review): boolean {
   const evidence = review.evidence ?? [];
-  if (!Array.isArray(evidence) || evidence.length === 0) return review.status !== 'correcting';
+  if (!Array.isArray(evidence) || evidence.length === 0) {
+    return review.status !== 'correcting' && review.risk === undefined;
+  }
   for (let index = 0; index < evidence.length; index += 1) {
     const event = evidence[index];
     if (event.seq !== index) return false;
@@ -183,6 +214,13 @@ export function verifyReviewEvidence(review: Review): boolean {
   if (evidence[0].kind !== 'started') return false;
   const startedEvent = evidence[0];
   if (startedEvent.at !== review.createdAt) return false;
+  // The tier is part of the evidence chain: a stored risk downgraded after the
+  // fact no longer matches the started event, and a stored risk without its
+  // event is a broken chain, not a legacy review.
+  if (startedEvent.riskTier !== undefined) {
+    if (review.risk === undefined || review.risk.tier !== startedEvent.riskTier) return false;
+  }
+  if (review.risk !== undefined && startedEvent.riskTier !== review.risk.tier) return false;
 
   let cursor = 1;
   const findingEvents: ReviewEvidenceEvent[] = [];
@@ -326,6 +364,7 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       kind: 'started',
       at: review.createdAt,
       diffSha256: review.diffSha256,
+      ...(review.risk !== undefined ? { riskTier: review.risk.tier } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -378,10 +417,15 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
 
 function evidenceForTransition(review: Review): ReviewEvidenceEvent[] {
   const evidence = review.evidence ?? [];
-  // A correcting review always carries evidence (startCorrection seeds it);
-  // rebuilding an empty chain here would omit correction_started and strand
-  // the review on a chain that fails its own verification, so fail closed.
-  if ((!Array.isArray(evidence) || evidence.length === 0) && review.status === 'correcting') {
+  // A correcting review always carries evidence (startCorrection seeds it),
+  // and a risk-carrying one always does too (createReview seeds the started
+  // event with the tier): rebuilding an empty chain there would omit
+  // correction_started or mint a started event from the stored tier, so fail
+  // closed instead of reconstructing a chain that only agrees with itself.
+  if (
+    (!Array.isArray(evidence) || evidence.length === 0) &&
+    (review.status === 'correcting' || review.risk !== undefined)
+  ) {
     throw new Error('review evidence chain is broken');
   }
   if (!Array.isArray(evidence) || evidence.length === 0) {
@@ -409,6 +453,15 @@ export function cloneReview(review: Review): Review {
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map(cloneFinding),
     evidence: (review.evidence ?? []).map((event) => ({ ...event })),
+    ...(review.risk !== undefined
+      ? {
+          risk: {
+            tier: review.risk.tier,
+            reasons: [...review.risk.reasons],
+            requiredLenses: [...review.risk.requiredLenses],
+          },
+        }
+      : {}),
   };
 }
 
@@ -441,12 +494,16 @@ function validateFrozenFiles(
     if (file.deleted !== undefined && typeof file.deleted !== 'boolean') {
       throw fail(`${at}.deleted must be a boolean`);
     }
+    if (file.binary !== undefined && typeof file.binary !== 'boolean') {
+      throw fail(`${at}.binary must be a boolean`);
+    }
     return {
       path: file.path,
       sha256: file.sha256,
       size: file.size,
       lineCount: file.lineCount,
       ...(file.deleted ? { deleted: true } : {}),
+      ...(file.binary ? { binary: true } : {}),
     };
   });
 }
@@ -549,6 +606,17 @@ function validateFindingFields(finding: Finding, fail: (reason: string) => Error
   return { message };
 }
 
+function normalizeRisk(risk: RiskAssessment): ReviewRisk {
+  if (!RISK_TIERS.includes(risk.tier)) {
+    throw new Error(`invalid review: unknown risk tier ${String(risk.tier)}`);
+  }
+  return {
+    tier: risk.tier,
+    reasons: [...new Set(risk.reasons)].sort(),
+    requiredLenses: requiredLensesForTier(risk.tier),
+  };
+}
+
 export function createReview(input: {
   id: string;
   taskId?: string;
@@ -556,6 +624,7 @@ export function createReview(input: {
   diffSha256: string;
   filesChanged: readonly string[];
   frozenFiles?: readonly FrozenFile[];
+  risk?: RiskAssessment;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -575,6 +644,7 @@ export function createReview(input: {
     throw new Error('invalid review: filesChanged must be an array of strings');
   }
   const frozenFiles = validateFrozenFiles(input.frozenFiles ?? [], (reason) => new Error(`invalid review: ${reason}`));
+  const risk = input.risk !== undefined ? normalizeRisk(input.risk) : undefined;
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -591,9 +661,11 @@ export function createReview(input: {
         kind: 'started',
         at: input.now,
         diffSha256: input.diffSha256,
+        ...(risk !== undefined ? { riskTier: risk.tier } : {}),
       }),
     ],
     status: 'capturing',
+    ...(risk !== undefined ? { risk } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -738,12 +810,16 @@ export function capturedLenses(review: Review): ReviewLens[] {
 
 function missingLenses(review: Review): ReviewLens[] {
   const captured = new Set(capturedLenses(review));
-  return REVIEW_LENSES.filter((lens) => !captured.has(lens));
+  const required = review.risk?.requiredLenses ?? REVIEW_LENSES;
+  return required.filter((lens) => !captured.has(lens));
 }
 
 /**
- * The deterministic verdict: every lens must have been captured at least
- * once, and any unrefuted blocker finding makes it `changes_requested`.
+ * The deterministic verdict: every required lens must have been captured at
+ * least once, and any unrefuted blocker finding makes it `changes_requested`.
+ * The required set comes from the review's risk plan (all four for legacy
+ * reviews); a passive review requires none and therefore seals on zero
+ * findings unless a blocker was recorded.
  */
 export function verdictFor(review: Review): ReviewVerdict {
   const missing = missingLenses(review);
@@ -866,6 +942,40 @@ function frozenFilesEqual(left: FrozenFile, right: FrozenFile): boolean {
     left.lineCount === right.lineCount &&
     (left.deleted === true) === (right.deleted === true)
   );
+}
+
+/**
+ * Canonical projection of a frozen manifest for staleness comparison: the
+ * optional `deleted` flag is normalized to a boolean, so a manifest persisted
+ * by an older build compares equal to a fresh capture of the same bytes. The
+ * `binary` flag is deliberately excluded: it is manifest metadata, not
+ * identity - an older build stored a truly binary file without it, and a
+ * recapture sets it over the same sha256/size/lineCount, so including it would
+ * report a change that did not happen.
+ */
+export function canonicalFrozenManifest(files: readonly FrozenFile[]): string {
+  return JSON.stringify(
+    files.map((file) => ({
+      path: file.path,
+      sha256: file.sha256,
+      size: file.size,
+      lineCount: file.lineCount,
+      deleted: file.deleted === true,
+    })),
+  );
+}
+
+/**
+ * Whether a recaptured manifest differs from the stored one. A stored empty
+ * manifest is a legacy review persisted before frozen manifests existed: for
+ * those the diff hash alone governs (ADR 0009), so nothing is compared.
+ */
+export function frozenManifestMoved(
+  stored: readonly FrozenFile[],
+  recaptured: readonly FrozenFile[],
+): boolean {
+  if (stored.length === 0) return false;
+  return canonicalFrozenManifest(recaptured) !== canonicalFrozenManifest(stored);
 }
 
 export function validateCorrection(
@@ -1070,6 +1180,9 @@ function validateEvidenceEvents(
     ) {
       throw fail(`${at}.addressedCount must be a non-negative integer`);
     }
+    if (entry.riskTier !== undefined && (typeof entry.riskTier !== 'string' || !RISK_TIERS.includes(entry.riskTier as RiskTier))) {
+      throw fail(`${at}.riskTier is invalid`);
+    }
     for (const field of ['attestedBy', 'ackBy'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
@@ -1093,9 +1206,37 @@ function validateEvidenceEvents(
       ...(entry.diffSha256 !== undefined ? { diffSha256: entry.diffSha256 as string } : {}),
       ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
       ...(entry.addressedCount !== undefined ? { addressedCount: entry.addressedCount as number } : {}),
+      ...(entry.riskTier !== undefined ? { riskTier: entry.riskTier as RiskTier } : {}),
       hash: entry.hash,
     };
   });
+}
+
+function validateRisk(value: unknown, fail: (reason: string) => Error): ReviewRisk | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw fail('risk must be an object');
+  if (typeof value.tier !== 'string' || !RISK_TIERS.includes(value.tier as RiskTier)) throw fail('risk.tier is invalid');
+  const tier = value.tier as RiskTier;
+  if (!Array.isArray(value.reasons) || value.reasons.some((reason) => typeof reason !== 'string' || reason.trim().length === 0)) {
+    throw fail('risk.reasons must be an array of non-empty strings');
+  }
+  const reasons = value.reasons as string[];
+  const canonicalReasons = [...new Set(reasons)].sort();
+  if (reasons.length !== canonicalReasons.length || reasons.some((reason, index) => reason !== canonicalReasons[index])) {
+    throw fail('risk.reasons must be sorted and unique');
+  }
+  if (
+    !Array.isArray(value.requiredLenses) ||
+    value.requiredLenses.some((lens) => typeof lens !== 'string' || !REVIEW_LENSES.includes(lens as ReviewLens))
+  ) {
+    throw fail('risk.requiredLenses must be an array of valid lenses');
+  }
+  const requiredLenses = value.requiredLenses as ReviewLens[];
+  const expected = requiredLensesForTier(tier);
+  if (requiredLenses.length !== expected.length || requiredLenses.some((lens, index) => lens !== expected[index])) {
+    throw fail('risk.requiredLenses does not match the tier');
+  }
+  return { tier, reasons: [...reasons], requiredLenses: [...expected] };
 }
 
 /**
@@ -1122,6 +1263,7 @@ export function validateReviewShape(value: unknown): Review {
     throw fail('filesChanged must be an array of strings');
   }
   const frozenFiles = validateFrozenFiles((value.frozenFiles ?? []) as FrozenFile[], fail);
+  const risk = validateRisk(value.risk, fail);
   if (typeof value.status !== 'string' || !REVIEW_STATUSES.includes(value.status as ReviewStatus)) {
     throw fail('status is invalid');
   }
@@ -1157,6 +1299,10 @@ export function validateReviewShape(value: unknown): Review {
     return { ...finding, message };
   });
   const evidence = validateEvidenceEvents(value.evidence, fail);
+  // Risk is minted with its started event: an empty chain beside a stored tier
+  // is a hand-edited state, and verification would otherwise rebuild the event
+  // from that same tier and agree with itself. Legacy reviews carry neither.
+  if (risk !== undefined && evidence.length === 0) throw fail('risk requires an evidence chain');
   const status = value.status as ReviewStatus;
   if ((status === 'verdict_ready' || status === 'acknowledged') && value.verdict === undefined) {
     throw fail('verdict is required once a review is sealed');
@@ -1178,6 +1324,7 @@ export function validateReviewShape(value: unknown): Review {
     evidence,
     status,
     ...(value.verdict !== undefined ? { verdict: value.verdict as ReviewVerdict } : {}),
+    ...(risk !== undefined ? { risk } : {}),
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),

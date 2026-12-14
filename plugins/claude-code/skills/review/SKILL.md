@@ -1,14 +1,14 @@
 ---
 name: review
-description: Use before marking work done or committing, or when asked to review my diff or check this change. Start a gentle-mcp lite review first to fingerprint the diff, capture findings per lens in four separate passes, seal for a deterministic verdict, and acknowledge the outcome before closing the work.
+description: Use before marking work done or committing, or when asked to review my diff or check this change. Start a gentle-mcp lite review first to fingerprint the diff, capture findings per required lens in separate passes, seal for a deterministic verdict, and acknowledge the outcome before closing the work.
 ---
 
 # Review
 
-A lite review checks the working-tree diff through four lenses — risk,
-readability, reliability, resilience — and ends in a deterministic verdict:
-`changes_requested` when any unrefuted blocker was captured, otherwise
-`approved`.
+A lite review checks the working-tree diff through the lenses its risk tier
+requires — risk, readability, reliability, resilience — and ends in a
+deterministic verdict: `changes_requested` when any unrefuted blocker was
+captured, otherwise `approved`.
 The server enforces the state machine; the findings are yours.
 
 ## Procedure
@@ -19,20 +19,27 @@ The server enforces the state machine; the findings are yours.
    the diff fingerprint (`diffSha256`), the changed-file list, and a
    per-file manifest (`frozenFiles` with sha256, size and line count).
    Fixing code before starting means the review describes a diff that no
-   longer exists.
-2. Capture findings with `review_capture` in four separate passes — one
-   pass per lens, in the order risk, readability, reliability, resilience.
+   longer exists. The start also assesses the candidate's risk:
+   `review_assess` previews it without writing anything (tier, reasons,
+   required lenses). A passive candidate (documents only) starts freely;
+   a medium or high one refuses until you pass `consent: true`, which
+   accepts the tier and its lens plan for this review. The refusal names
+   the tier and the reasons and creates no review.
+2. Capture findings with `review_capture` in one separate pass per
+   required lens (the risk plan: none for passive, `risk` for medium, all
+   four for high), in canonical order risk, readability, reliability,
+   resilience.
    Work each lens on its own before moving on; when the host supports
    subagents or isolated sessions, run each lens in its own isolated
    session and pass that session's identity as `attestedBy`. Consult
    `references/lenses.md` for the short checklist per lens. Cite the
    frozen snapshot: a finding `path` must be one of the frozen files and
    `line` must exist in it — the server rejects citations outside the
-   snapshot. Record a finding for every pass even when the lens is clean
-   (severity `suggestion` with a short "no issue found" message is
-   fine): sealing requires at least one captured finding per lens.
-3. Seal with `review_seal` only when all four lenses are captured. Sealing
-   re-checks the diff fingerprint and computes the verdict.
+   snapshot. Record a finding for every required pass even when the lens
+   is clean (severity `suggestion` with a short "no issue found" message is
+   fine): sealing requires at least one captured finding per required lens.
+3. Seal with `review_seal` only when every required lens is captured.
+   Sealing re-checks the diff fingerprint and computes the verdict.
 4. Acknowledge with `review_ack` (pass `by` when you can name the reviewer).
    Acknowledging records the outcome; it does not fix code and does not
    transition any linked task.

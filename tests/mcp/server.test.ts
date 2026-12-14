@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -1231,8 +1231,10 @@ describe('review tools over stdio', () => {
   test('sealing with missing lenses fails ok:false naming the missing lenses', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      // A high-risk candidate (an executable script) requires all four lenses.
+      writeFileSync(join(project, 'deploy.sh'), '#!/bin/sh\n');
+      const started = await call('review_start', { projectPath: project, consent: true });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
       const captured = await call('review_capture', {
         projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'risk pass complete',
@@ -1243,6 +1245,67 @@ describe('review tools over stdio', () => {
       assert.equal(sealed.result?.isError, true, JSON.stringify(sealed.result));
       assert.equal(sealed.parsed?.ok, false);
       assert.match(String(sealed.parsed?.error), /missing lenses: readability, reliability, resilience/);
+    });
+  });
+
+  test('review_assess previews the risk tier: passive for a doc-only diff, medium for a source change', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'notes.md'), 'notes\n');
+      const passive = await call('review_assess', { projectPath: project });
+      assert.equal(passive.parsed?.ok, true, JSON.stringify(passive.result));
+      assert.equal(passive.parsed.assessment.tier, 'passive');
+      assert.deepEqual(passive.parsed.assessment.reasons, []);
+      assert.deepEqual(passive.parsed.assessment.requiredLenses, []);
+      assert.equal(passive.parsed.assessment.filesChangedCount, 1);
+      assert.match(String(passive.parsed.assessment.diffSha256), /^[0-9a-f]{64}$/);
+
+      writeFileSync(join(project, 'src-app.ts'), 'export const x = 1;\n');
+      const medium = await call('review_assess', { projectPath: project });
+      assert.equal(medium.parsed?.ok, true, JSON.stringify(medium.result));
+      assert.equal(medium.parsed.assessment.tier, 'medium');
+      assert.deepEqual(medium.parsed.assessment.reasons, ['source code']);
+      assert.deepEqual(medium.parsed.assessment.requiredLenses, ['risk']);
+    });
+  });
+
+  test('review_start refuses a medium candidate without consent and creates nothing; consent starts it', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const refused = await call('review_start', { projectPath: project });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /review risk is medium/);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'a refused start must create no review');
+
+      const started = await call('review_start', { projectPath: project, consent: true });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.equal(started.parsed.review.riskTier, 'medium');
+      assert.deepEqual(started.parsed.review.riskReasons, ['source code']);
+      assert.deepEqual(started.parsed.review.requiredLenses, ['risk']);
+    });
+  });
+
+  test('a passive diff starts without consent, seals approved with no findings and acknowledges', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const started = await call('review_start', { projectPath: project });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.equal(started.parsed.review.riskTier, 'passive');
+      assert.deepEqual(started.parsed.review.requiredLenses, []);
+      const reviewId = started.parsed.review.id as string;
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+      assert.equal(sealed.parsed.review.findings.length, 0);
+
+      const acked = await call('review_ack', { projectPath: project, reviewId });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed.review.status, 'acknowledged');
     });
   });
 

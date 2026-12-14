@@ -161,6 +161,7 @@ const frozenFileSchema = z.object({
   size: z.number(),
   lineCount: z.number(),
   deleted: z.boolean().optional(),
+  binary: z.boolean().optional(),
 });
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
@@ -180,6 +181,12 @@ const reviewEvidenceEventSchema = z.object({
   diffSha256: z.string().optional(),
   ackBy: z.string().optional(),
   addressedCount: z.number().int().optional(),
+  riskTier: z.enum(['passive', 'medium', 'high']).optional(),
+});
+const reviewRiskSchema = z.object({
+  tier: z.enum(['passive', 'medium', 'high']),
+  reasons: z.array(z.string()),
+  requiredLenses: z.array(reviewLensSchema),
 });
 const reviewSchema = z.object({
   id: z.string(),
@@ -192,6 +199,7 @@ const reviewSchema = z.object({
   evidence: z.array(reviewEvidenceEventSchema),
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
+  risk: reviewRiskSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -215,6 +223,9 @@ const reviewSummarySchema = z.object({
   inCorrection: z.boolean(),
   correctionValidated: z.boolean(),
   capturedLenses: z.array(reviewLensSchema),
+  riskTier: z.enum(['passive', 'medium', 'high']).optional(),
+  riskReasons: z.array(z.string()).optional(),
+  requiredLenses: z.array(reviewLensSchema),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -227,6 +238,19 @@ const reviewStartOutputSchema = z.union([
 ]);
 const reviewListOutputSchema = z.union([
   z.object({ ok: z.literal(true), reviews: z.array(reviewSummarySchema) }),
+  toolErrorSchema,
+]);
+const reviewAssessOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    assessment: z.object({
+      tier: z.enum(['passive', 'medium', 'high']),
+      reasons: z.array(z.string()),
+      requiredLenses: z.array(reviewLensSchema),
+      filesChangedCount: z.number(),
+      diffSha256: z.string(),
+    }),
+  }),
   toolErrorSchema,
 ]);
 const taskOutputSchema = z.union([z.object({ ok: z.literal(true), task: taskSchema }), toolErrorSchema]);
@@ -441,20 +465,44 @@ export function createServer(
   server.registerTool(
     'review_start',
     {
-      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD) and fingerprint it. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent: true, which is the consent envelope for this candidate (use review_assess to preview the tier and reasons without writing anything). Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
         taskId: z.string().optional(),
         baseRef: z.string().optional(),
+        consent: z
+          .boolean()
+          .optional()
+          .describe('Required for medium/high risk candidates: true accepts the tier and its required lenses for this review'),
       }),
       outputSchema: reviewStartOutputSchema,
     },
-    async ({ projectPath, taskId, baseRef }) => {
+    async ({ projectPath, taskId, baseRef, consent }) => {
       try {
         return success({
-          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef }),
+          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef, consent }),
         });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_assess',
+    {
+      description: 'Assess the risk of the current review candidate without writing anything: returns the tier (passive/medium/high), the reasons that drove it, the required review lenses, the changed-file count and the diff fingerprint. Read-only preview for review_start consent.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        baseRef: z.string().optional(),
+      }),
+      outputSchema: reviewAssessOutputSchema,
+    },
+    async ({ projectPath, baseRef }) => {
+      try {
+        return success({ assessment: await reviews.assess(resolve(projectPath ?? process.cwd()), { baseRef }) });
       } catch (error) {
         return failure(error);
       }
@@ -532,7 +580,7 @@ export function createServer(
   server.registerTool(
     'review_seal',
     {
-      description: 'Seal a review: requires at least one finding per lens and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
+      description: 'Seal a review: requires one finding per required lens (none for passive, risk for medium, all four for high) and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -773,7 +821,7 @@ export function createServer(
     'review-session',
     {
       title: 'Run a lite review',
-      description: 'Review the current diff in four lenses and seal a deterministic verdict.',
+      description: 'Review the current diff across the required lenses and seal a deterministic verdict.',
       argsSchema: z.object({
         focus: z.string().optional().describe('Optional focus: paths, risk area, or concern to emphasize'),
       }),
@@ -787,7 +835,7 @@ export function createServer(
             text: [
               `Run a gentle-mcp lite review${focus ? ` with focus: ${focus}` : ''}.`,
               'Call review_start first so the diff fingerprint is captured before any fixes.',
-              'Then capture findings in four separate passes — risk, readability, reliability, resilience — citing concrete file:line evidence. A lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
+              'Then capture findings in separate passes per required lens (the risk plan: none for passive, risk for medium, all four for high) citing concrete file:line evidence. A required lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
               'Seal the review: an unrefuted blocker yields changes_requested, anything else approved; refuted blockers are excluded — use review_refute while capturing to refute one. If sealing reports stale, the diff moved — start a NEW review, never edit captured findings.',
               'Acknowledge the review only after reading the verdict; acknowledging records the outcome and does not fix code.',
             ].join('\n'),

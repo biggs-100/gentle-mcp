@@ -48,6 +48,9 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map((finding) => ({ ...finding })),
     evidence: (review.evidence ?? []).map((event) => ({ ...event })),
+    ...(review.risk !== undefined
+      ? { risk: { tier: review.risk.tier, reasons: [...review.risk.reasons], requiredLenses: [...review.risk.requiredLenses] } }
+      : {}),
   }));
 }
 
@@ -207,10 +210,48 @@ function parseTasks(value: unknown): Task[] {
 }
 
 const REVIEW_LENSES = new Set(['risk', 'readability', 'reliability', 'resilience']);
+const REVIEW_LENS_ORDER = ['risk', 'readability', 'reliability', 'resilience'] as const;
+const RISK_TIERS = new Set(['passive', 'medium', 'high']);
 const FINDING_SEVERITIES = new Set(['blocker', 'warning', 'suggestion']);
 const REVIEW_STATUSES = new Set(['capturing', 'verdict_ready', 'correcting', 'acknowledged']);
 const REVIEW_VERDICTS = new Set(['approved', 'changes_requested']);
 const REVIEW_EVIDENCE_KINDS = new Set(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged']);
+
+function expectedLensesForTier(tier: string): string[] {
+  if (tier === 'passive') return [];
+  if (tier === 'medium') return ['risk'];
+  return [...REVIEW_LENS_ORDER];
+}
+
+function parseRisk(value: unknown, at: string): Review['risk'] {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw invalid(`${at}.risk must be an object`);
+  if (typeof value.tier !== 'string' || !RISK_TIERS.has(value.tier)) throw invalid(`${at}.risk.tier is invalid`);
+  if (!Array.isArray(value.reasons) || value.reasons.some((reason) => typeof reason !== 'string' || reason.trim().length === 0)) {
+    throw invalid(`${at}.risk.reasons must be an array of non-empty strings`);
+  }
+  const reasons = value.reasons as string[];
+  const canonicalReasons = [...new Set(reasons)].sort();
+  if (reasons.length !== canonicalReasons.length || reasons.some((reason, index) => reason !== canonicalReasons[index])) {
+    throw invalid(`${at}.risk.reasons must be sorted and unique`);
+  }
+  if (
+    !Array.isArray(value.requiredLenses) ||
+    value.requiredLenses.some((lens) => typeof lens !== 'string' || !REVIEW_LENSES.has(lens))
+  ) {
+    throw invalid(`${at}.risk.requiredLenses must be an array of valid lenses`);
+  }
+  const expected = expectedLensesForTier(value.tier);
+  const requiredLenses = value.requiredLenses as string[];
+  if (requiredLenses.length !== expected.length || requiredLenses.some((lens, index) => lens !== expected[index])) {
+    throw invalid(`${at}.risk.requiredLenses does not match the tier`);
+  }
+  return {
+    tier: value.tier as NonNullable<Review['risk']>['tier'],
+    reasons: [...reasons],
+    requiredLenses: [...expected] as NonNullable<Review['risk']>['requiredLenses'],
+  };
+}
 
 /**
  * Validate persisted review entries. The narrow checks are duplicated here
@@ -263,12 +304,16 @@ function parseReviews(value: unknown): Review[] {
       if (file.deleted !== undefined && typeof file.deleted !== 'boolean') {
         throw invalid(`${fileAt}.deleted must be a boolean`);
       }
+      if (file.binary !== undefined && typeof file.binary !== 'boolean') {
+        throw invalid(`${fileAt}.binary must be a boolean`);
+      }
       return {
         path: file.path,
         sha256: file.sha256,
         size: file.size,
         lineCount: file.lineCount,
         ...(file.deleted ? { deleted: true as const } : {}),
+        ...(file.binary ? { binary: true as const } : {}),
       };
     });
     if (typeof entry.status !== 'string' || !REVIEW_STATUSES.has(entry.status)) throw invalid(`${at}.status is invalid`);
@@ -450,6 +495,9 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.addressedCount must be a non-negative integer`);
       }
+      if (item.riskTier !== undefined && (typeof item.riskTier !== 'string' || !RISK_TIERS.has(item.riskTier))) {
+        throw invalid(`${itemAt}.riskTier is invalid`);
+      }
       return {
         seq: item.seq,
         kind: item.kind as Review['evidence'][number]['kind'],
@@ -467,9 +515,14 @@ function parseReviews(value: unknown): Review[] {
         ...(item.diffSha256 !== undefined ? { diffSha256: item.diffSha256 as string } : {}),
         ...(item.ackBy !== undefined ? { ackBy: item.ackBy as string } : {}),
         ...(item.addressedCount !== undefined ? { addressedCount: item.addressedCount as number } : {}),
+        ...(item.riskTier !== undefined ? { riskTier: item.riskTier as NonNullable<Review['evidence'][number]['riskTier']> } : {}),
         hash: item.hash,
       };
     });
+    const risk = parseRisk(entry.risk, at);
+    // Risk is minted with its started event: an empty chain beside a stored
+    // tier is a hand-edited state. Legacy reviews carry neither.
+    if (risk !== undefined && evidence.length === 0) throw invalid(`${at}: risk requires an evidence chain`);
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
@@ -481,6 +534,7 @@ function parseReviews(value: unknown): Review[] {
       evidence,
       status: entry.status as Review['status'],
       ...(entry.verdict !== undefined ? { verdict: entry.verdict as Review['verdict'] } : {}),
+      ...(risk !== undefined ? { risk } : {}),
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
       ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),

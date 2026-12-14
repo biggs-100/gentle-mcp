@@ -104,6 +104,7 @@ export function freezeFileEntry(rootReal: string, rel: string): FrozenFile {
   const fileHash = createHash('sha256');
   let lineCount = 0;
   let lastByte = -1;
+  let binary = false;
   let fd: number | undefined;
   try {
     fd = openSync(real, 'r');
@@ -112,6 +113,7 @@ export function freezeFileEntry(rootReal: string, rel: string): FrozenFile {
     while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
       const chunk = buffer.subarray(0, bytesRead);
       fileHash.update(chunk);
+      if (!binary && chunk.includes(0)) binary = true;
       for (let at = chunk.indexOf(10); at !== -1; at = chunk.indexOf(10, at + 1)) lineCount += 1;
       if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
     }
@@ -122,7 +124,13 @@ export function freezeFileEntry(rootReal: string, rel: string): FrozenFile {
     if (fd !== undefined) closeSync(fd);
   }
   if (stat.size > 0 && lastByte !== 10) lineCount += 1;
-  return { path: rel, sha256: fileHash.digest('hex'), size: stat.size, lineCount };
+  return {
+    path: rel,
+    sha256: fileHash.digest('hex'),
+    size: stat.size,
+    lineCount,
+    ...(binary ? { binary: true } : {}),
+  };
 }
 
 /**

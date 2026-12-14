@@ -9,15 +9,19 @@ import { promisify } from 'node:util';
 
 import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
+import { assessRisk, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
   REVIEW_EVIDENCE_GENESIS,
   acknowledgeReview,
+  canonicalFrozenManifest,
   captureFinding,
   capturedLenses,
   createReview,
+  frozenManifestMoved,
   hashEvidenceEvent,
   markFindingAddressed,
   refuteFinding,
+  requiredLensesForTier,
   sealReview,
   startCorrection,
   validateCorrection,
@@ -542,6 +546,25 @@ describe('frozen candidate manifest', () => {
       /invalid review shape: frozenFiles\[0\]\.sha256/,
     );
   });
+
+  test('the canonical manifest projection ignores the binary flag', () => {
+    const stored = [{ path: 'logo.png', sha256: SHA, size: 4, lineCount: 1 }];
+    const withFlag = (binary: boolean) => [{ path: 'logo.png', sha256: SHA, size: 4, lineCount: 1, binary }];
+    assert.equal(canonicalFrozenManifest(stored), canonicalFrozenManifest(withFlag(false)));
+    assert.equal(canonicalFrozenManifest(stored), canonicalFrozenManifest(withFlag(true)));
+  });
+
+  test('a manifest persisted without binary flags is not stale against a fresh capture of the same bytes', () => {
+    const stored = [{ path: 'logo.png', sha256: SHA, size: 4, lineCount: 1 }];
+    // A binary file entry written by an older build has no flag; the recapture
+    // of the same bytes sets binary:true. That is not a moved manifest.
+    const recaptured = [{ path: 'logo.png', sha256: SHA, size: 4, lineCount: 1, binary: true }];
+    assert.equal(frozenManifestMoved(stored, recaptured), false);
+    assert.equal(frozenManifestMoved(recaptured, stored), false);
+    assert.equal(frozenManifestMoved(stored, [{ ...stored[0], sha256: 'b'.repeat(64) }]), true);
+    assert.equal(frozenManifestMoved(stored, [{ ...stored[0], size: 5 }]), true);
+    assert.equal(frozenManifestMoved([], recaptured), false, 'a legacy empty manifest is governed by the diff hash alone');
+  });
 });
 
 describe('correction round', () => {
@@ -768,6 +791,46 @@ describe('correction round', () => {
         T_VALIDATED,
       ),
       /outside the scope of blocker findings: src\/other\.ts/,
+    );
+  });
+
+  test('validateCorrection ignores a binary flag a recapture adds to an entry an older build stored without it', () => {
+    const binaryFrozen = { path: 'assets/logo.png', sha256: '8'.repeat(64), size: 40, lineCount: 1 };
+    let review = createReview({
+      id: 'r-corr-binary',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'assets/logo.png'],
+      frozenFiles: [appFrozen, binaryFrozen],
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    review = markFindingAddressed(startCorrection(sealReview(review, EVEN_LATER), T_CORRECTION), 0, {
+      by: 'fixer',
+      now: T_ADDRESSED,
+    });
+    // The uncited binary file is unchanged: the recapture only sets the flag the
+    // older manifest never stored. A flag-only difference must not count as a
+    // change outside the blocker scope.
+    const validated = validateCorrection(
+      review,
+      { diffSha256: NEW_SHA, frozenFiles: [appFixed, { ...binaryFrozen, binary: true }] },
+      T_VALIDATED,
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    // The cited file must still have changed for real: a flag-only difference on
+    // it does not satisfy the "must have changed" rule.
+    assert.throws(
+      () => validateCorrection(
+        addressed(),
+        { diffSha256: NEW_SHA, frozenFiles: [{ ...appFrozen, binary: true }, otherFrozen] },
+        T_VALIDATED,
+      ),
+      /blocker-cited file unchanged by correction: src\/app\.ts/,
     );
   });
 
@@ -1392,6 +1455,184 @@ describe('project state reviews field', () => {
   });
 });
 
+describe('risk plan and consent', () => {
+  const passiveRisk = assessRisk([{ path: 'README.md', size: 1 }]);
+  const mediumRisk = assessRisk([{ path: 'src/app.ts', size: 1 }]);
+  const highRisk = assessRisk([{ path: '.env', size: 1 }]);
+
+  // risk.ts owns the plan; review.ts keeps a runtime copy only because its
+  // value import cannot be resolved when this test file runs as TypeScript.
+  // This guard is what keeps the two copies from drifting apart silently.
+  test('review.ts lens plan agrees with the single owner in risk.ts', () => {
+    for (const tier of ['passive', 'medium', 'high'] as const) {
+      assert.deepEqual(requiredLensesForTier(tier), requiredLensesForTierFromRisk(tier), `${tier} plan`);
+    }
+  });
+
+  function reviewWithRisk(risk = mediumRisk): Review {
+    return createReview({
+      id: 'r-risk',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      risk,
+      now: NOW,
+    });
+  }
+
+  test('createReview stores the risk assessment normalized: reasons sorted unique and lenses canonical', () => {
+    const review = createReview({
+      id: 'r-risk-normalized',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      risk: {
+        tier: 'high',
+        reasons: ['source code', 'auth path', 'auth path'],
+        requiredLenses: ['resilience', 'risk', 'readability', 'reliability'],
+      },
+      now: NOW,
+    });
+    assert.deepEqual(review.risk, {
+      tier: 'high',
+      reasons: ['auth path', 'source code'],
+      requiredLenses: ['risk', 'readability', 'reliability', 'resilience'],
+    });
+  });
+
+  test('a passive review seals approved with zero findings', () => {
+    const review = createReview({ id: 'r-passive', baseRef: 'HEAD', diffSha256: SHA, filesChanged: ['README.md'], risk: passiveRisk, now: NOW });
+    assert.deepEqual(review.risk?.requiredLenses, []);
+    assert.equal(verdictFor(review), 'approved');
+    const sealed = sealReview(review, LATER);
+    assert.equal(sealed.verdict, 'approved');
+    assert.equal(sealed.findings.length, 0);
+    assert.equal(verifyReviewEvidence(sealed), true);
+  });
+
+  test('a medium review cannot seal with zero findings but seals once the risk lens has a finding', () => {
+    const review = reviewWithRisk(mediumRisk);
+    assert.throws(() => verdictFor(review), /review is incomplete: missing lenses: risk/);
+    const withFinding = captureFinding(review, finding('risk'), LATER);
+    assert.equal(verdictFor(withFinding), 'approved');
+    assert.equal(sealReview(withFinding, EVEN_LATER).verdict, 'approved');
+  });
+
+  test('a high review requires all four lenses and legacy reviews without risk do too', () => {
+    const high = reviewWithRisk(highRisk);
+    const partial = captureFinding(high, finding('risk'), LATER);
+    assert.throws(
+      () => verdictFor(partial),
+      /review is incomplete: missing lenses: readability, reliability, resilience/,
+    );
+    assert.throws(
+      () => verdictFor(baseReview()),
+      /review is incomplete: missing lenses: risk, readability, reliability, resilience/,
+    );
+    let complete = high;
+    for (const lens of ['risk', 'readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      complete = captureFinding(complete, finding(lens), LATER);
+    }
+    assert.equal(verdictFor(complete), 'approved');
+  });
+
+  test('the started event carries the risk tier and a downgraded stored tier breaks verification and the next transition', () => {
+    const review = reviewWithRisk(mediumRisk);
+    assert.equal(review.evidence[0].riskTier, 'medium');
+    assert.equal(baseReview().evidence[0].riskTier, undefined, 'legacy reviews carry no tier in the started event');
+    assert.equal(verifyReviewEvidence(review), true);
+
+    const downgraded: Review = { ...review, risk: { ...review.risk!, tier: 'passive' } };
+    assert.equal(verifyReviewEvidence(downgraded), false);
+    assert.throws(() => captureFinding(downgraded, finding('risk'), LATER), /evidence chain is broken/);
+  });
+
+  test('a persisted risk without its started-event tier is a broken chain', () => {
+    const review = reviewWithRisk(mediumRisk);
+    const stripped: Review = {
+      ...review,
+      evidence: review.evidence.map((event, index) => {
+        if (index !== 0) return event;
+        const { riskTier: _tier, ...rest } = event;
+        return { ...rest, hash: hashEvidenceEvent({ ...rest, hash: '' } as ReviewEvidenceEvent) };
+      }),
+    };
+    assert.equal(verifyReviewEvidence(stripped), false);
+  });
+
+  test('a risk-carrying review stripped of evidence is rejected by the shape parser; a legacy review without risk still loads', () => {
+    const review = reviewWithRisk(highRisk);
+    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = review;
+    assert.throws(() => validateReviewShape(rawWithoutEvidence), /risk requires an evidence chain/);
+
+    const { evidence: _legacyEvidence, ...rawLegacy } = baseReview();
+    const legacy = validateReviewShape(rawLegacy);
+    assert.deepEqual(legacy.evidence, []);
+    assert.equal(verifyReviewEvidence(legacy), true);
+  });
+
+  test('a hand-edited risk review with an empty chain fails verification and cannot seal or capture', () => {
+    const review = reviewWithRisk(highRisk);
+    const forged: Review = {
+      ...review,
+      evidence: [],
+      risk: { tier: 'passive', reasons: [], requiredLenses: [] },
+    };
+    assert.equal(verifyReviewEvidence(forged), false);
+    assert.throws(() => sealReview(forged, LATER), /evidence chain is broken/);
+    assert.throws(() => captureFinding(forged, finding('risk'), LATER), /evidence chain is broken/);
+    // The stored tier is what makes it impossible: the same review without
+    // risk is a legacy review and still rebuilds.
+    const { risk: _storedRisk, ...legacyRaw } = forged;
+    const legacy = legacyRaw as Review;
+    assert.equal(verifyReviewEvidence(legacy), true);
+    assert.equal(verifyReviewEvidence(captureFinding(legacy, finding('risk'), LATER)), true);
+  });
+
+  test('validateReviewShape rejects a lens plan that does not match the tier and unsorted reasons', () => {
+    const review = reviewWithRisk(mediumRisk);
+    assert.deepEqual(validateReviewShape(review), review);
+    assert.throws(
+      () => validateReviewShape({ ...review, risk: { ...review.risk!, requiredLenses: ['risk', 'readability'] } }),
+      /risk\.requiredLenses does not match the tier/,
+    );
+    assert.throws(
+      () => validateReviewShape({ ...review, risk: { ...review.risk!, reasons: ['source code', 'auth path'] } }),
+      /risk\.reasons/,
+    );
+    assert.throws(() => validateReviewShape({ ...review, risk: { ...review.risk!, tier: 'extreme' } }), /risk\.tier/);
+    const persisted = {
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    };
+    assert.deepEqual(parseProjectState(persisted).reviews[0].risk, review.risk);
+    assert.throws(
+      () => parseProjectState({ ...persisted, reviews: [{ ...review, risk: { ...review.risk!, requiredLenses: [] } }] }),
+      /risk\.requiredLenses does not match the tier/,
+    );
+  });
+
+  test('validateReviewShape accepts an optional binary frozen flag and rejects a non-boolean', () => {
+    const review = createReview({
+      id: 'r-binary',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['logo.png'],
+      frozenFiles: [{ path: 'logo.png', sha256: SHA, size: 4, lineCount: 1, binary: true }],
+      now: NOW,
+    });
+    assert.equal(validateReviewShape(review).frozenFiles[0].binary, true);
+    assert.throws(
+      () => validateReviewShape({ ...review, frozenFiles: [{ ...review.frozenFiles[0], binary: 'yes' }] }),
+      /binary must be a boolean/,
+    );
+  });
+});
+
 const execFileAsync = promisify(execFile);
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
@@ -1590,6 +1831,14 @@ describe('git diff capture adapter', () => {
     assert.equal(noTrailing.sha256, createHash('sha256').update('alpha\nbeta').digest('hex'));
     assert.equal(noTrailing.size, 10);
     assert.equal(noTrailing.lineCount, 2);
+  });
+
+  test('freezeFileEntry marks a file containing NUL bytes as binary and leaves a text file unflagged', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gentle-mcp-freeze-'));
+    writeFileSync(join(root, 'image.bin'), Buffer.from([0x61, 0x00, 0x62]));
+    assert.equal(freezeFileEntry(root, 'image.bin').binary, true);
+    writeFileSync(join(root, 'plain.txt'), 'no NUL here\n');
+    assert.equal(freezeFileEntry(root, 'plain.txt').binary, undefined);
   });
 
   test('freezeFileEntry records a missing path as deleted with the empty hash', () => {

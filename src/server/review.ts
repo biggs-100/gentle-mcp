@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 
 import { captureDiff as captureDiffAdapter, type CaptureDiff } from '../adapters/git-diff.js';
 import { initialState, withReviews, type ProjectState } from '../domain/project-state.js';
+import { assessRisk, type RiskAssessment, type RiskTier } from '../domain/risk.js';
 import {
   acknowledgeReview as acknowledgeReviewInDomain,
   captureFinding as captureFindingInDomain,
   capturedLenses,
   cloneReview,
   createReview as createReviewInDomain,
+  frozenManifestMoved,
   markFindingAddressed as markFindingAddressedInDomain,
   refuteFinding as refuteFindingInDomain,
   sealReview as sealReviewInDomain,
@@ -15,6 +17,7 @@ import {
   validateCorrection as validateCorrectionInDomain,
   verdictFor,
   verifyReviewEvidence,
+  REVIEW_LENSES,
   type Finding,
   type FindingSeverity,
   type Review,
@@ -47,6 +50,9 @@ export interface ReviewSummary {
   inCorrection: boolean;
   correctionValidated: boolean;
   capturedLenses: ReviewLens[];
+  riskTier?: RiskTier;
+  riskReasons?: string[];
+  requiredLenses: ReviewLens[];
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -74,6 +80,8 @@ export function summarizeReview(review: Review): ReviewSummary {
     inCorrection: review.status === 'correcting',
     correctionValidated: (review.evidence ?? []).some((event) => event.kind === 'correction_validated'),
     capturedLenses: capturedLenses(review),
+    ...(review.risk !== undefined ? { riskTier: review.risk.tier, riskReasons: [...review.risk.reasons] } : {}),
+    requiredLenses: [...(review.risk?.requiredLenses ?? REVIEW_LENSES)],
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
@@ -133,11 +141,20 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   return {
     async start(
       projectRoot: string,
-      input: { taskId?: string; baseRef?: string },
+      input: { taskId?: string; baseRef?: string; consent?: boolean },
     ): Promise<ReviewSummary> {
       // Capture before loading: no snapshot is held across the git await, so
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
+      const assessment = assessRisk(captured.frozenFiles ?? []);
+      // Consent is the human's decision about THIS candidate: a medium or high
+      // tier refuses to start until the caller passes consent, and a refused
+      // start writes nothing (the lock below is never entered).
+      if (assessment.tier !== 'passive' && input.consent !== true) {
+        throw new Error(
+          `review risk is ${assessment.tier} (${assessment.reasons.join(', ')}): call review_start with consent: true to proceed, or leave this candidate unreviewed`,
+        );
+      }
       return locked(store, projectRoot, () => {
         const existing = store.load(projectRoot);
         if (input.taskId !== undefined) {
@@ -152,11 +169,26 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           diffSha256: captured.diffSha256,
           filesChanged: captured.filesChanged,
           frozenFiles: captured.frozenFiles ?? [],
+          risk: assessment,
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));
         return summarizeReview(review);
       });
+    },
+
+    /** Assess the candidate without writing anything: the consent envelope's preview. */
+    async assess(
+      projectRoot: string,
+      input: { baseRef?: string } = {},
+    ): Promise<RiskAssessment & { filesChangedCount: number; diffSha256: string }> {
+      const captured = await captureDiff(projectRoot, input.baseRef);
+      const assessment = assessRisk(captured.frozenFiles ?? []);
+      return {
+        ...assessment,
+        filesChangedCount: captured.filesChanged.length,
+        diffSha256: captured.diffSha256,
+      };
     },
 
     capture(projectRoot: string, reviewId: string, input: CaptureFindingInput): Review {
@@ -219,9 +251,9 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         assertSealable(review);
         // Legacy reviews persisted before frozen manifests existed have an
         // empty manifest; for those the diff hash alone governs (ADR 0009).
-        const manifestChanged =
-          review.frozenFiles.length > 0 &&
-          JSON.stringify(recaptured.frozenFiles ?? []) !== JSON.stringify(review.frozenFiles);
+        // The comparison is canonical: a manifest stored by an older build
+        // without the optional `binary` flag still matches the same bytes.
+        const manifestChanged = frozenManifestMoved(review.frozenFiles, recaptured.frozenFiles ?? []);
         if (recaptured.diffSha256 !== review.diffSha256 || manifestChanged) {
           throw new Error('review is stale: diff changed since capture');
         }

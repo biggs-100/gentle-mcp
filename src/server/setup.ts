@@ -789,7 +789,7 @@ async function verifyStdioCommand(
 export async function verifyEntrypoint(entrypoint: string, projectPath: string = process.cwd()): Promise<void> {
   await verifyStdioCommand(
     [process.execPath, resolve(entrypoint)],
-    ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'review_start', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list', 'skills_list', 'skills_get', 'context_get'],
+    ['health', 'project_init', 'setup_status', 'task_create', 'task_list', 'task_get', 'task_transition', 'task_attach_evidence', 'review_start', 'review_assess', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list', 'skills_list', 'skills_get', 'context_get'],
     'entrypoint',
     projectPath,
   );

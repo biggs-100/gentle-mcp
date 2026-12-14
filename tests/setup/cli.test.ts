@@ -1350,6 +1350,59 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
       updatedAt: '2026-01-01T00:00:00.000Z',
     };
     assert.equal(parseProjectState({ ...state, reviews: [correctingReview] }).reviews[0].status, 'correcting');
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          reviews: [
+            {
+              ...correctingReview,
+              risk: { tier: 'medium', reasons: ['source code'], requiredLenses: ['risk', 'readability'] },
+            },
+          ],
+        }),
+      /risk\.requiredLenses does not match the tier/,
+    );
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          reviews: [
+            {
+              ...correctingReview,
+              risk: { tier: 'medium', reasons: ['source code', 'auth path'], requiredLenses: ['risk'] },
+            },
+          ],
+        }),
+      /risk\.reasons must be sorted and unique/,
+    );
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          reviews: [
+            {
+              ...correctingReview,
+              frozenFiles: [{ ...correctingReview.frozenFiles[0], binary: 'yes' }],
+            },
+          ],
+        }),
+      /binary must be a boolean/,
+    );
+    assert.throws(
+      () =>
+        parseProjectState({
+          ...state,
+          reviews: [
+            {
+              ...correctingReview,
+              evidence: [],
+              risk: { tier: 'medium', reasons: ['source code'], requiredLenses: ['risk'] },
+            },
+          ],
+        }),
+      /risk requires an evidence chain/,
+    );
     const { verdict: _correctingVerdict, ...correctingWithoutVerdict } = correctingReview;
     assert.throws(
       () => parseProjectState({ ...state, reviews: [correctingWithoutVerdict] }),

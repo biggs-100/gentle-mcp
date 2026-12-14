@@ -87,6 +87,15 @@ changed file is never frozen as deleted and the capture fails instead — git
 may report the read failure first, before the manifest — and a file above the
 8 MiB diff cap fails rather than blocking); it returns a
 summary and auto-initializes state; an optional `taskId` must exist.
+Before starting, `review_assess {projectPath?, baseRef?}` previews the
+candidate without writing anything: it returns `tier`
+(passive/medium/high), the `reasons` that drove it, the `requiredLenses`
+plan, `filesChangedCount` and `diffSha256`. Passive candidates
+(documents only) start freely; medium and high candidates require
+`review_start` with `consent: true`, otherwise the call fails naming the
+tier and reasons and creates no review. The tier sets the lens plan:
+passive requires no lens, medium requires `risk`, high requires all four
+(ADR 0013).
 `review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
 appends one finding (lens: risk/readability/reliability/resilience;
 paths must be relative with no `..` and, when a manifest exists, must
@@ -96,7 +105,8 @@ refutes one blocker finding with an attested reason (and a frozen
 path/line citation when claimed): refuted blockers are excluded from the
 verdict, so a review whose every blocker was refuted seals `approved`.
 `review_seal {reviewId}`
-requires at least one finding per lens and re-checks the fingerprint:
+requires at least one finding per required lens (the risk plan: none for
+passive, `risk` for medium, all four for high) and re-checks the fingerprint:
 incomplete fails naming the missing lenses, a moved diff fails with
 `review is stale: diff changed since capture` — start a new review then,
 never edit findings. Any unrefuted blocker yields verdict `changes_requested`,
@@ -127,8 +137,8 @@ event payload with the stored findings, verdict, diff and
 acknowledgement fields (including their timestamps), so tampering with
 stored findings, verdict or acknowledgement breaks verification at the
 next transition;
-summaries surface `evidenceCount`, `evidenceTipHash`, `evidenceVerified`
-and `burned`.
+summaries surface `evidenceCount`, `evidenceTipHash`, `evidenceVerified`,
+`burned`, `riskTier`, `riskReasons` and `requiredLenses`.
 Reviews persisted before the chain existed rebuild it deterministically
 from stored fields on their next transition, and the rebuilt chain is
 verified before it is used — a reconstruction anchor, not original
@@ -190,11 +200,12 @@ files only, confined reads).
 The canonical review skill lives in `skills/review/` (`SKILL.md` plus
 `references/lenses.md`: one short checklist per lens). Its procedure:
 start the review BEFORE fixing code (the start captures the diff hash),
-capture findings in four separate passes (risk, readability, reliability,
-resilience), seal only when every lens is captured, restart as a new
-review when the seal reports the diff moved — never edit findings — and
-acknowledge last, since ack records the outcome and fixes nothing. Like
-the workflow skill, it is byte-identical under
+capture findings in one pass per required lens (the risk plan: none for
+passive, `risk` for medium, all four for high, in canonical order risk,
+readability, reliability, resilience), seal only when every required lens is
+captured, restart as a new review when the seal reports the diff moved — never
+edit findings — and acknowledge last, since ack records the outcome and fixes
+nothing. Like the workflow skill, it is byte-identical under
 `plugins/claude-code/skills/review/` (the copy test now covers every
 canonical skill generically), served live over MCP, and installed by
 `setup opencode` together with the other canonical skills.
