@@ -76,9 +76,19 @@ export interface ReviewEvidenceEvent {
   readonly riskTier?: RiskTier;
 }
 
+export interface ReviewReceipt {
+  readonly id: string;
+  readonly verdict: ReviewVerdict;
+  readonly acknowledgedAt: string;
+  readonly diffSha256: string;
+  readonly lineageId: string;
+}
+
 export interface Review {
   readonly id: string;
   readonly taskId?: string;
+  readonly lineageId?: string;
+  readonly supersedes?: string;
   readonly baseRef: string;
   readonly diffSha256: string;
   readonly filesChanged: readonly string[];
@@ -92,6 +102,7 @@ export interface Review {
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
   readonly ackBy?: string;
+  readonly receipt?: ReviewReceipt;
 }
 
 export const REVIEW_LENSES: readonly ReviewLens[] = ['risk', 'readability', 'reliability', 'resilience'];
@@ -453,6 +464,7 @@ export function cloneReview(review: Review): Review {
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map(cloneFinding),
     evidence: (review.evidence ?? []).map((event) => ({ ...event })),
+    ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.risk !== undefined
       ? {
           risk: {
@@ -617,9 +629,51 @@ function normalizeRisk(risk: RiskAssessment): ReviewRisk {
   };
 }
 
+export interface Supersession {
+  readonly supersedes: string;
+  readonly lineageId: string;
+}
+
+/**
+ * Resolve the lineage bookkeeping for a replacement review: the superseded
+ * review must exist and must not have been acknowledged (acknowledgement is
+ * terminal), and the replacement inherits the superseded review's lineage id
+ * (its own id when it is a root), so the whole correction chain keeps one id.
+ * This is metadata only: it is not part of the evidence chain (ADR 0014).
+ */
+export function resolveSupersession(reviews: readonly Review[], supersededId: string): Supersession {
+  if (typeof supersededId !== 'string' || supersededId.trim().length === 0) {
+    throw new Error('invalid supersession: superseded review id is required');
+  }
+  const superseded = reviews.find((review) => review.id === supersededId);
+  if (!superseded) throw new Error(`superseded review not found: ${supersededId}`);
+  if (superseded.status === 'acknowledged') {
+    throw new Error(`cannot supersede an acknowledged review: ${supersededId}`);
+  }
+  return { supersedes: supersededId, lineageId: superseded.lineageId ?? superseded.id };
+}
+
+/**
+ * The deterministic receipt id: sha256 over the canonical
+ * `${review.id}\n${review.diffSha256}\n${verdict}\n${acknowledgedAt}` string.
+ * Same review, verdict and acknowledgement instant always yield the same id,
+ * so a receipt can be recomputed and compared, and any field change yields a
+ * different one.
+ */
+export function receiptIdFor(review: Review, acknowledgedAt: string): string {
+  if (review.verdict === undefined) {
+    throw new Error('cannot compute a receipt id for an unsealed review');
+  }
+  return createHash('sha256')
+    .update(`${review.id}\n${review.diffSha256}\n${review.verdict}\n${acknowledgedAt}`)
+    .digest('hex');
+}
+
 export function createReview(input: {
   id: string;
   taskId?: string;
+  lineageId?: string;
+  supersedes?: string;
   baseRef: string;
   diffSha256: string;
   filesChanged: readonly string[];
@@ -632,6 +686,12 @@ export function createReview(input: {
   }
   if (input.taskId !== undefined && (typeof input.taskId !== 'string' || input.taskId.trim().length === 0)) {
     throw new Error('invalid review: taskId must be a non-empty string when present');
+  }
+  for (const field of ['lineageId', 'supersedes'] as const) {
+    const value = input[field];
+    if (value !== undefined && (typeof value !== 'string' || value.trim().length === 0)) {
+      throw new Error(`invalid review: ${field} must be a non-empty string when present`);
+    }
   }
   // "" is the stored unborn-HEAD/index label and must round-trip through seal.
   if (typeof input.baseRef !== 'string' || (input.baseRef.trim().length === 0 && input.baseRef !== '')) {
@@ -651,6 +711,8 @@ export function createReview(input: {
   return {
     id: input.id,
     ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    ...(input.lineageId !== undefined ? { lineageId: input.lineageId } : {}),
+    ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
     baseRef: input.baseRef,
     diffSha256: input.diffSha256,
     filesChanged: [...input.filesChanged],
@@ -1087,11 +1149,20 @@ export function acknowledgeReview(review: Review, input: { now: string; by?: str
     verdict: review.verdict,
     diffSha256: review.diffSha256,
   });
+  const lineageId = review.lineageId ?? review.id;
+  const receipt: ReviewReceipt = {
+    id: receiptIdFor(review, input.now),
+    verdict: review.verdict,
+    acknowledgedAt: input.now,
+    diffSha256: review.diffSha256,
+    lineageId,
+  };
   return {
     ...cloneReview(review),
     status: 'acknowledged',
     acknowledgedAt: input.now,
     ...(ackBy !== undefined ? { ackBy } : {}),
+    receipt,
     evidence: [...evidence, event],
     updatedAt: input.now,
   };
@@ -1239,6 +1310,31 @@ function validateRisk(value: unknown, fail: (reason: string) => Error): ReviewRi
   return { tier, reasons: [...reasons], requiredLenses: [...expected] };
 }
 
+function validateReceipt(value: unknown, fail: (reason: string) => Error): ReviewReceipt | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw fail('receipt must be an object');
+  if (typeof value.id !== 'string' || !SHA256_RE.test(value.id)) throw fail('receipt.id must be a 64-character hex digest');
+  if (typeof value.verdict !== 'string' || !REVIEW_VERDICTS.includes(value.verdict as ReviewVerdict)) {
+    throw fail('receipt.verdict is invalid');
+  }
+  if (typeof value.acknowledgedAt !== 'string' || value.acknowledgedAt.length === 0) {
+    throw fail('receipt.acknowledgedAt must be a non-empty string');
+  }
+  if (typeof value.diffSha256 !== 'string' || !SHA256_RE.test(value.diffSha256)) {
+    throw fail('receipt.diffSha256 must be a 64-character hex digest');
+  }
+  if (typeof value.lineageId !== 'string' || value.lineageId.trim().length === 0) {
+    throw fail('receipt.lineageId must be a non-empty string');
+  }
+  return {
+    id: value.id,
+    verdict: value.verdict as ReviewVerdict,
+    acknowledgedAt: value.acknowledgedAt,
+    diffSha256: value.diffSha256,
+    lineageId: value.lineageId,
+  };
+}
+
 /**
  * Validate a persisted review shape (narrow: field types, enums and the
  * finding rules only — transition rules live in the functions above) and
@@ -1254,6 +1350,12 @@ export function validateReviewShape(value: unknown): Review {
   if (typeof value.id !== 'string' || value.id.trim().length === 0) throw fail('id must be a non-empty string');
   if (value.taskId !== undefined && (typeof value.taskId !== 'string' || value.taskId.trim().length === 0)) {
     throw fail('taskId must be a non-empty string');
+  }
+  if (value.lineageId !== undefined && (typeof value.lineageId !== 'string' || value.lineageId.trim().length === 0)) {
+    throw fail('lineageId must be a non-empty string');
+  }
+  if (value.supersedes !== undefined && (typeof value.supersedes !== 'string' || value.supersedes.trim().length === 0)) {
+    throw fail('supersedes must be a non-empty string');
   }
   if (typeof value.baseRef !== 'string' || (value.baseRef.trim().length === 0 && value.baseRef !== '')) throw fail('baseRef must be a string');
   if (typeof value.diffSha256 !== 'string' || !SHA256_RE.test(value.diffSha256)) {
@@ -1313,9 +1415,15 @@ export function validateReviewShape(value: unknown): Review {
   if (status === 'acknowledged' && typeof value.acknowledgedAt !== 'string') {
     throw fail('acknowledgedAt is required once a review is acknowledged');
   }
+  const receipt = validateReceipt(value.receipt, fail);
+  if (receipt !== undefined && status !== 'acknowledged') {
+    throw fail('receipt is only valid on an acknowledged review');
+  }
   return {
     id: value.id,
     ...(value.taskId !== undefined ? { taskId: value.taskId as string } : {}),
+    ...(value.lineageId !== undefined ? { lineageId: value.lineageId as string } : {}),
+    ...(value.supersedes !== undefined ? { supersedes: value.supersedes as string } : {}),
     baseRef: value.baseRef,
     diffSha256: value.diffSha256,
     filesChanged: [...(value.filesChanged as string[])],
@@ -1329,5 +1437,6 @@ export function validateReviewShape(value: unknown): Review {
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),
     ...(value.ackBy !== undefined ? { ackBy: value.ackBy as string } : {}),
+    ...(receipt !== undefined ? { receipt } : {}),
   };
 }

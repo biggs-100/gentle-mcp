@@ -79,6 +79,22 @@ be a different session than the finding's author — like `attestedBy`, the
 an independent session actually checking the claim. Refutation is only
 possible before sealing; after the seal, the correction round is the path.
 
+## Lineage and approved coverage
+
+When a review ends `changes_requested` and you fix the code, start the
+replacement with `review_start {supersedes: <old reviewId>}`: the new
+review inherits the chain's `lineageId`, so every attempt stays one
+lineage in `review_list`. An acknowledged review cannot be superseded -
+it is terminal.
+
+Acknowledging an approved review attaches a `receipt` (`id`, `verdict`,
+`acknowledgedAt`, `diffSha256`, `lineageId`); summaries expose its
+`receiptId`. Before closing the work, `review_coverage` reports whether
+the current diff is already covered by an acknowledged approved review
+(`{covered, reviewId?, receiptId?, lineageId?, diffSha256}`). Coverage
+is exact-diff: any edit after the approval makes it `covered: false`
+and needs a new review.
+
 ## Rules
 
 - If `review_seal` says the review is stale, the diff moved since capture:

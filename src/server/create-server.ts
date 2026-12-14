@@ -191,6 +191,8 @@ const reviewRiskSchema = z.object({
 const reviewSchema = z.object({
   id: z.string(),
   taskId: z.string().optional(),
+  lineageId: z.string().optional(),
+  supersedes: z.string().optional(),
   baseRef: z.string(),
   diffSha256: z.string(),
   filesChanged: z.array(z.string()),
@@ -204,10 +206,22 @@ const reviewSchema = z.object({
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
   ackBy: z.string().optional(),
+  receipt: z
+    .object({
+      id: z.string(),
+      verdict: z.enum(['approved', 'changes_requested']),
+      acknowledgedAt: z.string(),
+      diffSha256: z.string(),
+      lineageId: z.string(),
+    })
+    .optional(),
 });
 const reviewSummarySchema = z.object({
   id: z.string(),
   taskId: z.string().optional(),
+  lineageId: z.string().optional(),
+  supersedes: z.string().optional(),
+  receiptId: z.string().optional(),
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
   baseRef: z.string(),
@@ -248,6 +262,19 @@ const reviewAssessOutputSchema = z.union([
       reasons: z.array(z.string()),
       requiredLenses: z.array(reviewLensSchema),
       filesChangedCount: z.number(),
+      diffSha256: z.string(),
+    }),
+  }),
+  toolErrorSchema,
+]);
+const reviewCoverageOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    coverage: z.object({
+      covered: z.boolean(),
+      reviewId: z.string().optional(),
+      receiptId: z.string().optional(),
+      lineageId: z.string().optional(),
       diffSha256: z.string(),
     }),
   }),
@@ -475,13 +502,17 @@ export function createServer(
           .boolean()
           .optional()
           .describe('Required for medium/high risk candidates: true accepts the tier and its required lenses for this review'),
+        supersedes: z
+          .string()
+          .optional()
+          .describe('Id of an unacknowledged review this one replaces: the new review inherits its lineage id'),
       }),
       outputSchema: reviewStartOutputSchema,
     },
-    async ({ projectPath, taskId, baseRef, consent }) => {
+    async ({ projectPath, taskId, baseRef, consent, supersedes }) => {
       try {
         return success({
-          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef, consent }),
+          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef, consent, supersedes }),
         });
       } catch (error) {
         return failure(error);
@@ -503,6 +534,26 @@ export function createServer(
     async ({ projectPath, baseRef }) => {
       try {
         return success({ assessment: await reviews.assess(resolve(projectPath ?? process.cwd()), { baseRef }) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_coverage',
+    {
+      description: 'Ask whether the current diff is already approved: captures the working-tree diff against baseRef (default HEAD) and reports whether an acknowledged, approved review covers the same diff hash and frozen manifest. Read-only: returns { covered, reviewId?, receiptId?, lineageId?, diffSha256 }. Exact-diff coverage: any edit requires a new review.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        baseRef: z.string().optional(),
+      }),
+      outputSchema: reviewCoverageOutputSchema,
+    },
+    async ({ projectPath, baseRef }) => {
+      try {
+        return success({ coverage: await reviews.coverage(resolve(projectPath ?? process.cwd()), { baseRef }) });
       } catch (error) {
         return failure(error);
       }

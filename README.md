@@ -10,7 +10,7 @@ distribution. The MCP
 server exposes `health`, `project_init`, `setup_status`, the
 evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 `task_transition`, `task_attach_evidence`), the lite review tools
-(`review_start`, `review_capture`, `review_refute`, `review_seal`,
+(`review_start`, `review_assess`, `review_coverage`, `review_capture`, `review_refute`, `review_seal`,
 `review_correction_start`, `review_finding_addressed`,
 `review_correction_validate`, `review_ack`, `review_get`, `review_list`), and the skill/context tools (`skills_list`,
 `skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
@@ -146,10 +146,22 @@ proof (ADR 0010).
 gentle-mcp's own `.gentle-mcp` state is excluded from the fingerprint, so
 capturing findings never invalidates the review; ignored files are likewise
 excluded via git's own rules (`ls-files --exclude-standard`), so they never
-move the fingerprint. This is a
-server-enforced state machine plus the frozen-candidate manifest and
-the evidence chain (ADR 0005, ADR 0009, ADR 0010, ADR 0011) — still no receipts,
-and lens independence is attested by the capturing session rather than
+move the fingerprint. `review_start {supersedes?}` links a replacement to
+the review it replaces: the new review stores `supersedes` and inherits the
+chain's `lineageId` (the superseded review's lineage, or its own id for a
+root), while an unknown id or an already acknowledged review is rejected.
+Acknowledging an approved review attaches a `receipt {id, verdict,
+acknowledgedAt, diffSha256, lineageId}` whose id is a deterministic sha256
+of the review id, diff fingerprint, verdict and acknowledgement instant.
+`review_coverage {projectPath?, baseRef?}` answers the delivery-gate
+question read-only: it captures the current diff and reports whether an
+acknowledged approved review covers the same fingerprint and an equivalent
+frozen manifest, as `{covered, reviewId?, receiptId?, lineageId?,
+diffSha256}` — exact-diff coverage, so any edit requires a new review.
+This is a
+server-enforced state machine plus the frozen-candidate manifest, the
+evidence chain and lineage receipts (ADR 0005, ADR 0009, ADR 0010, ADR 0011,
+ADR 0014) — and lens independence is attested by the capturing session rather than
 proven by the server: the chain proves the internal consistency of the
 stored review, not who really ran each lens.
 

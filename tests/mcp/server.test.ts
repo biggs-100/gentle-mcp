@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -1424,6 +1424,92 @@ describe('review tools over stdio', () => {
       assert.equal(structured?.openReviews.length, 10);
       assert.equal(structured?.openReviewsTotal, 12);
       assert.equal(structured?.openReviewsTruncated, true);
+    });
+  });
+  test('lineage: a superseding review shares the lineage id, its receipt covers the unchanged diff, and an edit voids coverage', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const first = await call('review_start', { projectPath: project, consent: true });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      const firstId = first.parsed.review.id as string;
+      assert.equal(first.parsed.review.lineageId, undefined, 'a root review carries no lineage id');
+
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId: firstId, lens: 'risk', severity: 'blocker', path: 'app.ts', line: 1, message: 'unsafe',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      const sealedFirst = await call('review_seal', { projectPath: project, reviewId: firstId });
+      assert.equal(sealedFirst.parsed.review.verdict, 'changes_requested');
+
+      const second = await call('review_start', { projectPath: project, consent: true, supersedes: firstId });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      const secondId = second.parsed.review.id as string;
+      assert.equal(second.parsed.review.supersedes, firstId);
+      assert.equal(second.parsed.review.lineageId, firstId, 'the replacement inherits the superseded lineage');
+
+      const recheck = await call('review_capture', {
+        projectPath: project, reviewId: secondId, lens: 'risk', severity: 'warning', path: 'app.ts', line: 1, message: 'looks fine now',
+      });
+      assert.equal(recheck.parsed?.ok, true, JSON.stringify(recheck.result));
+      const sealedSecond = await call('review_seal', { projectPath: project, reviewId: secondId });
+      assert.equal(sealedSecond.parsed.review.verdict, 'approved');
+
+      const acked = await call('review_ack', { projectPath: project, reviewId: secondId });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(typeof acked.parsed.review.receipt?.id, 'string');
+      assert.equal(acked.parsed.review.receipt.lineageId, firstId);
+
+      const listed = await call('review_list', { projectPath: project });
+      const summary = listed.parsed.reviews.find((review: any) => review.id === secondId);
+      assert.equal(summary.receiptId, acked.parsed.review.receipt.id);
+      assert.equal(summary.lineageId, firstId);
+
+      const covered = await call('review_coverage', { projectPath: project });
+      assert.equal(covered.parsed?.ok, true, JSON.stringify(covered.result));
+      assert.equal(covered.parsed.coverage.covered, true);
+      assert.equal(covered.parsed.coverage.reviewId, secondId);
+      assert.equal(covered.parsed.coverage.receiptId, acked.parsed.review.receipt.id);
+      assert.equal(covered.parsed.coverage.lineageId, firstId);
+
+      // A receipt is evidence only while its chain verifies: editing the acked
+      // review in state.json (same diff) must void coverage, not forge it.
+      const coverageStatePath = join(project, '.gentle-mcp', 'state.json');
+      const coverageState = JSON.parse(readFileSync(coverageStatePath, 'utf8'));
+      const ackedEntry = coverageState.reviews.find((review: any) => review.id === secondId);
+      ackedEntry.acknowledgedAt = '2000-01-01T00:00:00.000Z';
+      writeFileSync(coverageStatePath, JSON.stringify(coverageState));
+      const forged = await call('review_coverage', { projectPath: project });
+      assert.equal(forged.parsed?.ok, true, JSON.stringify(forged.result));
+      assert.equal(forged.parsed.coverage.covered, false, 'an edited acknowledged review must not cover the diff');
+      const restored = JSON.parse(readFileSync(coverageStatePath, 'utf8'));
+      const restoredEntry = restored.reviews.find((review: any) => review.id === secondId);
+      restoredEntry.acknowledgedAt = acked.parsed.review.acknowledgedAt;
+      // A legacy acknowledged review without a receipt still covers the diff
+      // when its chain verifies, but reports no receiptId.
+      const savedReceipt = restoredEntry.receipt;
+      delete restoredEntry.receipt;
+      writeFileSync(coverageStatePath, JSON.stringify(restored));
+      const legacy = await call('review_coverage', { projectPath: project });
+      assert.equal(legacy.parsed?.coverage?.covered, true, JSON.stringify(legacy.result));
+      assert.equal(legacy.parsed?.coverage?.receiptId, undefined);
+      // A hand-written review with a plausible receipt but no evidence chain is
+      // not genuine: coverage must refuse it.
+      const forgedState = JSON.parse(readFileSync(coverageStatePath, 'utf8'));
+      const forgedEntry = forgedState.reviews.find((review: any) => review.id === secondId);
+      forgedEntry.evidence = [];
+      delete forgedEntry.risk;
+      forgedEntry.receipt = savedReceipt;
+      writeFileSync(coverageStatePath, JSON.stringify(forgedState));
+      const noChain = await call('review_coverage', { projectPath: project });
+      assert.equal(noChain.parsed?.coverage?.covered, false, JSON.stringify(noChain.result));
+      writeFileSync(coverageStatePath, JSON.stringify(restored));
+
+      writeFileSync(join(project, 'app.ts'), 'export const x = 2;\n');
+      const uncovered = await call('review_coverage', { projectPath: project });
+      assert.equal(uncovered.parsed?.ok, true, JSON.stringify(uncovered.result));
+      assert.equal(uncovered.parsed.coverage.covered, false);
+      assert.equal(uncovered.parsed.coverage.reviewId, undefined);
     });
   });
 });

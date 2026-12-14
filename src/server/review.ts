@@ -8,10 +8,12 @@ import {
   captureFinding as captureFindingInDomain,
   capturedLenses,
   cloneReview,
+  receiptIdFor,
   createReview as createReviewInDomain,
   frozenManifestMoved,
   markFindingAddressed as markFindingAddressedInDomain,
   refuteFinding as refuteFindingInDomain,
+  resolveSupersession,
   sealReview as sealReviewInDomain,
   startCorrection as startCorrectionInDomain,
   validateCorrection as validateCorrectionInDomain,
@@ -35,6 +37,9 @@ export interface ReviewServiceDeps {
 export interface ReviewSummary {
   id: string;
   taskId?: string;
+  lineageId?: string;
+  supersedes?: string;
+  receiptId?: string;
   status: ReviewStatus;
   verdict?: Review['verdict'];
   baseRef: string;
@@ -63,6 +68,9 @@ export function summarizeReview(review: Review): ReviewSummary {
   return {
     id: review.id,
     ...(review.taskId !== undefined ? { taskId: review.taskId } : {}),
+    ...(review.lineageId !== undefined ? { lineageId: review.lineageId } : {}),
+    ...(review.supersedes !== undefined ? { supersedes: review.supersedes } : {}),
+    ...(review.receipt !== undefined ? { receiptId: review.receipt.id } : {}),
     status: review.status,
     ...(review.verdict !== undefined ? { verdict: review.verdict } : {}),
     baseRef: review.baseRef,
@@ -87,6 +95,14 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
     ...(review.ackBy !== undefined ? { ackBy: review.ackBy } : {}),
   };
+}
+
+export interface ReviewCoverage {
+  covered: boolean;
+  reviewId?: string;
+  receiptId?: string;
+  lineageId?: string;
+  diffSha256: string;
 }
 
 export interface CaptureFindingInput {
@@ -141,7 +157,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   return {
     async start(
       projectRoot: string,
-      input: { taskId?: string; baseRef?: string; consent?: boolean },
+      input: { taskId?: string; baseRef?: string; consent?: boolean; supersedes?: string },
     ): Promise<ReviewSummary> {
       // Capture before loading: no snapshot is held across the git await, so
       // a task created meanwhile is read fresh below and cannot be erased.
@@ -162,9 +178,13 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           if (!task) throw new Error(`task not found: ${input.taskId}`);
         }
         const state = existing ?? initialState(projectRoot, now());
+        // Resolve lineage inside the lock, against the freshest state: a
+        // superseded id must exist and must not already be acknowledged.
+        const lineage = input.supersedes !== undefined ? resolveSupersession(state.reviews, input.supersedes) : undefined;
         const review = createReviewInDomain({
           id: newId(),
           taskId: input.taskId,
+          ...(lineage !== undefined ? { lineageId: lineage.lineageId, supersedes: lineage.supersedes } : {}),
           baseRef: captured.baseRef,
           diffSha256: captured.diffSha256,
           filesChanged: captured.filesChanged,
@@ -187,6 +207,49 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       return {
         ...assessment,
         filesChangedCount: captured.filesChanged.length,
+        diffSha256: captured.diffSha256,
+      };
+    },
+
+    /**
+     * Is this exact change already approved? Captures the diff (like assess)
+     * and looks for an acknowledged approved review with the same diff hash
+     * and an equivalent frozen manifest. Read-only: nothing is written.
+     */
+    async coverage(
+      projectRoot: string,
+      input: { baseRef?: string } = {},
+    ): Promise<ReviewCoverage> {
+      const captured = await captureDiff(projectRoot, input.baseRef);
+      const state = store.load(projectRoot);
+      if (state === null) return { covered: false, diffSha256: captured.diffSha256 };
+      // A receipt is only evidence while its chain verifies and the receipt id
+      // is reproducible from the stored fields: coverage is a gate primitive,
+      // so a hand-edited acknowledged review must answer covered:false. The
+      // chain must be non-empty (every genuine review seeds a started event),
+      // so a hand-written review cannot cover a diff by carrying no evidence;
+      // a legacy acknowledged review without a receipt still counts when that
+      // chain verifies, and simply reports no receiptId.
+      const matches = state.reviews.filter(
+        (review) =>
+          review.status === 'acknowledged' &&
+          review.verdict === 'approved' &&
+          (review.evidence ?? []).length > 0 &&
+          verifyReviewEvidence(review) &&
+          (review.receipt === undefined ||
+            review.receipt.id === receiptIdFor(review, review.receipt.acknowledgedAt)) &&
+          review.diffSha256 === captured.diffSha256 &&
+          !frozenManifestMoved(review.frozenFiles, captured.frozenFiles ?? []),
+      );
+      if (matches.length === 0) return { covered: false, diffSha256: captured.diffSha256 };
+      const newest = matches.reduce((best, review) =>
+        (review.acknowledgedAt ?? review.updatedAt) >= (best.acknowledgedAt ?? best.updatedAt) ? review : best,
+      );
+      return {
+        covered: true,
+        reviewId: newest.id,
+        ...(newest.receipt !== undefined ? { receiptId: newest.receipt.id } : {}),
+        lineageId: newest.lineageId ?? newest.id,
         diffSha256: captured.diffSha256,
       };
     },

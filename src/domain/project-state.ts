@@ -48,6 +48,7 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map((finding) => ({ ...finding })),
     evidence: (review.evidence ?? []).map((event) => ({ ...event })),
+    ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.risk !== undefined
       ? { risk: { tier: review.risk.tier, reasons: [...review.risk.reasons], requiredLenses: [...review.risk.requiredLenses] } }
       : {}),
@@ -274,6 +275,12 @@ function parseReviews(value: unknown): Review[] {
     if (entry.taskId !== undefined && (typeof entry.taskId !== 'string' || entry.taskId.trim().length === 0)) {
       throw invalid(`${at}.taskId must be a non-empty string`);
     }
+    if (entry.lineageId !== undefined && (typeof entry.lineageId !== 'string' || entry.lineageId.trim().length === 0)) {
+      throw invalid(`${at}.lineageId must be a non-empty string`);
+    }
+    if (entry.supersedes !== undefined && (typeof entry.supersedes !== 'string' || entry.supersedes.trim().length === 0)) {
+      throw invalid(`${at}.supersedes must be a non-empty string`);
+    }
     if (typeof entry.baseRef !== 'string' || (entry.baseRef.trim().length === 0 && entry.baseRef !== '')) throw invalid(`${at}.baseRef must be a string`);
     if (typeof entry.diffSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.diffSha256)) {
       throw invalid(`${at}.diffSha256 must be a 64-character hex digest`);
@@ -334,6 +341,33 @@ function parseReviews(value: unknown): Review[] {
     }
     if (entry.status === 'acknowledged' && typeof entry.acknowledgedAt !== 'string') {
       throw invalid(`${at}.acknowledgedAt is required once a review is acknowledged`);
+    }
+    let receipt: Review['receipt'];
+    if (entry.receipt !== undefined) {
+      const receiptAt = `${at}.receipt`;
+      if (!isRecord(entry.receipt)) throw invalid(`${receiptAt} must be an object`);
+      const raw = entry.receipt;
+      if (typeof raw.id !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.id)) {
+        throw invalid(`${receiptAt}.id must be a 64-character hex digest`);
+      }
+      if (typeof raw.verdict !== 'string' || !REVIEW_VERDICTS.has(raw.verdict)) throw invalid(`${receiptAt}.verdict is invalid`);
+      if (typeof raw.acknowledgedAt !== 'string' || raw.acknowledgedAt.length === 0) {
+        throw invalid(`${receiptAt}.acknowledgedAt must be a non-empty string`);
+      }
+      if (typeof raw.diffSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(raw.diffSha256)) {
+        throw invalid(`${receiptAt}.diffSha256 must be a 64-character hex digest`);
+      }
+      if (typeof raw.lineageId !== 'string' || raw.lineageId.trim().length === 0) {
+        throw invalid(`${receiptAt}.lineageId must be a non-empty string`);
+      }
+      if (entry.status !== 'acknowledged') throw invalid(`${receiptAt} is only valid on an acknowledged review`);
+      receipt = {
+        id: raw.id,
+        verdict: raw.verdict as NonNullable<Review['receipt']>['verdict'],
+        acknowledgedAt: raw.acknowledgedAt,
+        diffSha256: raw.diffSha256,
+        lineageId: raw.lineageId,
+      };
     }
     if (!Array.isArray(entry.findings)) throw invalid(`${at}.findings must be an array`);
     const findings = entry.findings.map((item, itemIndex) => {
@@ -526,6 +560,8 @@ function parseReviews(value: unknown): Review[] {
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
+      ...(entry.lineageId !== undefined ? { lineageId: entry.lineageId as string } : {}),
+      ...(entry.supersedes !== undefined ? { supersedes: entry.supersedes as string } : {}),
       baseRef: entry.baseRef,
       diffSha256: entry.diffSha256,
       filesChanged: [...(entry.filesChanged as string[])],
@@ -539,6 +575,7 @@ function parseReviews(value: unknown): Review[] {
       updatedAt: entry.updatedAt,
       ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),
       ...(entry.ackBy !== undefined ? { ackBy: entry.ackBy as string } : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
     };
   });
 }

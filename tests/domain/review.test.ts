@@ -20,8 +20,10 @@ import {
   frozenManifestMoved,
   hashEvidenceEvent,
   markFindingAddressed,
+  receiptIdFor,
   refuteFinding,
   requiredLensesForTier,
+  resolveSupersession,
   sealReview,
   startCorrection,
   validateCorrection,
@@ -1423,6 +1425,127 @@ describe('finding refutation', () => {
     };
     assert.throws(() => validateReviewShape(lineOnly), /refutedLine requires refutedPath/);
     assert.throws(() => parseProjectState({ ...persisted, reviews: [lineOnly] }), /refutedLine requires refutedPath/);
+  });
+});
+
+describe('lineage and receipts', () => {
+  const T_SEALED = '2026-01-01T01:00:00.000Z';
+  const T_ACKED = '2026-01-01T02:00:00.000Z';
+  const T_ACKED_LATER = '2026-01-01T03:00:00.000Z';
+
+  function approvedSealed(id = 'r-1'): Review {
+    let review = createReview({ id, baseRef: 'HEAD', diffSha256: SHA, filesChanged: ['src/app.ts'], now: NOW });
+    for (const lens of ['risk', 'readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return sealReview(review, T_SEALED);
+  }
+
+  test('a review started without supersedes is a root with no lineage id', () => {
+    assert.equal(baseReview().lineageId, undefined);
+    assert.equal(baseReview().supersedes, undefined);
+  });
+
+  test('superseding a root review sets supersedes and inherits the superseded id as lineage', () => {
+    const original = baseReview();
+    const replacement = resolveSupersession([original], original.id);
+    assert.equal(replacement.supersedes, 'r-1');
+    assert.equal(replacement.lineageId, 'r-1');
+  });
+
+  test('superseding a nested review inherits its lineage id instead of chaining to the immediate parent', () => {
+    const root = baseReview();
+    const second = resolveSupersession([root], root.id);
+    const nested: Review = { ...baseReview(), id: 'r-2', lineageId: second.lineageId, supersedes: second.supersedes };
+    const third = resolveSupersession([root, nested], 'r-2');
+    assert.equal(third.supersedes, 'r-2');
+    assert.equal(third.lineageId, 'r-1', 'the whole chain keeps one lineage id');
+  });
+
+  test('superseding an unknown review id is rejected', () => {
+    assert.throws(() => resolveSupersession([baseReview()], 'r-nope'), /superseded review not found: r-nope/);
+  });
+
+  test('superseding an acknowledged review is rejected', () => {
+    const acked = acknowledgeReview(approvedSealed(), { now: T_ACKED });
+    assert.throws(() => resolveSupersession([acked], acked.id), /cannot supersede an acknowledged review: r-1/);
+  });
+
+  test('receiptIdFor is deterministic and changes with the acknowledgedAt, verdict and diff', () => {
+    const acked = acknowledgeReview(approvedSealed(), { now: T_ACKED });
+    const id = receiptIdFor(acked, T_ACKED);
+    assert.match(id, /^[0-9a-f]{64}$/);
+    assert.equal(receiptIdFor(acked, T_ACKED), id, 'same inputs must produce the same receipt id');
+    assert.notEqual(receiptIdFor(acked, T_ACKED_LATER), id, 'a different acknowledgedAt must change the id');
+    assert.notEqual(receiptIdFor({ ...acked, verdict: 'changes_requested' }, T_ACKED), id, 'a different verdict must change the id');
+    assert.notEqual(receiptIdFor({ ...acked, diffSha256: 'b'.repeat(64) }, T_ACKED), id, 'a different diff must change the id');
+  });
+
+  test('acknowledging a root approved review attaches a receipt whose lineage is the review itself', () => {
+    const acked = acknowledgeReview(approvedSealed(), { now: T_ACKED });
+    assert.ok(acked.receipt, 'ack must attach a receipt');
+    assert.equal(acked.receipt.id, receiptIdFor(acked, T_ACKED));
+    assert.equal(acked.receipt.verdict, 'approved');
+    assert.equal(acked.receipt.acknowledgedAt, T_ACKED);
+    assert.equal(acked.receipt.diffSha256, SHA);
+    assert.equal(acked.receipt.lineageId, 'r-1', 'a root receipt names its own review as lineage');
+  });
+
+  test('a receipt on a superseding review carries the inherited lineage id', () => {
+    const original = baseReview();
+    const lineage = resolveSupersession([original], original.id);
+    let replacement = createReview({
+      id: 'r-2',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      now: NOW,
+      lineageId: lineage.lineageId,
+      supersedes: lineage.supersedes,
+    });
+    for (const lens of ['risk', 'readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      replacement = captureFinding(replacement, finding(lens), LATER);
+    }
+    const acked = acknowledgeReview(sealReview(replacement, T_SEALED), { now: T_ACKED });
+    assert.equal(acked.receipt?.lineageId, 'r-1');
+  });
+
+  test('validateReviewShape accepts lineage, supersedes and a receipt and rejects malformed ones', () => {
+    const acked = acknowledgeReview(approvedSealed(), { now: T_ACKED });
+    const withLineage: Review = { ...acked, lineageId: 'r-0', supersedes: 'r-0' };
+    assert.deepEqual(validateReviewShape(withLineage), withLineage);
+    assert.throws(() => validateReviewShape({ ...acked, lineageId: '' }), /invalid review shape: lineageId/);
+    assert.throws(() => validateReviewShape({ ...acked, supersedes: 7 }), /invalid review shape: supersedes/);
+    assert.throws(
+      () => validateReviewShape({ ...acked, receipt: { ...acked.receipt!, id: 'short' } }),
+      /invalid review shape: receipt\.id/,
+    );
+    assert.throws(
+      () => validateReviewShape({ ...acked, receipt: { ...acked.receipt!, verdict: 'maybe' } }),
+      /invalid review shape: receipt\.verdict/,
+    );
+    assert.throws(
+      () => validateReviewShape({ ...acked, status: 'verdict_ready', receipt: acked.receipt }),
+      /invalid review shape: receipt is only valid on an acknowledged review/,
+    );
+  });
+
+  test('the state parser roundtrips lineage and receipts and rejects a malformed receipt', () => {
+    const acked = acknowledgeReview(approvedSealed(), { now: T_ACKED });
+    const withLineage: Review = { ...acked, lineageId: 'r-0', supersedes: 'r-0' };
+    const base = { schemaVersion: 1, project: { rootPath: '/work/p', name: 'p' }, createdAt: NOW, setups: {}, tasks: [] };
+    const parsed = parseProjectState({ ...base, reviews: [withLineage] }).reviews[0];
+    assert.deepEqual(parsed.receipt, acked.receipt);
+    assert.equal(parsed.lineageId, 'r-0', 'the parser must keep lineageId');
+    assert.equal(parsed.supersedes, 'r-0', 'the parser must keep supersedes');
+    assert.throws(
+      () => parseProjectState({ ...base, reviews: [{ ...acked, receipt: { ...acked.receipt, lineageId: '' } }] }),
+      /receipt\.lineageId/,
+    );
+    assert.throws(
+      () => parseProjectState({ ...base, reviews: [{ ...acked, status: 'verdict_ready' }] }),
+      /receipt is only valid on an acknowledged review/,
+    );
   });
 });
 
