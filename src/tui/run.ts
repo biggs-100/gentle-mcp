@@ -1,14 +1,53 @@
 import { render } from 'ink';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 
+import {
+  defaultCodegraphCommand,
+  defaultEngramCommand,
+  setupHost,
+  type SetupOptions,
+} from '../server/setup.js';
 import { VERSION } from '../version.js';
-import { TuiApp } from './app.js';
+import { TuiApp, type SetupDraft } from './app.js';
+
+/**
+ * Build the SetupOptions for one TUI request: exactly what the CLI builds
+ * from its flags (same defaults, same preflight order), so the TUI and
+ * `gentle-mcp setup <host>` register the same thing.
+ */
+function optionsForDraft(draft: SetupDraft, projectPath: string, entrypoint: string): SetupOptions {
+  const opts: SetupOptions = {
+    projectPath,
+    entrypoint,
+    dryRun: draft.dryRun,
+  };
+  // Each default resolves the binary on PATH and throws before any write when
+  // it is missing, so the done screen shows the same clean error the CLI prints.
+  if (draft.engram) {
+    opts.registerEngram = true;
+    opts.engramCommand = defaultEngramCommand();
+  }
+  if (draft.codegraph) {
+    opts.registerCodegraph = true;
+    opts.codegraphCommand = defaultCodegraphCommand();
+  }
+  if (draft.context7) opts.registerContext7 = true;
+  return opts;
+}
 
 /** The pieces `runTui` touches from the outside world; tests swap them. */
 export interface RunTuiDeps {
   stdin?: NodeJS.ReadStream;
   stdout?: NodeJS.WriteStream;
   render?: typeof render;
+  /** Project the setup registers for; defaults to the current directory. */
+  projectPath?: string;
+  /** Server entrypoint the setup registers; defaults to this build's dist/index.js. */
+  entrypoint?: string;
+  /** Runs one setup request; defaults to `setupHost` with the CLI's options. */
+  runSetup?: (draft: SetupDraft) => Promise<unknown>;
 }
 
 /**
@@ -21,6 +60,11 @@ export async function runTui({
   stdin = process.stdin,
   stdout = process.stdout,
   render: renderApp = render,
+  projectPath = process.cwd(),
+  entrypoint = join(dirname(fileURLToPath(import.meta.url)), '..', 'index.js'),
+  // async on purpose: a synchronous throw from the option builders becomes a
+  // rejection the TUI renders, never an uncaught crash.
+  runSetup = async (draft) => setupHost(draft.host ?? 'claude', optionsForDraft(draft, projectPath, entrypoint)),
 }: RunTuiDeps = {}): Promise<number> {
   if (!stdin.isTTY || !stdout.isTTY) {
     process.stderr.write('gentle-mcp: the TUI needs an interactive terminal; use the setup flags instead\n');
@@ -29,7 +73,10 @@ export async function runTui({
   // Ink 8's render instance exposes `unmount`, not `exit` (that lives in
   // `useApp()` inside the component, which already handles q/Esc): unmounting
   // from `onExit` makes the Exit menu item settle `waitUntilExit` the same way.
-  const app = renderApp(createElement(TuiApp, { version: VERSION, onExit: () => app.unmount() }), { stdin, stdout });
+  const app = renderApp(
+    createElement(TuiApp, { version: VERSION, onExit: () => app.unmount(), projectPath, entrypoint, runSetup }),
+    { stdin, stdout },
+  );
   await app.waitUntilExit();
   return 0;
 }

@@ -4,15 +4,15 @@ import { describe, test } from 'node:test';
 import { render } from 'ink-testing-library';
 import { createElement } from 'react';
 
-import { TuiApp } from '../../dist/tui/app.js';
+import { TuiApp, type SetupDraft, type TuiAppProps } from '../../dist/tui/app.js';
 import { runTui } from '../../dist/tui/run.js';
 
 /**
  * Render the app and wait for its first frame. Returns the ink-testing-library
  * instance plus a `waitFor` bound to its latest committed frame.
  */
-async function renderApp(onExit: () => void = () => {}) {
-  const instance = render(createElement(TuiApp, { version: '1.1.0', onExit }));
+async function renderApp(props: Partial<Omit<TuiAppProps, 'version'>> = {}) {
+  const instance = render(createElement(TuiApp, { version: '1.1.0', onExit: () => {}, ...props }));
   const lastFrame = () => instance.lastFrame() ?? '';
   // Ink parses input on its own stream events and commits frames asynchronously,
   // so poll the predicate instead of sleeping a fixed amount: fast when the frame
@@ -38,6 +38,38 @@ async function renderApp(onExit: () => void = () => {}) {
 
 const pointerLine = (frame: string, label: string) =>
   frame.split('\n').find((line) => line.includes(label) && line.includes('❯'));
+
+/** The shape setupHost returns on success; the done screen reads these fields. */
+const FAKE_RESULT = {
+  host: 'opencode',
+  configPath: '/home/u/.config/opencode/opencode.json',
+  entrypoint: '/work/dist/index.js',
+  changed: true,
+  dryRun: false,
+  backupPath: '/home/u/.config/opencode/opencode.json.bak-2026',
+  pluginPath: '/home/u/.config/opencode/plugins/gentle-mcp.ts',
+  engramCommand: ['/usr/bin/engram', 'mcp'],
+};
+
+/** Enter the Setup flow from the menu and stop on the host picker. */
+async function openHostPicker(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+  stdin.write('\r');
+  await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode'));
+}
+
+/** From the host picker: pick the host and stop on the components screen. */
+async function pickHost(
+  stdin: { write: (data: string) => void },
+  waitFor: (predicate: (frame: string) => boolean) => Promise<string>,
+  host: 'Claude Code' | 'OpenCode',
+) {
+  if (host === 'OpenCode') {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+  }
+  stdin.write('\r');
+  await waitFor((frame) => frame.includes('Register Engram'));
+}
 
 describe('TUI app shell', () => {
   test('renders the header, the 4 menu items and the footer keys', async () => {
@@ -77,8 +109,10 @@ describe('TUI app shell', () => {
 
   test('Enter on Exit calls onExit', async () => {
     let exits = 0;
-    const { stdin, waitFor } = await renderApp(() => {
-      exits += 1;
+    const { stdin, waitFor } = await renderApp({
+      onExit: () => {
+        exits += 1;
+      },
     });
     // Wrap up from Setup to Exit, then Enter.
     stdin.write('\u001B[A');
@@ -88,11 +122,13 @@ describe('TUI app shell', () => {
     assert.equal(exits, 1);
   });
 
-  test('Enter on Setup shows the placeholder and Esc returns to the menu', async () => {
+  test('Enter on Status shows the placeholder and Esc returns to the menu', async () => {
     const { stdin, waitFor } = await renderApp();
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
     stdin.write('\r');
     let frame = await waitFor((current) => /coming in the next slice/i.test(current));
-    assert.ok(frame.includes('Setup'), `placeholder must keep the title; frame:\n${frame}`);
+    assert.ok(frame.includes('Status'), `placeholder must keep the title; frame:\n${frame}`);
     assert.ok(!frame.includes('Uninstall'), `placeholder must replace the menu; frame:\n${frame}`);
 
     stdin.write('\u001B');
@@ -102,16 +138,173 @@ describe('TUI app shell', () => {
 
   test('q exits from the menu', async () => {
     let exits = 0;
-    const { stdin, waitFor } = await renderApp(() => {
-      exits += 1;
+    const { stdin, waitFor } = await renderApp({
+      onExit: () => {
+        exits += 1;
+      },
     });
     stdin.write('q');
     await waitFor(() => exits === 1);
   });
 });
 
+describe('Setup flow', () => {
+  test('menu -> host -> components -> review -> running -> done -> menu, calling runSetup once with the draft', async () => {
+    const calls: SetupDraft[] = [];
+    const { stdin, waitFor, lastFrame } = await renderApp({
+      projectPath: '/work/project',
+      entrypoint: '/work/dist/index.js',
+      runSetup: async (draft) => {
+        calls.push(draft);
+        return FAKE_RESULT;
+      },
+    });
+
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'OpenCode');
+
+    // Space toggles the highlighted checkbox (Engram is the first row).
+    stdin.write(' ');
+    await waitFor((frame) => frame.includes('[x] Register Engram'));
+
+    // Enter moves to the review screen, which shows the COMPLETE request.
+    stdin.write('\r');
+    const review = await waitFor((frame) => frame.includes('Host: OpenCode'));
+    assert.ok(review.includes('Register Engram: yes'), `review must show the Engram toggle; frame:\n${review}`);
+    assert.ok(review.includes('Register CodeGraph: no'), `review must show the CodeGraph toggle; frame:\n${review}`);
+    assert.ok(review.includes('Project path: /work/project'), `review must show the project path; frame:\n${review}`);
+    assert.ok(review.includes('Server entrypoint: /work/dist/index.js'), `review must show the entrypoint; frame:\n${review}`);
+    assert.ok(review.includes('Dry run: no'), `review must show the dry-run toggle; frame:\n${review}`);
+    assert.deepEqual(calls, [], 'nothing runs before the explicit confirm');
+
+    // Enter on "Run setup" is the confirm.
+    stdin.write('\r');
+    const done = await waitFor((frame) => frame.includes('Setup complete'));
+    assert.deepEqual(calls, [{ host: 'opencode', engram: true, codegraph: false, context7: false, dryRun: false }]);
+    for (const line of [
+      FAKE_RESULT.configPath,
+      FAKE_RESULT.pluginPath,
+      '/usr/bin/engram mcp',
+      FAKE_RESULT.backupPath,
+    ]) {
+      assert.ok(done.includes(line), `done must list ${line}; frame:\n${done}`);
+    }
+
+    // Enter leaves the result and returns to the menu.
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Uninstall'));
+    assert.ok(lastFrame().includes('Setup'), 'the menu must be back');
+  });
+
+  test('a rejected runSetup shows the error and what to do next', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runSetup: async () => {
+        throw new Error('boom: config locked');
+      },
+    });
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'Claude Code');
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Run setup'));
+    stdin.write('\r');
+
+    const done = await waitFor((frame) => frame.includes('Setup failed'));
+    assert.ok(done.includes('boom: config locked'), `done must show the error; frame:\n${done}`);
+    assert.ok(done.includes('Fix the error above'), `done must show the hint; frame:\n${done}`);
+  });
+
+  test('a runSetup that throws synchronously still lands on the error screen', async () => {
+    const { stdin, waitFor } = await renderApp({
+      // A non-async throw, like defaultEngramCommand on a missing binary.
+      runSetup: (() => {
+        throw new Error('sync boom: engram not found');
+      }) as unknown as () => Promise<unknown>,
+    });
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'Claude Code');
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Run setup'));
+    stdin.write('\r');
+
+    const done = await waitFor((frame) => frame.includes('Setup failed'));
+    assert.ok(done.includes('sync boom: engram not found'), `done must show the error; frame:\n${done}`);
+  });
+
+  test('keys are ignored while setup runs, and Enter on the result returns to the menu', async () => {
+    let resolveSetup: (value: unknown) => void = () => {};
+    const pending = new Promise<unknown>((resolve) => {
+      resolveSetup = resolve;
+    });
+    let calls = 0;
+    let exits = 0;
+    const { stdin, waitFor, lastFrame } = await renderApp({
+      onExit: () => {
+        exits += 1;
+      },
+      runSetup: () => {
+        calls += 1;
+        return pending;
+      },
+    });
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'Claude Code');
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Run setup'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Running setup for Claude Code'));
+
+    // q and Esc would exit/go back anywhere else; while running they do nothing.
+    stdin.write('q');
+    stdin.write('\u001B');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(lastFrame().includes('Running setup'), `still running; frame:\n${lastFrame()}`);
+    assert.equal(exits, 0, 'q must not exit while running');
+    assert.equal(calls, 1, 'runSetup must run exactly once');
+
+    resolveSetup({ host: 'claude', configPath: '/x/claude.json', dryRun: false });
+    await waitFor((frame) => frame.includes('Setup complete'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Uninstall'));
+  });
+
+  test('Esc goes back one screen: review -> components -> host', async () => {
+    const { stdin, waitFor } = await renderApp();
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'Claude Code');
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Host: Claude Code'));
+
+    stdin.write('\u001B');
+    await waitFor((frame) => frame.includes('[ ] Register Engram'));
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, 'Claude Code') !== undefined);
+  });
+
+  test('leaving the done screen clears the draft for the next setup', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runSetup: async () => FAKE_RESULT,
+    });
+    await openHostPicker(stdin, waitFor);
+    await pickHost(stdin, waitFor, 'OpenCode');
+    stdin.write(' ');
+    await waitFor((frame) => frame.includes('[x] Register Engram'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Host: OpenCode'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Setup complete'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Uninstall'));
+
+    // A fresh Setup starts from the defaults, not from the finished run.
+    stdin.write('\r');
+    await waitFor((frame) => pointerLine(frame, 'Claude Code') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('[ ] Register Engram'));
+  });
+});
+
 describe('runTui', () => {
-  test('renders the shell on an interactive terminal and resolves 0 once it exits', async () => {
+  test('renders the shell on an interactive terminal, forwards its deps and resolves 0 once it exits', async () => {
     let captured: any;
     let unmounted = 0;
     const fakeRender = (node: any) => {
@@ -123,15 +316,22 @@ describe('runTui', () => {
         },
       };
     };
+    const fakeRunSetup = async () => ({});
     const code = await runTui({
       stdin: { isTTY: true } as any,
       stdout: { isTTY: true } as any,
       render: fakeRender as any,
+      projectPath: '/work/project',
+      entrypoint: '/work/dist/index.js',
+      runSetup: fakeRunSetup,
     });
     assert.equal(code, 0);
     assert.equal(captured.type, TuiApp);
     assert.equal(captured.props.version, '1.1.0');
     assert.equal(typeof captured.props.onExit, 'function');
+    assert.equal(captured.props.projectPath, '/work/project');
+    assert.equal(captured.props.entrypoint, '/work/dist/index.js');
+    assert.equal(captured.props.runSetup, fakeRunSetup, 'the injected runSetup must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');
   });

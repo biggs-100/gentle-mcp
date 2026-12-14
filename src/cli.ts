@@ -3,7 +3,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
-import { resolveOnPath, setupHost, uninstallHost, type SetupHost, type SetupOptions } from './server/setup.js';
+import {
+  defaultCodegraphCommand,
+  defaultEngramCommand,
+  setupHost,
+  uninstallHost,
+  type SetupHost,
+  type SetupOptions,
+} from './server/setup.js';
 import { buildContext, defaultCatalogLoader } from './server/skills.js';
 
 interface Flags {
@@ -70,24 +77,6 @@ function parseCommandTemplate(template: string, label = '--engram-bin'): string[
   if (quote !== null) throw new Error(`invalid ${label} template: unterminated quote`);
   push();
   return tokens;
-}
-
-/** Default codegraph template: the `codegraph` binary resolved on PATH, plus `serve --mcp`. Throws before any write when absent. */
-function defaultCodegraphCommand(): string[] {
-  const resolved = resolveOnPath('codegraph');
-  if (resolved === null) {
-    throw new Error('codegraph binary not found on PATH; install CodeGraph or pass --codegraph-bin');
-  }
-  return [resolved, 'serve', '--mcp'];
-}
-
-/** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
-function defaultEngramCommand(): string[] {
-  const resolved = resolveOnPath('engram');
-  if (resolved === null) {
-    throw new Error('engram binary not found on PATH; install Engram or pass --engram-bin');
-  }
-  return [resolved, 'mcp'];
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
@@ -220,7 +209,7 @@ async function main(): Promise<void> {
     // Loaded here, never at module top level: the Ink UI must stay out of the
     // MCP server path and its bundle.
     const { runTui } = await import('./tui/run.js');
-    process.exitCode = await runTui();
+    process.exitCode = await runTui({ projectPath, entrypoint });
     return;
   }
   if (command === 'status') {

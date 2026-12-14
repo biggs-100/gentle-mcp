@@ -92,6 +92,24 @@ export function defaultPluginsDir(): string {
   return join(homedir(), '.config', 'opencode', 'plugins');
 }
 
+/** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
+export function defaultEngramCommand(): string[] {
+  const resolved = resolveOnPath('engram');
+  if (resolved === null) {
+    throw new Error('engram binary not found on PATH; install Engram or pass --engram-bin');
+  }
+  return [resolved, 'mcp'];
+}
+
+/** Default codegraph template: the `codegraph` binary resolved on PATH, plus `serve --mcp`. Throws before any write when absent. */
+export function defaultCodegraphCommand(): string[] {
+  const resolved = resolveOnPath('codegraph');
+  if (resolved === null) {
+    throw new Error('codegraph binary not found on PATH; install CodeGraph or pass --codegraph-bin');
+  }
+  return [resolved, 'serve', '--mcp'];
+}
+
 /**
  * Resolve a bare command name on PATH (PATHEXT-aware on win32), or a path
  * containing separators when it exists as a file. Returns null when nothing

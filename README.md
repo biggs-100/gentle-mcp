@@ -346,10 +346,15 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 `node dist/cli.js tui` opens an interactive terminal UI built with
 [Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
 menu with Setup, Status, Uninstall and Exit, moved with the arrow keys or
-`k`/`j`, selected with Enter, and left with `q` or Escape. This slice ships
-the shell only — the menu is navigable and each action opens a placeholder
-screen (Esc or backspace goes back) — the actual setup/status/uninstall flows
-land in the next slice.
+`k`/`j`, selected with Enter, and left with `q` or Escape. Setup runs a
+five-screen flow: pick the host (Claude Code or OpenCode), tick the components
+to register (Engram, CodeGraph, Context7) and optionally a dry run, review the
+complete request, confirm, and read the result. The review screen is the only
+place that executes: nothing is written before its explicit confirm, and the
+running screen ignores every key (a setup cannot be cancelled halfway). The
+done screen lists what was registered (host config, plugin, external servers,
+backup) or the error with what to do next; Enter returns to the menu. Status
+and Uninstall still open placeholder screens (Esc or backspace goes back).
 
 The TUI needs a real terminal on both stdin and stdout. Piped or
 non-interactive stdio exits non-zero with
