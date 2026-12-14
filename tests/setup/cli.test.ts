@@ -11,7 +11,9 @@ import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
-import { initialState, parseProjectState, withTasks } from '../../src/domain/project-state.ts';
+import { captureDiff } from '../../src/adapters/git-diff.ts';
+import { initialState, parseProjectState, withReviews, withTasks } from '../../src/domain/project-state.ts';
+import { REVIEW_LENSES, acknowledgeReview, captureFinding, createReview, sealReview } from '../../src/domain/review.ts';
 import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
 import { createTask } from '../../src/domain/task.ts';
 
@@ -1441,6 +1443,102 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
     } finally {
       await fake.close();
     }
+  });
+});
+
+describe('CLI gate command', () => {
+  // Git project with one committed file, driven through the real git binary
+  // (sync, so the temp project is ready before any assertion).
+  const git = (cwd: string, ...args: string[]) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+  };
+  function tempGitProject() {
+    const { base, project } = sandbox();
+    git(project, 'init', '-q');
+    git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    git(project, 'config', 'user.name', 'gentle-mcp test');
+    git(project, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(project, 'app.txt'), 'v1\n');
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'initial');
+    writeFileSync(join(project, 'app.txt'), 'v2\n');
+    return { base, project };
+  }
+
+  // Build one genuine acknowledged review for the project's CURRENT diff
+  // through the domain API, so coverage's evidence/manifest/receipt checks all
+  // verify against real bytes instead of hand-written state.
+  async function approvedReview(project: string): Promise<string> {
+    const captured = await captureDiff(project);
+    let review = createReview({
+      id: 'r-gate',
+      baseRef: captured.baseRef,
+      diffSha256: captured.diffSha256,
+      filesChanged: captured.filesChanged,
+      frozenFiles: captured.frozenFiles,
+      now: '2026-01-01T00:00:00.000Z',
+    });
+    for (const lens of REVIEW_LENSES) {
+      review = captureFinding(review, { lens, severity: 'suggestion', message: `${lens} ok` }, '2026-01-01T00:00:01.000Z');
+    }
+    review = sealReview(review, '2026-01-01T00:00:02.000Z');
+    review = acknowledgeReview(review, { now: '2026-01-01T00:00:03.000Z' });
+    new JsonStateStore().save(project, withReviews(initialState(project, '2026-01-01T00:00:00.000Z'), [review]));
+    return review.id;
+  }
+
+  test('gate reports not covered with exit 1 when the project has no review state', () => {
+    const { project } = tempGitProject();
+    const res = runCli(['gate', '--project', project]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stdout, /not covered/);
+    assert.match(res.stdout, /run a review/);
+  });
+
+  test('gate exits 0 and names the review, receipt and lineage when an approved receipt covers the diff', async () => {
+    const { project } = tempGitProject();
+    const reviewId = await approvedReview(project);
+    const res = runCli(['gate', '--project', project]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`covered by ${reviewId}`));
+    assert.match(res.stdout, /receipt [0-9a-f]{64}/);
+    assert.match(res.stdout, new RegExp(`lineage ${reviewId}`));
+  });
+
+  test('gate reports not covered again after the diff is edited (exact-diff gate)', async () => {
+    const { project } = tempGitProject();
+    await approvedReview(project);
+    assert.equal(runCli(['gate', '--project', project]).status, 0);
+    writeFileSync(join(project, 'app.txt'), 'v3 edited\n');
+    const res = runCli(['gate', '--project', project]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stdout, /not covered/);
+  });
+
+  test('gate --json prints the coverage object as parseable JSON', async () => {
+    const { project } = tempGitProject();
+    const before = runCli(['gate', '--project', project, '--json']);
+    assert.equal(before.status, 1, before.stderr);
+    assert.equal(JSON.parse(before.stdout).covered, false);
+    await approvedReview(project);
+    const after = runCli(['gate', '--project', project, '--json']);
+    assert.equal(after.status, 0, after.stderr);
+    const parsed = JSON.parse(after.stdout);
+    assert.equal(parsed.covered, true);
+    assert.equal(parsed.reviewId, 'r-gate');
+    assert.equal(typeof parsed.diffSha256, 'string');
+  });
+
+  test('gate usage errors exit 2 with the error on stderr (missing flag value, not a git repo)', () => {
+    const { base } = sandbox();
+    const missingValue = runCli(['gate', '--base']);
+    assert.equal(missingValue.status, 2);
+    assert.match(missingValue.stderr, /^gentle-mcp: --base requires a value/m);
+
+    const notRepo = runCli(['gate', '--project', join(base, 'not-a-repo')]);
+    assert.equal(notRepo.status, 2);
+    assert.match(notRepo.stderr, /^gentle-mcp: not a git repository/m);
   });
 });
 

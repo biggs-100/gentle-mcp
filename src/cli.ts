@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
 import { buildContextText } from './server/context.js';
+import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
@@ -27,6 +28,7 @@ interface Flags {
   registerCodegraph: boolean;
   context7Url?: string;
   registerContext7: boolean;
+  base?: string;
   json: boolean;
   dryRun: boolean;
 }
@@ -133,13 +135,16 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
       case '--context7-url':
         flags.context7Url = value();
         break;
+      case '--base':
+        flags.base = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -149,7 +154,19 @@ function requireHost(host: string | undefined): SetupHost {
 }
 
 async function main(): Promise<void> {
-  const { command, host, flags } = parseFlags(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  let parsed: { command: string; host?: string; flags: Flags };
+  try {
+    parsed = parseFlags(argv);
+  } catch (error) {
+    // A gate invocation that cannot even parse is a usage error: hooks and CI
+    // rely on exit 2 (error) being distinct from 1 (not covered).
+    if (argv[0] !== 'gate') throw error;
+    console.error(`gentle-mcp: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 2;
+    return;
+  }
+  const { command, host, flags } = parsed;
   const projectPath = resolve(flags.project ?? process.cwd());
   const entrypoint = resolve(flags.entrypoint ?? join(dirname(fileURLToPath(import.meta.url)), 'index.js'));
   const opts: SetupOptions = {
@@ -208,7 +225,30 @@ async function main(): Promise<void> {
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui)`);
+  if (command === 'gate') {
+    // One implementation, no duplicated matching: the gate is the same
+    // coverage check the review_coverage MCP tool answers with.
+    let coverage: ReviewCoverage;
+    try {
+      coverage = await createReviewService(new JsonStateStore()).coverage(projectPath, { baseRef: flags.base });
+    } catch (error) {
+      console.error(`gentle-mcp: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+      return;
+    }
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(coverage, null, 2)}\n`);
+    } else if (coverage.covered) {
+      const receipt = coverage.receiptId !== undefined ? `receipt ${coverage.receiptId}, ` : '';
+      process.stdout.write(`covered by ${coverage.reviewId} (${receipt}lineage ${coverage.lineageId})\n`);
+    } else {
+      process.stdout.write('not covered: this diff has no approved receipt\n');
+      process.stdout.write('run a review, or check out the approved change\n');
+    }
+    process.exitCode = coverage.covered ? 0 : 1;
+    return;
+  }
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate)`);
 }
 
 main().catch((error: unknown) => {

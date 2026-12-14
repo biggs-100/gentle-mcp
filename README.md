@@ -290,6 +290,8 @@ node dist/cli.js uninstall opencode
 node dist/cli.js status            # report project initialization + host records
 node dist/cli.js context           # print project context text (open tasks, skills)
 node dist/cli.js context --json    # same, as structured JSON; --max-tasks N caps open tasks
+node dist/cli.js gate             # delivery gate: exit 0 covered, 1 not covered, 2 error
+node dist/cli.js gate --base origin/main --json   # same check against a base ref, as JSON
 ```
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
@@ -363,6 +365,31 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 - **`--dry-run`** reports what would change and writes nothing: no config
   change, no backup, no plugin copy, no skill copy, no state (with
   `--register-engram` it plans both entries).
+
+### Delivery gate
+
+`gentle-mcp gate [--project DIR] [--base REF] [--json]` answers one
+question as an exit code: is the current diff covered by an approved
+review receipt? It runs the same coverage check as the `review_coverage`
+MCP tool (ADR 0015), so a hook and an agent always agree.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | covered: prints `covered by <reviewId> (receipt <receiptId>, lineage <lineageId>)` |
+| `1` | not covered: no approved receipt for this exact diff |
+| `2` | usage/environment error (not a git repo, bad flag) on stderr |
+
+Wire it into git hooks yourself - nothing is installed automatically.
+`.git/hooks/pre-commit` (and the same body for `pre-push`), executable:
+
+```sh
+#!/bin/sh
+exec gentle-mcp gate
+```
+
+From a checkout without a global install, call the build instead:
+`exec node dist/cli.js gate`. The gate is exact-diff: any edit needs a
+new review. A missing project state is not an error, it is not covered.
 
 ## Interactive TUI
 
