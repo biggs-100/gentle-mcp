@@ -7,7 +7,7 @@
 - v1 usable on both hosts: setup works on Claude Code and OpenCode, memory via registered Engram, workflow tasks with verifiable evidence, server-side lite review, and MCP-served skills, with green skill-triggering evals
 
 ## Not included (first version)
-- The other 15 agent hosts, a TUI, telemetry collection, a signed auto-updater, and gentle-ai-level RDD transactional guarantees
+- The other 15 agent hosts, a TUI, telemetry collection, and a signed auto-updater
 
 ## Decisions taken
 - It is used from the computer.
