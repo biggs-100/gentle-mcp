@@ -8,7 +8,7 @@ R1 · "Add a user-owned review mode switch with global and clone scopes where an
 ## Done when
 
 ## Steps
-- [ ] T1 · Add a user-owned review mode switch with global and clone scopes where any off wins and failures fail closed   R1
+- [x] T1 · Add a user-owned review mode switch with global and clone scopes where any off wins and failures fail closed   R1 · tree:139a30aacefadef492744f20bdf3a84456f48494
 
 ## History
 L1 · "Add a user-owned review mode switch with global and clone scopes where any off wins and failures fail closed"
