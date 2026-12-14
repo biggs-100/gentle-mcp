@@ -25,8 +25,12 @@ answer.
   <receiptId>, lineage <lineageId>)`, receipt omitted when the legacy
   review has none; not covered prints the reason plus one hint. `--json`
   prints the coverage object in the tool's shape.
-- Hooks are the human's to install: the README documents pre-commit and
-  pre-push examples, nothing writes into `.git/hooks`.
+- Hooks are the human's to install: the README documents pre-commit
+  (`gate`, the diff against `HEAD`) and pre-push (`gate --base
+  origin/main`) examples, nothing writes into `.git/hooks`. Pre-push
+  runs after the change is committed, so a bare `gate` would capture an
+  empty diff against `HEAD` and block approved work; the explicit base is
+  what makes the hook meaningful.
 
 ## Alternatives
 
@@ -51,8 +55,11 @@ answer.
 - A missing `.gentle-mcp/state.json` is not an error: it is not covered.
   A directory that is not a git repository is an error (`2`), because no
   diff can be captured at all.
-- CI can call the same command: `gentle-mcp gate --base origin/main`
-  fails the job exactly when the change carries no approved receipt.
+- CI can call the same command: `gentle-mcp gate --base origin/main`.
+  The job fails when the change is not covered (`1`), and errors when
+  the check cannot run (`2`: not a git repo, an invalid or empty
+  `--base`, a bad flag) - so a CI author must not read an invalid
+  `--base` as a missing approval.
 - Delivery authority stays outside the gate: `0` means an approved
   receipt covers this diff, not that pushing, merging or releasing is
   authorized. The gate informs; the human decides.
@@ -61,6 +68,13 @@ answer.
 
 - `tests/setup/cli.test.ts` pins the contract: not covered with no state
   (exit 1), a genuine acknowledged review covering the diff (exit 0,
-  `covered by`), uncovered again after an edit, `--json` parseable with
-  `covered` true/false, and usage errors (missing `--base` value, not a
-  git repo) exiting 2.
+  `covered by` with its receipt), a legacy acknowledged review without a
+  receipt still covering with no `receipt` segment in the human line,
+  uncovered again after an edit, `--json` parseable with
+  `covered` true/false, `--base <real ref>` covering a committed diff
+  reviewed against that base (and blocking after a further edit), and
+  usage errors (missing or empty `--base` value, not a git repo, unknown
+  flag once `gate` was read - before or after it) exiting 2 for `gate`
+  while other subcommands stay at exit 1. An error thrown before any
+  verb is read (`--bogus gate`) cannot know the intent and stays at
+  exit 1: it fails closed, never as covered.

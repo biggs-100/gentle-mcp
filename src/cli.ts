@@ -82,9 +82,26 @@ function parseCommandTemplate(template: string, label = '--engram-bin'): string[
   return tokens;
 }
 
+/** A parse failure that still knows which verb was read before it threw. */
+function usageError(error: unknown, command: string | undefined): Error {
+  const wrapped = error instanceof Error ? error : new Error(String(error));
+  return Object.assign(wrapped, { command });
+}
+
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
   const flags: Flags = { dryRun: false, json: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
   const positional: string[] = [];
+  try {
+    parseArgs(args, flags, positional);
+  } catch (error) {
+    throw usageError(error, positional[0]);
+  }
+  const [command, host] = positional;
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--dry-run] [--max-tasks N] [--json]');
+  return { command, host, flags };
+}
+
+function parseArgs(args: string[], flags: Flags, positional: string[]): void {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const value = () => {
@@ -137,15 +154,16 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
         break;
       case '--base':
         flags.base = value();
+        // '' is captureDiff's stored unborn-HEAD label, not a ref: forwarding it
+        // would silently capture a different diff than the human asked for. A
+        // hook or CI job must never read that as "the base was honored".
+        if (flags.base.trim().length === 0) throw new Error('--base requires a non-empty ref');
         break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
     }
   }
-  const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate> [claude|opencode] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--dry-run] [--max-tasks N] [--json]');
-  return { command, host, flags };
 }
 
 function requireHost(host: string | undefined): SetupHost {
@@ -160,8 +178,9 @@ async function main(): Promise<void> {
     parsed = parseFlags(argv);
   } catch (error) {
     // A gate invocation that cannot even parse is a usage error: hooks and CI
-    // rely on exit 2 (error) being distinct from 1 (not covered).
-    if (argv[0] !== 'gate') throw error;
+    // rely on exit 2 (error) being distinct from 1 (not covered). The verb is
+    // the one parseFlags already read before throwing, never a re-scan.
+    if ((error as { command?: string }).command !== 'gate') throw error;
     console.error(`gentle-mcp: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 2;
     return;
@@ -255,3 +274,4 @@ main().catch((error: unknown) => {
   console.error(`gentle-mcp: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });
+

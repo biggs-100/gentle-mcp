@@ -380,16 +380,27 @@ MCP tool (ADR 0015), so a hook and an agent always agree.
 | `2` | usage/environment error (not a git repo, bad flag) on stderr |
 
 Wire it into git hooks yourself - nothing is installed automatically.
-`.git/hooks/pre-commit` (and the same body for `pre-push`), executable:
+`.git/hooks/pre-commit`, executable:
 
 ```sh
 #!/bin/sh
 exec gentle-mcp gate
 ```
 
+`.git/hooks/pre-push` runs after the change is committed, so the diff
+against `HEAD` is empty and a bare `gate` would block approved work. Give
+it an explicit base - the branch you are delivering onto:
+
+```sh
+#!/bin/sh
+exec gentle-mcp gate --base origin/main
+```
+
 From a checkout without a global install, call the build instead:
-`exec node dist/cli.js gate`. The gate is exact-diff: any edit needs a
-new review. A missing project state is not an error, it is not covered.
+`exec node dist/cli.js gate` (and
+`exec node dist/cli.js gate --base origin/main` for pre-push). The gate is
+exact-diff: any edit needs a new review. A missing project state is not an
+error, it is not covered.
 
 ## Interactive TUI
 

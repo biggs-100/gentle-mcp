@@ -1452,6 +1452,7 @@ describe('CLI gate command', () => {
   const git = (cwd: string, ...args: string[]) => {
     const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
     assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return String(res.stdout ?? '').trim();
   };
   function tempGitProject() {
     const { base, project } = sandbox();
@@ -1469,8 +1470,8 @@ describe('CLI gate command', () => {
   // Build one genuine acknowledged review for the project's CURRENT diff
   // through the domain API, so coverage's evidence/manifest/receipt checks all
   // verify against real bytes instead of hand-written state.
-  async function approvedReview(project: string): Promise<string> {
-    const captured = await captureDiff(project);
+  async function approvedReview(project: string, baseRef?: string): Promise<string> {
+    const captured = await captureDiff(project, baseRef);
     let review = createReview({
       id: 'r-gate',
       baseRef: captured.baseRef,
@@ -1506,6 +1507,25 @@ describe('CLI gate command', () => {
     assert.match(res.stdout, new RegExp(`lineage ${reviewId}`));
   });
 
+  test('gate human output omits the receipt segment for a legacy acknowledged review without one', async () => {
+    // A covered review normally carries a receipt, but coverage also accepts a
+    // legacy acknowledged review whose evidence chain verifies. The human line
+    // must then stay truthful: name the lineage, never a receipt it does not have.
+    const { project } = tempGitProject();
+    await approvedReview(project);
+    const store = new JsonStateStore();
+    const state = store.load(project);
+    assert.ok(state !== null);
+    store.save(project, {
+      ...state,
+      reviews: state.reviews.map(({ receipt: _receipt, ...legacy }) => legacy),
+    });
+    const res = runCli(['gate', '--project', project]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /covered by .+ \(lineage/);
+    assert.doesNotMatch(res.stdout, /receipt/);
+  });
+
   test('gate reports not covered again after the diff is edited (exact-diff gate)', async () => {
     const { project } = tempGitProject();
     await approvedReview(project);
@@ -1539,6 +1559,78 @@ describe('CLI gate command', () => {
     const notRepo = runCli(['gate', '--project', join(base, 'not-a-repo')]);
     assert.equal(notRepo.status, 2);
     assert.match(notRepo.stderr, /^gentle-mcp: not a git repository/m);
+  });
+
+  test('gate --base "" is rejected as a usage error instead of being forwarded', () => {
+    // '' is captureDiff's stored unborn-HEAD label: forwarding it would silently
+    // capture a different diff than the human asked for, and a pre-push hook
+    // would then exit 1 (or match an unrelated empty-diff review) while the
+    // human believes the base was honored.
+    const { project } = tempGitProject();
+    const empty = runCli(['gate', '--project', project, '--base', '']);
+    assert.equal(empty.status, 2);
+    assert.match(empty.stderr, /^gentle-mcp: --base requires a non-empty ref/m);
+
+    const blank = runCli(['gate', '--project', project, '--base', '   ']);
+    assert.equal(blank.status, 2);
+    assert.match(blank.stderr, /^gentle-mcp: --base requires a non-empty ref/m);
+  });
+
+  test('gate usage errors keep exit 2 when a flag precedes the verb or follows the project', () => {
+    const { project } = sandbox();
+    // A flag before the positional must not hide the gate verb from the
+    // usage-error mapping: parseFlags throws on --bogus with argv[0] = '--json'.
+    const flagFirst = runCli(['--json', 'gate', '--bogus']);
+    assert.equal(flagFirst.status, 2, flagFirst.stderr);
+    assert.match(flagFirst.stderr, /^gentle-mcp: unknown flag --bogus/m);
+
+    const afterProject = runCli(['gate', '--project', project, '--bogus']);
+    assert.equal(afterProject.status, 2, afterProject.stderr);
+    assert.match(afterProject.stderr, /^gentle-mcp: unknown flag --bogus/m);
+
+    // A flag VALUE that happens to be a command word must not be mistaken for
+    // the verb: parseFlags consumed 'context' as --base's value, gate is next.
+    const commandNamedValue = runCli(['--base', 'context', 'gate', '--bogus']);
+    assert.equal(commandNamedValue.status, 2, commandNamedValue.stderr);
+    // ...and symmetrically, a non-gate verb after a command-named value stays 1.
+    const notGate = runCli(['--project', 'gate', 'context', '--bogus']);
+    assert.equal(notGate.status, 1, notGate.stderr);
+  });
+
+  test('every other subcommand keeps its exit-1 contract on a usage error', () => {
+    const flagFirst = runCli(['--json', 'context', '--bogus']);
+    assert.equal(flagFirst.status, 1, flagFirst.stderr);
+    assert.match(flagFirst.stderr, /^gentle-mcp: unknown flag --bogus/m);
+
+    const unknown = runCli(['nope']);
+    assert.equal(unknown.status, 1, unknown.stderr);
+    assert.match(unknown.stderr, /^gentle-mcp: unknown command nope/m);
+  });
+
+  test('gate --base <real ref> covers a committed diff reviewed against that base, and blocks after an edit', async () => {
+    // Two commits: base = the first, candidate = the working tree after the
+    // second commit's edit. --base must be forwarded, or the gate would
+    // capture nothing (diff vs HEAD) and report not covered.
+    const { project } = tempGitProject();
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'second');
+    const first = git(project, 'rev-parse', 'HEAD~1');
+    const second = git(project, 'rev-parse', 'HEAD');
+
+    await approvedReview(project, first);
+    const covered = runCli(['gate', '--project', project, '--base', first]);
+    assert.equal(covered.status, 0, covered.stderr);
+    assert.match(covered.stdout, /covered by r-gate/);
+
+    // The same review does not cover the diff against the second commit:
+    // an empty diff here proves the base value reached the capture.
+    const otherBase = runCli(['gate', '--project', project, '--base', second]);
+    assert.equal(otherBase.status, 1, otherBase.stderr);
+
+    writeFileSync(join(project, 'app.txt'), 'v3 edited\n');
+    const edited = runCli(['gate', '--project', project, '--base', first]);
+    assert.equal(edited.status, 1, edited.stderr);
+    assert.match(edited.stdout, /not covered/);
   });
 });
 
