@@ -23,6 +23,7 @@ import {
   frozenManifestMoved,
   hashEvidenceEvent,
   invalidateReview,
+  lensPlanFor,
   markFindingAddressed,
   receiptIdFor,
   refuteFinding,
@@ -1721,12 +1722,101 @@ describe('risk plan and consent', () => {
     assert.equal(verifyReviewEvidence(sealed), true);
   });
 
-  test('a medium review cannot seal with zero findings but seals once the risk lens has a finding', () => {
+  test('a medium review cannot seal with zero findings but seals once the reliability lens has a finding', () => {
     const review = reviewWithRisk(mediumRisk);
-    assert.throws(() => verdictFor(review), /review is incomplete: missing lenses: risk/);
-    const withFinding = captureFinding(review, finding('risk'), LATER);
+    assert.throws(() => verdictFor(review), /review is incomplete: missing lenses: reliability/);
+    const withFinding = captureFinding(review, finding('reliability'), LATER);
     assert.equal(verdictFor(withFinding), 'approved');
     assert.equal(sealReview(withFinding, EVEN_LATER).verdict, 'approved');
+  });
+
+  test('a selected lens plan is frozen with its reason in the started event and survives verification and persistence', () => {
+    const review = createReview({
+      id: 'r-selected',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      risk: highRisk,
+      selectedLenses: ['reliability'],
+      lensSelectionReason: 'only reliability can regress here',
+      now: NOW,
+    });
+    assert.deepEqual(review.selectedLenses, ['reliability']);
+    assert.equal(review.lensSelectionReason, 'only reliability can regress here');
+    assert.deepEqual(review.evidence[0].selectedLenses, ['reliability']);
+    assert.equal(review.evidence[0].lensSelectionReason, 'only reliability can regress here');
+    assert.deepEqual(lensPlanFor(review), ['reliability']);
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.deepEqual(persisted.reviews[0].selectedLenses, ['reliability']);
+    assert.equal(persisted.reviews[0].lensSelectionReason, 'only reliability can regress here');
+    const sealed = sealReview(captureFinding(review, finding('reliability'), LATER), EVEN_LATER);
+    assert.equal(sealed.verdict, 'approved');
+  });
+
+  test('a tampered stored selectedLens plan or reason breaks verification', () => {
+    const review = createReview({
+      id: 'r-selected-tamper',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      risk: highRisk,
+      selectedLenses: ['reliability'],
+      lensSelectionReason: 'only reliability can regress here',
+      now: NOW,
+    });
+    assert.equal(verifyReviewEvidence({ ...review, selectedLenses: ['risk', 'reliability'] }), false);
+    assert.equal(verifyReviewEvidence({ ...review, lensSelectionReason: 'a different story' }), false);
+    assert.equal(verifyReviewEvidence({ ...review, selectedLenses: undefined }), false);
+  });
+
+  test('a legacy review without a selected plan seals against its frozen risk requiredLenses', () => {
+    const review = reviewWithRisk(highRisk);
+    assert.equal(review.selectedLenses, undefined);
+    assert.deepEqual(lensPlanFor(review), ['risk', 'readability', 'reliability', 'resilience']);
+    let complete = review;
+    for (const lens of ['risk', 'readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      complete = captureFinding(complete, finding(lens), LATER);
+    }
+    assert.equal(sealReview(complete, EVEN_LATER).verdict, 'approved');
+  });
+
+  test('capture outside the frozen lens plan refuses naming the plan', () => {
+    const review = createReview({
+      id: 'r-selected-capture',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      risk: highRisk,
+      selectedLenses: ['reliability'],
+      lensSelectionReason: 'only reliability can regress here',
+      now: NOW,
+    });
+    assert.throws(
+      () => captureFinding(review, finding('risk'), LATER),
+      /lens "risk" is not in this review's selected lens plan \(reliability\)/,
+    );
+  });
+
+  test('capture on a passive review refuses every lens because its plan is empty', () => {
+    const review = createReview({
+      id: 'r-passive-capture',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['README.md'],
+      risk: passiveRisk,
+      now: NOW,
+    });
+    assert.deepEqual(lensPlanFor(review), []);
+    assert.throws(() => captureFinding(review, finding('risk'), LATER), /is not in this review's selected lens plan/);
   });
 
   test('a high review requires all four lenses and legacy reviews without risk do too', () => {

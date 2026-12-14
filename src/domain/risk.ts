@@ -1,7 +1,8 @@
 /**
  * Risk assessment of a frozen review candidate: a pure, reasons-first
- * classifier over the changed-file manifest. The tier decides which review
- * lenses are required, and the reasons are the explanation a human reads.
+ * classifier over the changed-file manifest. The tier decides whether
+ * reviewers run at all; the focus (or an agent selection) decides which
+ * lenses run. The reasons are the explanation a human reads.
  *
  * This module owns the lens union and its per-tier plan: `review.ts` imports
  * the assessment types and aliases `ReviewLens = RiskLens`, never the other
@@ -25,11 +26,60 @@ export interface RiskAssessment {
   requiredLenses: RiskLens[];
 }
 
-/** The lens plan a tier requires: none, risk only, or all four in canonical order. */
+/** The default lens plan a tier carries: none, the default focus lens, or all four in canonical order. */
 export function requiredLensesForTier(tier: RiskTier): RiskLens[] {
   if (tier === 'passive') return [];
-  if (tier === 'medium') return ['risk'];
+  if (tier === 'medium') return ['reliability'];
   return [...RISK_LENSES];
+}
+
+export const LENS_SELECTION_REASON_MAX = 500;
+
+/**
+ * The default lens plan for a tier, mirroring gentle-ai SelectReviewLenses:
+ * passive runs no lenses, medium runs exactly one lens (the focus, reliability
+ * when none is named), and high runs all four. Focus is consulted only on
+ * medium; passive and high ignore it.
+ */
+export function selectReviewLenses(assessment: Pick<RiskAssessment, 'tier'>, focus?: string): RiskLens[] {
+  if (assessment.tier === 'passive') return [];
+  if (assessment.tier === 'high') return [...RISK_LENSES];
+  if (focus !== undefined && !(RISK_LENSES as readonly string[]).includes(focus)) {
+    throw new Error(`unsupported review focus "${focus}"`);
+  }
+  return [(focus ?? 'reliability') as RiskLens];
+}
+
+/**
+ * An agent's explicit lens selection, mirroring gentle-ai
+ * SelectAgentReviewLenses: any non-empty subset of the canonical lenses on a
+ * medium or high candidate, returned in canonical order.
+ */
+export function selectAgentReviewLenses(assessment: Pick<RiskAssessment, 'tier'>, lenses: readonly string[]): RiskLens[] {
+  if (assessment.tier !== 'medium' && assessment.tier !== 'high') {
+    throw new Error(`an agent lens selection needs a medium or high risk review, not "${assessment.tier}"`);
+  }
+  const seen = new Set<string>();
+  for (const lens of lenses) {
+    if (!(RISK_LENSES as readonly string[]).includes(lens)) {
+      throw new Error(`unknown review lens "${lens}"`);
+    }
+    if (seen.has(lens)) {
+      throw new Error(`repeated review lens "${lens}"`);
+    }
+    seen.add(lens);
+  }
+  if (seen.size === 0) {
+    throw new Error('an agent lens selection names no lens');
+  }
+  return RISK_LENSES.filter((lens) => seen.has(lens));
+}
+
+/** A lens selection reason is trimmed non-blank and at most 500 characters. */
+export function validateLensSelectionReason(reason: string): void {
+  if (typeof reason !== 'string' || reason.trim().length === 0 || reason.trim().length > LENS_SELECTION_REASON_MAX) {
+    throw new Error(`a lens selection reason is required and must be at most ${LENS_SELECTION_REASON_MAX} characters`);
+  }
 }
 
 const PASSIVE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);

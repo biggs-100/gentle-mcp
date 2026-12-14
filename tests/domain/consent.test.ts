@@ -26,7 +26,7 @@ describe('consentRequest', () => {
       required: true,
       tier: 'medium',
       reasons: ['source code'],
-      requiredLenses: ['risk'],
+      requiredLenses: ['reliability'],
       diffSha256: HASH,
       offPath: 'leave this candidate unreviewed',
     });
@@ -81,7 +81,7 @@ describe('ConsentRequiredError', () => {
     assert.match(message, /review risk is medium/);
     assert.match(message, /source code/);
     assert.ok(message.includes(HASH), message);
-    assert.match(message, /required lenses: risk/);
+    assert.match(message, /required lenses: reliability/);
     assert.match(message, /leave this candidate unreviewed/);
     assert.match(message, /review_start with consent: \{ diffSha256/);
   });

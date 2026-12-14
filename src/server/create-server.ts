@@ -195,6 +195,8 @@ const reviewEvidenceEventSchema = z.object({
   invalidateReason: z.string().optional(),
   addressedCount: z.number().int().optional(),
   riskTier: z.enum(['passive', 'medium', 'high']).optional(),
+  selectedLenses: z.array(reviewLensSchema).optional(),
+  lensSelectionReason: z.string().optional(),
 });
 const reviewRiskSchema = z.object({
   tier: z.enum(['passive', 'medium', 'high']),
@@ -215,6 +217,8 @@ const reviewSchema = z.object({
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
   risk: reviewRiskSchema.optional(),
+  selectedLenses: z.array(reviewLensSchema).optional(),
+  lensSelectionReason: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -259,6 +263,8 @@ const reviewSummarySchema = z.object({
   riskTier: z.enum(['passive', 'medium', 'high']).optional(),
   riskReasons: z.array(z.string()).optional(),
   requiredLenses: z.array(reviewLensSchema),
+  selectedLenses: z.array(reviewLensSchema).optional(),
+  lensSelectionReason: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -530,7 +536,7 @@ export function createServer(
   server.registerTool(
     'review_start',
     {
-      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -546,13 +552,36 @@ export function createServer(
           .string()
           .optional()
           .describe('Id of an unacknowledged review this one replaces: the new review inherits its lineage id'),
+        lenses: z
+          .array(z.enum(['risk', 'readability', 'reliability', 'resilience']))
+          .optional()
+          .describe(
+            'Agent-selected lens plan (1-4 lenses, frozen with lensesReason): requires lensesReason, is refused on passive candidates, and cannot be combined with focus.',
+          ),
+        lensesReason: z
+          .string()
+          .max(500)
+          .optional()
+          .describe('Why this lens selection was made (required with lenses, at most 500 characters); frozen with the selection.'),
+        focus: z
+          .enum(['risk', 'readability', 'reliability', 'resilience'])
+          .optional()
+          .describe('The single lens a medium candidate runs; defaults to reliability. Ignored on passive and high candidates.'),
       }),
       outputSchema: reviewStartOutputSchema,
     },
-    async ({ projectPath, taskId, baseRef, consent, supersedes }) => {
+    async ({ projectPath, taskId, baseRef, consent, supersedes, lenses, lensesReason, focus }) => {
       try {
         return success({
-          review: await reviews.start(resolve(projectPath ?? process.cwd()), { taskId, baseRef, consent, supersedes }),
+          review: await reviews.start(resolve(projectPath ?? process.cwd()), {
+            taskId,
+            baseRef,
+            consent,
+            supersedes,
+            lenses,
+            lensesReason,
+            focus,
+          }),
         });
       } catch (error) {
         if (error instanceof ConsentRequiredError) {
@@ -698,7 +727,7 @@ export function createServer(
   server.registerTool(
     'review_seal',
     {
-      description: 'Seal a review: requires one finding per required lens (none for passive, risk for medium, all four for high) and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
+      description: 'Seal a review: requires one finding per lens in the frozen plan (none for passive, one focus lens for medium defaulting to reliability, all four for high, or the agent-selected subset) and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -997,7 +1026,7 @@ export function createServer(
             text: [
               `Run a gentle-mcp lite review${focus ? ` with focus: ${focus}` : ''}.`,
               'Call review_start first so the diff fingerprint is captured before any fixes.',
-              'Then capture findings in separate passes per required lens (the risk plan: none for passive, risk for medium, all four for high) citing concrete file:line evidence. A required lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
+              'Then capture findings in separate passes per lens in the frozen plan (none for passive, one focus lens for medium defaulting to reliability, all four for high, or the agent-selected subset) citing concrete file:line evidence. A required lens with no findings still needs a capture to complete; record a suggestion-level pass note if needed.',
               'Seal the review: an unrefuted blocker yields changes_requested, anything else approved; refuted blockers are excluded — use review_refute while capturing to refute one. If sealing reports stale, the diff moved — start a NEW review, never edit captured findings.',
               'Acknowledge the review only after reading the verdict; acknowledging records the outcome and does not fix code.',
             ].join('\n'),

@@ -29,9 +29,12 @@ The server enforces the state machine; the findings are yours.
    boolean is not accepted. The refusal names the tier and the reasons
    and creates no review.
 2. Capture findings with `review_capture` in one separate pass per
-   required lens (the risk plan: none for passive, `risk` for medium, all
-   four for high), in canonical order risk, readability, reliability,
-   resilience.
+   required lens (the frozen plan: none for passive, one focus lens for
+   medium - `reliability` by default, or the lens named by `focus` - all
+   four for high; an agent may instead select 1-4 lenses at start with
+   `lenses` + `lensesReason` on a medium or high candidate), in canonical
+   order risk, readability, reliability, resilience. Capturing a lens
+   outside the frozen plan is refused.
    Work each lens on its own before moving on; when the host supports
    subagents or isolated sessions, run each lens in its own isolated
    session and pass that session's identity as `attestedBy`. Consult

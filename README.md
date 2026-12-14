@@ -98,9 +98,14 @@ creates no review - and its `structuredContent.consent` carries the full
 envelope (tier, reasons, required lenses, hash, off path) for the host to
 relay. A bare `consent: true` is no longer accepted, and a hash that no
 longer matches the current diff is refused as stale (ADR 0018). The tier
-sets the lens plan:
-passive requires no lens, medium requires `risk`, high requires all four
-(ADR 0013).
+decides whether reviewers run; the focus or an agent selection decides
+which lenses run (ADR 0021): passive requires no lens, medium requires
+one focus lens (`reliability` by default, or the `focus` lens named at
+start), high requires all four — and on medium or high an agent may
+instead select 1-4 lenses with `lenses` + `lensesReason` (a bounded
+reason of at most 500 characters, frozen with the selection in the
+`started` evidence event). The consent envelope names the final frozen
+plan, and capturing a lens outside it is refused naming the plan.
 `review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
 appends one finding (lens: risk/readability/reliability/resilience;
 paths must be relative with no `..` and, when a manifest exists, must
@@ -110,8 +115,9 @@ refutes one blocker finding with an attested reason (and a frozen
 path/line citation when claimed): refuted blockers are excluded from the
 verdict, so a review whose every blocker was refuted seals `approved`.
 `review_seal {reviewId}`
-requires at least one finding per required lens (the risk plan: none for
-passive, `risk` for medium, all four for high) and re-checks the fingerprint:
+requires at least one finding per lens in the frozen plan (none for
+passive, one focus lens for medium defaulting to `reliability`, all four
+for high, or the agent-selected subset) and re-checks the fingerprint:
 incomplete fails naming the missing lenses, a moved diff fails with
 `review is stale: diff changed since capture` — start a new review then,
 never edit findings. Any unrefuted blocker yields verdict `changes_requested`,
@@ -151,7 +157,8 @@ acknowledgement fields (including their timestamps), so tampering with
 stored findings, verdict or acknowledgement breaks verification at the
 next transition;
 summaries surface `evidenceCount`, `evidenceTipHash`, `evidenceVerified`,
-`burned`, `riskTier`, `riskReasons` and `requiredLenses`.
+`burned`, `riskTier`, `riskReasons`, `requiredLenses` (the frozen plan)
+and, when frozen at start, `selectedLenses` and `lensSelectionReason`.
 Reviews persisted before the chain existed rebuild it deterministically
 from stored fields on their next transition, and the rebuilt chain is
 verified before it is used — a reconstruction anchor, not original

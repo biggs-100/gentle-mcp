@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
+  LENS_SELECTION_REASON_MAX,
   assessRisk,
   requiredLensesForTier,
+  selectAgentReviewLenses,
+  selectReviewLenses,
+  validateLensSelectionReason,
   type RiskAssessment,
   type RiskInput,
   type RiskTier,
@@ -36,11 +40,11 @@ describe('assessRisk', () => {
     assert.deepEqual(assessment.requiredLenses, []);
   });
 
-  test('a source file is medium and requires only the risk lens', () => {
+  test('a source file is medium and its default plan is only the reliability lens', () => {
     const assessment = assessRisk([file('src/app.ts')]);
     assert.equal(assessment.tier, 'medium');
     assert.deepEqual(assessment.reasons, ['source code']);
-    assert.deepEqual(assessment.requiredLenses, ['risk']);
+    assert.deepEqual(assessment.requiredLenses, ['reliability']);
   });
 
   test('a config file alone is medium', () => {
@@ -55,7 +59,7 @@ describe('assessRisk', () => {
     const assessment = assessRisk([file('docs/old.md', { deleted: true })]);
     assert.equal(assessment.tier, 'medium');
     assert.deepEqual(assessment.reasons, ['deleted file']);
-    assert.deepEqual(assessment.requiredLenses, ['risk']);
+    assert.deepEqual(assessment.requiredLenses, ['reliability']);
   });
 
   test('a secrets path is high', () => {
@@ -134,9 +138,9 @@ describe('assessRisk', () => {
     assert.equal(new Set(assessment.reasons).size, assessment.reasons.length);
   });
 
-  test('requiredLenses follows the tier: none for passive, risk for medium, all four in canonical order for high', () => {
+  test('requiredLenses follows the tier: none for passive, reliability for medium, all four in canonical order for high', () => {
     assert.deepEqual(assessRisk([file('a.md')]).requiredLenses, []);
-    assert.deepEqual(assessRisk([file('a.ts')]).requiredLenses, ['risk']);
+    assert.deepEqual(assessRisk([file('a.ts')]).requiredLenses, ['reliability']);
     assert.deepEqual(assessRisk([file('.env')]).requiredLenses, [...CANONICAL_LENSES]);
   });
 
@@ -146,7 +150,7 @@ describe('assessRisk', () => {
       assert.deepEqual(requiredLensesForTier(tier), assessRisk([file(sample[tier])]).requiredLenses, `${tier} plan`);
     }
     assert.deepEqual(requiredLensesForTier('passive'), []);
-    assert.deepEqual(requiredLensesForTier('medium'), ['risk']);
+    assert.deepEqual(requiredLensesForTier('medium'), ['reliability']);
     assert.deepEqual(requiredLensesForTier('high'), [...CANONICAL_LENSES]);
   });
 
@@ -185,5 +189,76 @@ describe('assessRisk', () => {
         `${JSON.stringify(files)} -> ${assessment.tier} with reasons ${assessment.reasons.join(', ')}`,
       );
     }
+  });
+});
+
+describe('selectReviewLenses', () => {
+  test('passive selects no lenses, even with a focus', () => {
+    assert.deepEqual(selectReviewLenses({ tier: 'passive' }), []);
+    assert.deepEqual(selectReviewLenses({ tier: 'passive' }, 'risk'), []);
+  });
+
+  test('medium defaults to the single reliability focus lens', () => {
+    assert.deepEqual(selectReviewLenses({ tier: 'medium' }), ['reliability']);
+  });
+
+  test('medium with a focus selects exactly that lens', () => {
+    assert.deepEqual(selectReviewLenses({ tier: 'medium' }, 'risk'), ['risk']);
+    assert.deepEqual(selectReviewLenses({ tier: 'medium' }, 'resilience'), ['resilience']);
+  });
+
+  test('medium with an unsupported focus throws naming the value', () => {
+    assert.throws(() => selectReviewLenses({ tier: 'medium' }, 'speed'), /unsupported review focus "speed"/);
+  });
+
+  test('high selects all four lenses in canonical order and ignores focus', () => {
+    assert.deepEqual(selectReviewLenses({ tier: 'high' }), [...CANONICAL_LENSES]);
+    assert.deepEqual(selectReviewLenses({ tier: 'high' }, 'risk'), [...CANONICAL_LENSES]);
+    assert.deepEqual(selectReviewLenses({ tier: 'high' }, 'speed'), [...CANONICAL_LENSES]);
+  });
+});
+
+describe('selectAgentReviewLenses', () => {
+  test('a shuffled subset is returned in canonical order on medium and high', () => {
+    assert.deepEqual(selectAgentReviewLenses({ tier: 'medium' }, ['resilience', 'risk']), ['risk', 'resilience']);
+    assert.deepEqual(selectAgentReviewLenses({ tier: 'high' }, ['reliability']), ['reliability']);
+    assert.deepEqual(
+      selectAgentReviewLenses({ tier: 'high' }, ['resilience', 'reliability', 'readability', 'risk']),
+      [...CANONICAL_LENSES],
+    );
+  });
+
+  test('a repeated lens throws naming the repeat', () => {
+    assert.throws(() => selectAgentReviewLenses({ tier: 'high' }, ['risk', 'risk']), /repeated review lens "risk"/);
+  });
+
+  test('an unknown lens throws naming the value', () => {
+    assert.throws(() => selectAgentReviewLenses({ tier: 'medium' }, ['speed']), /unknown review lens "speed"/);
+  });
+
+  test('an empty selection throws', () => {
+    assert.throws(() => selectAgentReviewLenses({ tier: 'medium' }, []), /an agent lens selection names no lens/);
+  });
+
+  test('a passive tier refuses an agent selection naming the tier', () => {
+    assert.throws(
+      () => selectAgentReviewLenses({ tier: 'passive' }, ['risk']),
+      /an agent lens selection needs a medium or high risk review, not "passive"/,
+    );
+  });
+});
+
+describe('validateLensSelectionReason', () => {
+  test('a short non-blank reason passes and the bound is 500 characters', () => {
+    assert.equal(LENS_SELECTION_REASON_MAX, 500);
+    validateLensSelectionReason('reliability is the risk here');
+    validateLensSelectionReason('x'.repeat(500));
+  });
+
+  test('blank or over-long reasons throw the bounded-reason error', () => {
+    const expected = /a lens selection reason is required and must be at most 500 characters/;
+    assert.throws(() => validateLensSelectionReason(''), expected);
+    assert.throws(() => validateLensSelectionReason('   '), expected);
+    assert.throws(() => validateLensSelectionReason('x'.repeat(501)), expected);
   });
 });

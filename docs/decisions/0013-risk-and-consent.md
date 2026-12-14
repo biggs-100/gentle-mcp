@@ -42,7 +42,10 @@ path, size, deletion flag and (now) whether its bytes contain a NUL.
   requires `risk`, `high` requires all four lenses in canonical order.
   `verdictFor` reads the plan from the review (all four for legacy
   reviews), so a passive review seals `approved` with zero findings
-  unless a blocker was recorded.
+  unless a blocker was recorded. (Superseded in part by ADR 0021: the
+  tier now decides whether reviewers run, the medium default is one
+  focus lens defaulting to `reliability`, and an agent may freeze a
+  selected plan with a reason at start.)
 - `review_start` assesses the captured candidate before writing
   anything. A medium or high candidate refuses to start unless the
   caller passes `consent: { diffSha256 }` naming the exact assessed

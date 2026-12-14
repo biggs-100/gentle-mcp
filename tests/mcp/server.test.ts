@@ -953,6 +953,7 @@ async function captureAllLenses(
   project: string,
   reviewId: string,
   blockerLens = 'risk',
+  path = 'app.txt',
 ): Promise<void> {
   let expectedEvidenceLength = 2;
   for (const lens of ['risk', 'readability', 'reliability', 'resilience']) {
@@ -961,7 +962,7 @@ async function captureAllLenses(
       reviewId,
       lens,
       severity: lens === blockerLens ? 'blocker' : 'warning',
-      path: 'app.txt',
+      path,
       line: 1,
       message: `${lens} pass complete`,
     });
@@ -984,19 +985,24 @@ describe('review tools over stdio', () => {
       const taskId = created.parsed?.task?.id as string;
       assert.equal(typeof taskId, 'string', JSON.stringify(created.result));
 
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project, taskId });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessedForStart = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        taskId,
+        consent: { diffSha256: assessedForStart.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
       assert.equal(started.parsed.review.status, 'capturing');
       assert.match(String(started.parsed.review.diffSha256), /^[0-9a-f]{64}$/);
-      assert.deepEqual(started.parsed.review.filesChanged, ['app.txt']);
+      assert.deepEqual(started.parsed.review.filesChanged, ['app.sh']);
       assert.equal(started.parsed.review.filesChangedCount, 1);
       assert.equal(started.parsed.review.evidenceCount, 1, 'review_start seeds exactly one started evidence event');
       assert.equal(started.parsed.review.burned, false);
       assert.match(String(started.parsed.review.evidenceTipHash), /^[0-9a-f]{64}$/);
 
-      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      await captureAllLenses(call, project, reviewId, 'no-blocker', 'app.sh');
 
       const capturingList = await call('review_list', { projectPath: project, taskId });
       assert.equal(capturingList.parsed.reviews[0].evidenceCount, 5, 'started + one event per capture');
@@ -1055,10 +1061,14 @@ describe('review tools over stdio', () => {
   test('a changes_requested review cannot be acknowledged and stays verdict_ready unburned', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
 
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
@@ -1081,11 +1091,15 @@ describe('review tools over stdio', () => {
   test('correction flow: addressed blocker plus editing only the cited file validates to approved and burns on ack', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
       writeFileSync(join(project, 'other.txt'), 'other v1\n');
-      const started = await call('review_start', { projectPath: project });
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed.review.verdict, 'changes_requested');
       assert.equal(sealed.parsed.review.evidence.length, 6);
@@ -1116,7 +1130,7 @@ describe('review tools over stdio', () => {
       assert.equal(addressedFinding.parsed.review.evidence[7].findingIndex, 0);
       assert.equal(addressedFinding.parsed.review.evidence[7].attestedBy, 'fixer');
 
-      writeFileSync(join(project, 'app.txt'), 'v3 fixed\n');
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n# fixed\n');
       const validated = await call('review_correction_validate', { projectPath: project, reviewId });
       assert.equal(validated.parsed?.ok, true, JSON.stringify(validated.result));
       assert.equal(validated.parsed.review.status, 'verdict_ready');
@@ -1127,8 +1141,8 @@ describe('review tools over stdio', () => {
         ['started', 'finding_captured', 'finding_captured', 'finding_captured', 'finding_captured', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated'],
       );
       assert.equal(validated.parsed.review.evidence[8].addressedCount, 1);
-      const appFrozenAfter = validated.parsed.review.frozenFiles.find((file: any) => file.path === 'app.txt');
-      assert.equal(appFrozenAfter.sha256, createHash('sha256').update('v3 fixed\n').digest('hex'));
+      const appFrozenAfter = validated.parsed.review.frozenFiles.find((file: any) => file.path === 'app.sh');
+      assert.equal(appFrozenAfter.sha256, createHash('sha256').update('#!/bin/sh\n# fixed\n').digest('hex'));
 
       const listed = await call('review_list', { projectPath: project });
       assert.equal(listed.parsed.reviews[0].correctionValidated, true);
@@ -1145,11 +1159,15 @@ describe('review tools over stdio', () => {
   test('correction validation rejects editing an uncited frozen file instead of the blocker-cited one', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
       writeFileSync(join(project, 'other.txt'), 'other v1\n');
-      const started = await call('review_start', { projectPath: project });
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed.review.verdict, 'changes_requested');
 
@@ -1173,7 +1191,7 @@ describe('review tools over stdio', () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
       // 20_001 one-character lines: the corrected manifest stays above the budget.
-      writeFileSync(join(project, 'app.txt'), 'x\n'.repeat(20_001));
+      writeFileSync(join(project, 'app.sh'), 'x\n'.repeat(20_001));
       const assessed = await call('review_assess', { projectPath: project });
       const started = await call(
         'review_start',
@@ -1183,7 +1201,7 @@ describe('review tools over stdio', () => {
       );
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed.review.verdict, 'changes_requested', JSON.stringify(sealed.result));
 
@@ -1195,7 +1213,7 @@ describe('review tools over stdio', () => {
       assert.equal(addressedFinding.parsed?.ok, true, JSON.stringify(addressedFinding.result));
 
       // A real edit that keeps the file at 20_001 lines.
-      writeFileSync(join(project, 'app.txt'), `y\n${'x\n'.repeat(20_000)}`);
+      writeFileSync(join(project, 'app.sh'), `y\n${'x\n'.repeat(20_000)}`);
       const validated = await call('review_correction_validate', { projectPath: project, reviewId });
       assert.equal(validated.result?.isError, true, JSON.stringify(validated.result));
       assert.equal(validated.parsed?.ok, false);
@@ -1211,10 +1229,14 @@ describe('review tools over stdio', () => {
   test('refutation flow: a cited refutation of the sole blocker seals approved and burns on ack', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId);
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
 
       const unknownPath = await call('review_refute', {
         projectPath: project, reviewId, findingIndex: 0, by: 'refuter', reason: 'guarded upstream', path: 'nope.txt', line: 1,
@@ -1224,12 +1246,12 @@ describe('review tools over stdio', () => {
       assert.match(String(unknownPath.parsed?.error), /not in frozen candidate/);
 
       const refuted = await call('review_refute', {
-        projectPath: project, reviewId, findingIndex: 0, by: 'refuter', reason: 'guarded upstream', path: 'app.txt', line: 1,
+        projectPath: project, reviewId, findingIndex: 0, by: 'refuter', reason: 'guarded upstream', path: 'app.sh', line: 1,
       });
       assert.equal(refuted.parsed?.ok, true, JSON.stringify(refuted.result));
       assert.equal(refuted.parsed.review.findings[0].refutedBy, 'refuter');
       assert.equal(refuted.parsed.review.findings[0].refutedReason, 'guarded upstream');
-      assert.equal(refuted.parsed.review.findings[0].refutedPath, 'app.txt');
+      assert.equal(refuted.parsed.review.findings[0].refutedPath, 'app.sh');
       assert.equal(refuted.parsed.review.findings[0].refutedLine, 1);
       assert.equal(typeof refuted.parsed.review.findings[0].refutedAt, 'string');
       const refuteEvent = refuted.parsed.review.evidence[refuted.parsed.review.evidence.length - 1];
@@ -1253,10 +1275,14 @@ describe('review tools over stdio', () => {
   test('review_list exposes evidenceVerified: true after seal and false after tampering the stored ack fields', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      await captureAllLenses(call, project, reviewId, 'no-blocker', 'app.sh');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
 
@@ -1321,7 +1347,7 @@ describe('review tools over stdio', () => {
       assert.equal(medium.parsed?.ok, true, JSON.stringify(medium.result));
       assert.equal(medium.parsed.assessment.tier, 'medium');
       assert.deepEqual(medium.parsed.assessment.reasons, ['source code']);
-      assert.deepEqual(medium.parsed.assessment.requiredLenses, ['risk']);
+      assert.deepEqual(medium.parsed.assessment.requiredLenses, ['reliability']);
     });
   });
 
@@ -1344,7 +1370,7 @@ describe('review tools over stdio', () => {
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       assert.equal(started.parsed.review.riskTier, 'medium');
       assert.deepEqual(started.parsed.review.riskReasons, ['source code']);
-      assert.deepEqual(started.parsed.review.requiredLenses, ['risk']);
+      assert.deepEqual(started.parsed.review.requiredLenses, ['reliability']);
     });
   });
 
@@ -1364,7 +1390,7 @@ describe('review tools over stdio', () => {
         required: true,
         tier: 'medium',
         reasons: ['source code'],
-        requiredLenses: ['risk'],
+        requiredLenses: ['reliability'],
         diffSha256: currentHash,
         offPath: 'leave this candidate unreviewed',
       });
@@ -1414,17 +1440,125 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('an agent-selected lens subset on a high candidate seals with only the selected lens captured', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'deploy.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        lenses: ['reliability'],
+        lensesReason: 'only the script execution path can regress here',
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.deepEqual(started.parsed.review.selectedLenses, ['reliability']);
+      assert.equal(started.parsed.review.lensSelectionReason, 'only the script execution path can regress here');
+      assert.deepEqual(started.parsed.review.requiredLenses, ['reliability']);
+      const reviewId = started.parsed.review.id as string;
+
+      const outsidePlan = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'not in the frozen plan',
+      });
+      assert.equal(outsidePlan.result?.isError, true, JSON.stringify(outsidePlan.result));
+      assert.match(String(outsidePlan.parsed?.error), /lens "risk" is not in this review's selected lens plan \(reliability\)/);
+
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'reliability', severity: 'warning', message: 'reliability pass complete',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+    });
+  });
+
+  test('review_start with lenses but no lensesReason refuses and creates nothing', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const refused = await call('review_start', { projectPath: project, lenses: ['reliability'] });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /a lens selection reason is required and must be at most 500 characters/);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'a refused agent selection must create no review');
+    });
+  });
+
+  test('review_start with lenses on a passive candidate refuses and creates nothing', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'notes.md'), 'notes\n');
+      const refused = await call('review_start', {
+        projectPath: project,
+        lenses: ['reliability'],
+        lensesReason: 'a passive candidate still took a lens',
+      });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /an agent lens selection needs a medium or high risk review, not "passive"/);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'a refused agent selection must create no review');
+    });
+  });
+
+  test('review_start with both lenses and focus refuses naming the choice', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const refused = await call('review_start', {
+        projectPath: project,
+        lenses: ['risk'],
+        lensesReason: 'risk is the concern here',
+        focus: 'risk',
+      });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.match(String(refused.parsed?.error), /pass either lenses with lensesReason or focus, not both/);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, []);
+    });
+  });
+
+  test('review_start focus on a medium candidate picks that single lens', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        focus: 'risk',
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.deepEqual(started.parsed.review.selectedLenses, ['risk']);
+      assert.deepEqual(started.parsed.review.requiredLenses, ['risk']);
+      const reviewId = started.parsed.review.id as string;
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', message: 'risk pass complete',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+    });
+  });
+
   test('review_start freezes a manifest; out-of-snapshot citations reject and attested findings persist', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\nsecond line\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\nsecond line\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
       assert.equal(started.parsed.review.frozenFileCount, 1);
       const fetched = await call('review_get', { projectPath: project, reviewId });
-      assert.equal(fetched.parsed.review.frozenFiles[0].path, 'app.txt');
+      assert.equal(fetched.parsed.review.frozenFiles[0].path, 'app.sh');
       assert.equal(fetched.parsed.review.frozenFiles[0].lineCount, 2);
-      assert.equal(fetched.parsed.review.frozenFiles[0].sha256, createHash('sha256').update('v2\nsecond line\n').digest('hex'));
+      assert.equal(fetched.parsed.review.frozenFiles[0].sha256, createHash('sha256').update('#!/bin/sh\nsecond line\n').digest('hex'));
 
       const outside = await call('review_capture', {
         projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'src/nope.ts', line: 1, message: 'outside the review',
@@ -1433,13 +1567,13 @@ describe('review tools over stdio', () => {
       assert.match(String(outside.parsed?.error), /finding path is not in frozen candidate: src\/nope\.ts/);
 
       const beyond = await call('review_capture', {
-        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.txt', line: 9, message: 'past the end',
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.sh', line: 9, message: 'past the end',
       });
       assert.equal(beyond.result?.isError, true);
-      assert.match(String(beyond.parsed?.error), /finding line exceeds frozen candidate: app\.txt:9/);
+      assert.match(String(beyond.parsed?.error), /finding line exceeds frozen candidate: app\.sh:9/);
 
       const inside = await call('review_capture', {
-        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.txt', line: 2, message: 'attested finding', attestedBy: 'risk-session-1',
+        projectPath: project, reviewId, lens: 'risk', severity: 'warning', path: 'app.sh', line: 2, message: 'attested finding', attestedBy: 'risk-session-1',
       });
       assert.equal(inside.parsed?.ok, true, JSON.stringify(inside.result));
       const refetched = await call('review_get', { projectPath: project, reviewId });
@@ -1451,10 +1585,14 @@ describe('review tools over stdio', () => {
   test('a legacy review without a frozen manifest still seals on an unchanged diff', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      await captureAllLenses(call, project, reviewId, 'no-blocker', 'app.sh');
       // Simulate a review persisted by the pre-manifest version.
       const statePath = join(project, '.gentle-mcp', 'state.json');
       const state = JSON.parse(readFileSync(statePath, 'utf8'));
@@ -1469,12 +1607,16 @@ describe('review tools over stdio', () => {
   test('sealing after the diff moved fails ok:false as stale', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      await captureAllLenses(call, project, reviewId, 'no-blocker', 'app.sh');
 
-      writeFileSync(join(project, 'app.txt'), 'v3 moved after capture\n');
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\nv3 moved after capture\n');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.result?.isError, true, JSON.stringify(sealed.result));
       assert.equal(sealed.parsed?.ok, false);
@@ -1538,6 +1680,7 @@ describe('review tools over stdio', () => {
       const assessedFirst = await call('review_assess', { projectPath: project });
       const first = await call('review_start', {
         projectPath: project,
+        focus: 'risk',
         consent: { diffSha256: assessedFirst.parsed.assessment.diffSha256 },
       });
       assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
@@ -1553,6 +1696,7 @@ describe('review tools over stdio', () => {
 
       const second = await call('review_start', {
         projectPath: project,
+        focus: 'risk',
         consent: { diffSha256: assessedFirst.parsed.assessment.diffSha256 },
         supersedes: firstId,
       });
@@ -1629,8 +1773,12 @@ describe('review tools over stdio', () => {
   test('review_abandon releases a stuck review: status is abandoned, seal rejects and coverage stays uncovered', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
 
@@ -1664,8 +1812,12 @@ describe('review tools over stdio', () => {
   test('review_invalidate succeeds on a pristine review and rejects once a finding was captured', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
 
@@ -1677,7 +1829,10 @@ describe('review tools over stdio', () => {
       assert.equal(invalidated.parsed.review.evidence.length, 2);
       assert.equal(invalidated.parsed.review.evidence[1].kind, 'invalidated');
 
-      const second = await call('review_start', { projectPath: project });
+      const second = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
       const secondId = second.parsed.review.id as string;
       const captured = await call('review_capture', {
@@ -1718,11 +1873,15 @@ describe('review tools over stdio', () => {
   test('abandon and invalidate refuse an acknowledged approved review and its receipt still covers', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
-      writeFileSync(join(project, 'app.txt'), 'v2\n');
-      const started = await call('review_start', { projectPath: project });
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
       assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
       const reviewId = started.parsed.review.id as string;
-      await captureAllLenses(call, project, reviewId, 'no-blocker');
+      await captureAllLenses(call, project, reviewId, 'no-blocker', 'app.sh');
       const sealed = await call('review_seal', { projectPath: project, reviewId });
       assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
       const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer' });
@@ -1763,8 +1922,8 @@ async function tempUnbornGitProject(): Promise<string> {
   await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
   await git(project, 'config', 'user.name', 'gentle-mcp test');
   await git(project, 'config', 'commit.gpgsign', 'false');
-  writeFileSync(join(project, 'staged.txt'), 'staged v1\n');
-  await git(project, 'add', 'staged.txt');
+  writeFileSync(join(project, 'staged.sh'), '#!/bin/sh\n');
+  await git(project, 'add', 'staged.sh');
   return project;
 }
 
@@ -1808,17 +1967,33 @@ describe('review service races and unborn HEAD (built dist services)', () => {
       now: () => NOW,
       captureDiff: async () => {
         captureCalls += 1;
-        if (captureCalls === 1) return { diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' };
+        if (captureCalls === 1) {
+          return {
+            diffSha256: SHA,
+            filesChanged: ['app.ts'],
+            baseRef: 'HEAD',
+            frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 1, lineCount: 1 }],
+          };
+        }
         return sealGate.promise;
       },
     });
-    const started = await reviews.start(project, {});
+    const started = await reviews.start(project, {
+      lenses: ['risk', 'readability', 'reliability', 'resilience'],
+      lensesReason: 'the seal race needs every lens captured',
+      consent: { diffSha256: SHA },
+    });
     for (const lens of LENSES) {
       reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
     }
     const sealPromise = reviews.seal(project, started.id);
     reviews.capture(project, started.id, { lens: 'risk', severity: 'blocker', message: 'late blocker during seal' });
-    sealGate.resolve({ diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' });
+    sealGate.resolve({
+      diffSha256: SHA,
+      filesChanged: ['app.ts'],
+      baseRef: 'HEAD',
+      frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 1, lineCount: 1 }],
+    });
     const sealed = await sealPromise;
     assert.equal(sealed.verdict, 'changes_requested');
     assert.ok(
@@ -1835,9 +2010,10 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = await tempUnbornGitProject();
     const reviews = createReviewService(new JsonStateStore());
-    const started = await reviews.start(project, {});
+    const assessed = await reviews.assess(project);
+    const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
     assert.equal(started.baseRef, '');
-    assert.deepEqual(started.filesChanged, ['staged.txt'], 'unchanged staged content must be fingerprinted at start');
+    assert.deepEqual(started.filesChanged, ['staged.sh'], 'unchanged staged content must be fingerprinted at start');
     for (const lens of LENSES) {
       reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
     }
@@ -1852,11 +2028,12 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = await tempUnbornGitProject();
     const reviews = createReviewService(new JsonStateStore());
-    const started = await reviews.start(project, {});
+    const assessed = await reviews.assess(project);
+    const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
     for (const lens of LENSES) {
       reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
     }
-    writeFileSync(join(project, 'staged.txt'), 'staged v2 edited\n');
+    writeFileSync(join(project, 'staged.sh'), '#!/bin/sh\nstaged v2 edited\n');
     await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
   });
 
@@ -1865,13 +2042,14 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = await tempUnbornGitProject();
     const reviews = createReviewService(new JsonStateStore());
-    const started = await reviews.start(project, {});
+    const assessed = await reviews.assess(project);
+    const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
     assert.equal(started.baseRef, '');
     for (const lens of LENSES) {
       reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
     }
-    writeFileSync(join(project, 'staged.txt'), 'staged v2 restaged\n');
-    await git(project, 'add', 'staged.txt');
+    writeFileSync(join(project, 'staged.sh'), '#!/bin/sh\nstaged v2 restaged\n');
+    await git(project, 'add', 'staged.sh');
     await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
   });
 

@@ -10,13 +10,21 @@ import {
   type ReviewModeScope,
   type ReviewModeStatus,
 } from '../domain/review-mode.js';
-import { assessRisk, type RiskAssessment, type RiskTier } from '../domain/risk.js';
+import {
+  assessRisk,
+  selectAgentReviewLenses,
+  selectReviewLenses,
+  validateLensSelectionReason,
+  type RiskAssessment,
+  type RiskTier,
+} from '../domain/risk.js';
 import {
   abandonReview as abandonReviewInDomain,
   acknowledgeReview as acknowledgeReviewInDomain,
   captureFinding as captureFindingInDomain,
   capturedLenses,
   cloneReview,
+  lensPlanFor,
   receiptIdFor,
   createReview as createReviewInDomain,
   frozenManifestMoved,
@@ -74,6 +82,8 @@ export interface ReviewSummary {
   riskTier?: RiskTier;
   riskReasons?: string[];
   requiredLenses: ReviewLens[];
+  selectedLenses?: ReviewLens[];
+  lensSelectionReason?: string;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -111,7 +121,9 @@ export function summarizeReview(review: Review): ReviewSummary {
     correctionValidated: (review.evidence ?? []).some((event) => event.kind === 'correction_validated'),
     capturedLenses: capturedLenses(review),
     ...(review.risk !== undefined ? { riskTier: review.risk.tier, riskReasons: [...review.risk.reasons] } : {}),
-    requiredLenses: [...(review.risk?.requiredLenses ?? REVIEW_LENSES)],
+    requiredLenses: [...lensPlanFor(review)],
+    ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
+    ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
@@ -226,7 +238,15 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
 
     async start(
       projectRoot: string,
-      input: { taskId?: string; baseRef?: string; consent?: { diffSha256: string }; supersedes?: string },
+      input: {
+        taskId?: string;
+        baseRef?: string;
+        consent?: { diffSha256: string };
+        supersedes?: string;
+        lenses?: readonly string[];
+        lensesReason?: string;
+        focus?: string;
+      },
     ): Promise<ReviewSummary> {
       // The user-owned review mode switch (ADR 0016) is checked FIRST,
       // before any capture: when it is off, no new review starts and nothing
@@ -241,13 +261,29 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
       const assessment = assessRisk(captured.frozenFiles ?? []);
+      // Lens selection comes before consent, mirroring the facade flow: the
+      // consent envelope must name the final frozen plan, not the tier default.
+      let plan: ReviewLens[];
+      let agentSelected = false;
+      if (input.lenses !== undefined) {
+        if (input.focus !== undefined) {
+          throw new Error('pass either lenses with lensesReason or focus, not both');
+        }
+        validateLensSelectionReason(input.lensesReason ?? '');
+        plan = selectAgentReviewLenses(assessment, input.lenses);
+        agentSelected = true;
+      } else if (input.lensesReason !== undefined) {
+        throw new Error('lensesReason requires lenses');
+      } else {
+        plan = selectReviewLenses(assessment, input.focus);
+      }
       // Consent is the human's decision about THIS exact candidate, named by
       // its diff hash: a medium or high tier refuses to start until the caller
       // passes consent for the assessed diff, and a refused start writes
       // nothing (the lock below is never entered). A bare boolean no longer
       // grants it - it can be sent without ever relaying the envelope to the
       // human, while the exact hash binds the decision to the reviewed bytes.
-      const decision = checkConsent(assessment, captured.diffSha256, input.consent);
+      const decision = checkConsent({ ...assessment, requiredLenses: plan }, captured.diffSha256, input.consent);
       if (!decision.ok) throw new ConsentRequiredError(decision.request, decision.reason);
       return locked(store, projectRoot, () => {
         const existing = store.load(projectRoot);
@@ -268,6 +304,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           filesChanged: captured.filesChanged,
           frozenFiles: captured.frozenFiles ?? [],
           risk: assessment,
+          // Freeze the actual plan whenever the caller chose it (focus or an
+          // agent selection); a plain default start falls back to the tier
+          // plan in risk.requiredLenses, exactly like a legacy review.
+          ...(agentSelected || input.focus !== undefined ? { selectedLenses: plan } : {}),
+          ...(agentSelected ? { lensSelectionReason: (input.lensesReason as string).trim() } : {}),
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));

@@ -80,6 +80,8 @@ export interface ReviewEvidenceEvent {
   readonly invalidateReason?: string;
   readonly addressedCount?: number;
   readonly riskTier?: RiskTier;
+  readonly selectedLenses?: readonly ReviewLens[];
+  readonly lensSelectionReason?: string;
 }
 
 export interface ReviewReceipt {
@@ -104,6 +106,8 @@ export interface Review {
   readonly status: ReviewStatus;
   readonly verdict?: ReviewVerdict;
   readonly risk?: ReviewRisk;
+  readonly selectedLenses?: readonly ReviewLens[];
+  readonly lensSelectionReason?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -190,12 +194,15 @@ export class CorrectionContextExceededError extends Error {
   }
 }
 
-/** The lens plan a risk tier requires: none, risk only, or all four in canonical order. */
+/** The default lens plan a tier carries: none, the default focus lens, or all four in canonical order. */
 export function requiredLensesForTier(tier: RiskTier): ReviewLens[] {
   if (tier === 'passive') return [];
-  if (tier === 'medium') return ['risk'];
+  if (tier === 'medium') return ['reliability'];
   return [...REVIEW_LENSES];
 }
+
+/** Duplicated from risk.ts (see the note on the lens union above); a domain test pins the two copies together. */
+export const LENS_SELECTION_REASON_MAX = 500;
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
@@ -225,6 +232,8 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.invalidateReason !== undefined) payload.invalidateReason = event.invalidateReason;
   if (event.addressedCount !== undefined) payload.addressedCount = event.addressedCount;
   if (event.riskTier !== undefined) payload.riskTier = event.riskTier;
+  if (event.selectedLenses !== undefined) payload.selectedLenses = [...event.selectedLenses];
+  if (event.lensSelectionReason !== undefined) payload.lensSelectionReason = event.lensSelectionReason;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -260,6 +269,8 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.invalidateReason !== undefined ? { invalidateReason: draft.invalidateReason } : {}),
     ...(draft.addressedCount !== undefined ? { addressedCount: draft.addressedCount } : {}),
     ...(draft.riskTier !== undefined ? { riskTier: draft.riskTier } : {}),
+    ...(draft.selectedLenses !== undefined ? { selectedLenses: [...draft.selectedLenses] } : {}),
+    ...(draft.lensSelectionReason !== undefined ? { lensSelectionReason: draft.lensSelectionReason } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -293,7 +304,9 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.status !== 'correcting' &&
       review.status !== 'abandoned' &&
       review.status !== 'invalidated' &&
-      review.risk === undefined
+      review.risk === undefined &&
+      review.selectedLenses === undefined &&
+      review.lensSelectionReason === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -316,6 +329,24 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (review.risk === undefined || review.risk.tier !== startedEvent.riskTier) return false;
   }
   if (review.risk !== undefined && startedEvent.riskTier !== review.risk.tier) return false;
+  // The frozen lens selection is part of the evidence chain too: the stored
+  // plan and reason must agree with the started event in both directions, so
+  // a hand edit after start breaks verification instead of widening the plan.
+  if (startedEvent.selectedLenses !== undefined || review.selectedLenses !== undefined) {
+    if (startedEvent.selectedLenses === undefined || review.selectedLenses === undefined) return false;
+    if (startedEvent.selectedLenses.length !== review.selectedLenses.length) return false;
+    if (
+      startedEvent.selectedLenses.some((lens: ReviewLens, index: number) => lens !== review.selectedLenses![index])
+    ) {
+      return false;
+    }
+  }
+  if (
+    (startedEvent.lensSelectionReason !== undefined || review.lensSelectionReason !== undefined) &&
+    startedEvent.lensSelectionReason !== review.lensSelectionReason
+  ) {
+    return false;
+  }
 
   let cursor = 1;
   const findingEvents: ReviewEvidenceEvent[] = [];
@@ -503,6 +534,8 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       at: review.createdAt,
       diffSha256: review.diffSha256,
       ...(review.risk !== undefined ? { riskTier: review.risk.tier } : {}),
+      ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
+      ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -590,7 +623,12 @@ export function cloneReview(review: Review): Review {
     filesChanged: [...review.filesChanged],
     frozenFiles: (review.frozenFiles ?? []).map((file) => ({ ...file })),
     findings: review.findings.map(cloneFinding),
-    evidence: (review.evidence ?? []).map((event) => ({ ...event })),
+    evidence: (review.evidence ?? []).map((event) => ({
+      ...event,
+      ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
+    })),
+    ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
+    ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.risk !== undefined
       ? {
@@ -809,6 +847,8 @@ export function createReview(input: {
   filesChanged: readonly string[];
   frozenFiles?: readonly FrozenFile[];
   risk?: RiskAssessment;
+  selectedLenses?: readonly ReviewLens[];
+  lensSelectionReason?: string;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -835,6 +875,35 @@ export function createReview(input: {
   }
   const frozenFiles = validateFrozenFiles(input.frozenFiles ?? [], (reason) => new Error(`invalid review: ${reason}`));
   const risk = input.risk !== undefined ? normalizeRisk(input.risk) : undefined;
+  let selectedLenses: ReviewLens[] | undefined;
+  if (input.selectedLenses !== undefined) {
+    if (
+      !Array.isArray(input.selectedLenses) ||
+      input.selectedLenses.some((lens) => !REVIEW_LENSES.includes(lens))
+    ) {
+      throw new Error('invalid review: selectedLenses must be an array of valid lenses');
+    }
+    if (new Set(input.selectedLenses).size !== input.selectedLenses.length) {
+      throw new Error('invalid review: selectedLenses must not repeat a lens');
+    }
+    selectedLenses = REVIEW_LENSES.filter((lens) => input.selectedLenses!.includes(lens));
+  }
+  let lensSelectionReason: string | undefined;
+  if (input.lensSelectionReason !== undefined) {
+    if (selectedLenses === undefined) {
+      throw new Error('invalid review: lensSelectionReason requires selectedLenses');
+    }
+    if (
+      typeof input.lensSelectionReason !== 'string' ||
+      input.lensSelectionReason.trim().length === 0 ||
+      input.lensSelectionReason.trim().length > LENS_SELECTION_REASON_MAX
+    ) {
+      throw new Error(
+        `a lens selection reason is required and must be at most ${LENS_SELECTION_REASON_MAX} characters`,
+      );
+    }
+    lensSelectionReason = input.lensSelectionReason.trim();
+  }
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -854,10 +923,14 @@ export function createReview(input: {
         at: input.now,
         diffSha256: input.diffSha256,
         ...(risk !== undefined ? { riskTier: risk.tier } : {}),
+        ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
+        ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
       }),
     ],
     status: 'capturing',
     ...(risk !== undefined ? { risk } : {}),
+    ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
+    ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -888,6 +961,10 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
     }
   }
   const evidence = evidenceForTransition(review);
+  const plan = lensPlanFor(review);
+  if (!plan.includes(finding.lens)) {
+    throw new Error(`lens "${finding.lens}" is not in this review's selected lens plan (${plan.join(', ')})`);
+  }
   const event = appendEvidenceEvent(evidence, {
     kind: 'finding_captured',
     at: now,
@@ -1000,10 +1077,18 @@ export function capturedLenses(review: Review): ReviewLens[] {
   return [...new Set(review.findings.map((finding) => finding.lens))].sort();
 }
 
+/**
+ * The frozen lens plan this review must satisfy: the selected plan when one
+ * was frozen at start, otherwise the risk plan (all four for a legacy review
+ * that predates risk).
+ */
+export function lensPlanFor(review: Review): readonly ReviewLens[] {
+  return review.selectedLenses ?? review.risk?.requiredLenses ?? REVIEW_LENSES;
+}
+
 function missingLenses(review: Review): ReviewLens[] {
   const captured = new Set(capturedLenses(review));
-  const required = review.risk?.requiredLenses ?? REVIEW_LENSES;
-  return required.filter((lens) => !captured.has(lens));
+  return lensPlanFor(review).filter((lens) => !captured.has(lens));
 }
 
 /**
@@ -1494,6 +1579,29 @@ function validateEvidenceEvents(
     if (entry.riskTier !== undefined && (typeof entry.riskTier !== 'string' || !RISK_TIERS.includes(entry.riskTier as RiskTier))) {
       throw fail(`${at}.riskTier is invalid`);
     }
+    if (entry.selectedLenses !== undefined) {
+      if (
+        !Array.isArray(entry.selectedLenses) ||
+        entry.selectedLenses.some((lens) => typeof lens !== 'string' || !REVIEW_LENSES.includes(lens as ReviewLens))
+      ) {
+        throw fail(`${at}.selectedLenses must be an array of valid lenses`);
+      }
+      const canonical = REVIEW_LENSES.filter((lens) => (entry.selectedLenses as string[]).includes(lens));
+      if (
+        canonical.length !== entry.selectedLenses.length ||
+        canonical.some((lens, lensIndex) => lens !== (entry.selectedLenses as string[])[lensIndex])
+      ) {
+        throw fail(`${at}.selectedLenses must be in canonical order with no repeats`);
+      }
+    }
+    if (
+      entry.lensSelectionReason !== undefined &&
+      (typeof entry.lensSelectionReason !== 'string' ||
+        entry.lensSelectionReason.trim().length < 1 ||
+        entry.lensSelectionReason.trim().length > LENS_SELECTION_REASON_MAX)
+    ) {
+      throw fail(`${at}.lensSelectionReason must be a string of 1..500 trimmed characters`);
+    }
     for (const field of ['attestedBy', 'ackBy', 'abandonBy', 'invalidateBy'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
@@ -1531,6 +1639,10 @@ function validateEvidenceEvents(
       ...(entry.invalidateReason !== undefined ? { invalidateReason: (entry.invalidateReason as string).trim() } : {}),
       ...(entry.addressedCount !== undefined ? { addressedCount: entry.addressedCount as number } : {}),
       ...(entry.riskTier !== undefined ? { riskTier: entry.riskTier as RiskTier } : {}),
+      ...(entry.selectedLenses !== undefined ? { selectedLenses: [...(entry.selectedLenses as ReviewLens[])] } : {}),
+      ...(entry.lensSelectionReason !== undefined
+        ? { lensSelectionReason: (entry.lensSelectionReason as string).trim() }
+        : {}),
       hash: entry.hash,
     };
   });
@@ -1557,10 +1669,16 @@ function validateRisk(value: unknown, fail: (reason: string) => Error): ReviewRi
   }
   const requiredLenses = value.requiredLenses as ReviewLens[];
   const expected = requiredLensesForTier(tier);
-  if (requiredLenses.length !== expected.length || requiredLenses.some((lens, index) => lens !== expected[index])) {
+  // A medium review frozen before the default focus changed carries the
+  // historical ['risk'] plan: it stays valid and is preserved verbatim.
+  const legacyMedium = tier === 'medium' && requiredLenses.length === 1 && requiredLenses[0] === 'risk';
+  if (
+    !legacyMedium &&
+    (requiredLenses.length !== expected.length || requiredLenses.some((lens, index) => lens !== expected[index]))
+  ) {
     throw fail('risk.requiredLenses does not match the tier');
   }
-  return { tier, reasons: [...reasons], requiredLenses: [...expected] };
+  return { tier, reasons: [...reasons], requiredLenses: [...requiredLenses] };
 }
 
 function validateReceipt(value: unknown, fail: (reason: string) => Error): ReviewReceipt | undefined {
@@ -1680,6 +1798,51 @@ export function validateReviewShape(value: unknown): Review {
   // is a hand-edited state, and verification would otherwise rebuild the event
   // from that same tier and agree with itself. Legacy reviews carry neither.
   if (risk !== undefined && evidence.length === 0) throw fail('risk requires an evidence chain');
+  let selectedLenses: ReviewLens[] | undefined;
+  if (value.selectedLenses !== undefined) {
+    if (
+      !Array.isArray(value.selectedLenses) ||
+      value.selectedLenses.some((lens) => typeof lens !== 'string' || !REVIEW_LENSES.includes(lens as ReviewLens))
+    ) {
+      throw fail('selectedLenses must be an array of valid lenses');
+    }
+    const canonical = REVIEW_LENSES.filter((lens) => (value.selectedLenses as string[]).includes(lens));
+    if (
+      canonical.length !== value.selectedLenses.length ||
+      canonical.some((lens, lensIndex) => lens !== (value.selectedLenses as string[])[lensIndex])
+    ) {
+      throw fail('selectedLenses must be in canonical order with no repeats');
+    }
+    selectedLenses = [...(value.selectedLenses as ReviewLens[])];
+  }
+  let lensSelectionReason: string | undefined;
+  if (value.lensSelectionReason !== undefined) {
+    if (selectedLenses === undefined) throw fail('lensSelectionReason requires selectedLenses');
+    if (
+      typeof value.lensSelectionReason !== 'string' ||
+      value.lensSelectionReason.trim().length < 1 ||
+      value.lensSelectionReason.trim().length > LENS_SELECTION_REASON_MAX
+    ) {
+      throw fail('lensSelectionReason must be a string of 1..500 trimmed characters');
+    }
+    lensSelectionReason = value.lensSelectionReason.trim();
+  }
+  if (selectedLenses !== undefined) {
+    const tier = risk?.tier;
+    if (tier === 'passive' && selectedLenses.length !== 0) {
+      throw fail('selectedLenses must be empty for a passive review');
+    }
+    if (tier === 'medium' && lensSelectionReason === undefined && selectedLenses.length !== 1) {
+      throw fail('selectedLenses must name exactly one lens for a medium review without a reason');
+    }
+    if (tier === 'high' && lensSelectionReason === undefined && selectedLenses.length !== 4) {
+      throw fail('selectedLenses must name all four lenses for a high review without a reason');
+    }
+    if (tier !== 'passive' && selectedLenses.length === 0) {
+      throw fail('selectedLenses must name at least one lens');
+    }
+    if (evidence.length === 0) throw fail('selectedLenses requires an evidence chain');
+  }
   const status = value.status as ReviewStatus;
   if ((status === 'verdict_ready' || status === 'acknowledged') && value.verdict === undefined) {
     throw fail('verdict is required once a review is sealed');
@@ -1720,6 +1883,8 @@ export function validateReviewShape(value: unknown): Review {
     status,
     ...(value.verdict !== undefined ? { verdict: value.verdict as ReviewVerdict } : {}),
     ...(risk !== undefined ? { risk } : {}),
+    ...(selectedLenses !== undefined ? { selectedLenses } : {}),
+    ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),
