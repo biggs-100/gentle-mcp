@@ -301,7 +301,7 @@ node dist/cli.js status            # report project initialization + host record
 node dist/cli.js context           # print project context text (open tasks, skills)
 node dist/cli.js context --json    # same, as structured JSON; --max-tasks N caps open tasks
 node dist/cli.js gate             # delivery gate: exit 0 covered, 1 not covered, 2 error
-node dist/cli.js gate --base origin/main --json   # same check against a base ref, as JSON
+node dist/cli.js gate --gate pre-push --base origin/main --json   # a named gate against a base ref, as JSON
 ```
 
 Flags: `--project DIR` (default: current directory), `--config FILE`,
@@ -378,48 +378,62 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 
 ### Delivery gate
 
-`gentle-mcp gate [--project DIR] [--base REF] [--json]` answers one
-question as an exit code: is the current diff covered by an approved
-review receipt? It runs the same coverage check as the `review_coverage`
-MCP tool (ADR 0015), so a hook and an agent always agree.
+`gentle-mcp gate [--project DIR] [--base REF] [--gate NAME] [--json]`
+answers one question as an exit code: is the current diff covered by an
+approved review receipt? It runs the same coverage check as the
+`review_coverage` MCP tool (ADR 0015), so a hook and an agent always agree.
+
+`--gate` names the delivery moment (ADR 0019): `post-apply`, `pre-commit`
+(the default), `pre-push`, `pre-pr` or `release` - the same five names
+gentle-ai uses. The name is part of the answer (`gate <name>: ...`) and of
+`--json` (`gate`), so a hook log says which delivery step was judged.
+`pre-push`, `pre-pr` and `release` require `--base`: they run after the
+change is committed and compare against a long-lived ref, so a bare gate
+would capture an empty diff and block approved work. `post-apply` and
+`pre-commit` keep `--base` optional and judge the working tree against
+`HEAD`.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | covered: prints `covered by <reviewId> (receipt <receiptId>, lineage <lineageId>)` |
+| `0` | covered: prints `gate <name>: covered by <reviewId> (receipt <receiptId>, lineage <lineageId>)`, or `gate <name>: disabled/unmanaged` when review mode is off |
 | `1` | not covered: no approved receipt for this exact diff |
-| `2` | usage/environment error (not a git repo, bad flag) on stderr |
+| `2` | usage/environment error (not a git repo, bad flag, a base-requiring gate without `--base`) on stderr |
 
 Wire it into git hooks yourself - nothing is installed automatically.
 `.git/hooks/pre-commit`, executable:
 
 ```sh
 #!/bin/sh
-exec gentle-mcp gate
+exec gentle-mcp gate --gate pre-commit
 ```
 
 `.git/hooks/pre-push` runs after the change is committed, so the diff
-against `HEAD` is empty and a bare `gate` would block approved work. Give
-it an explicit base - the branch you are delivering onto:
+against `HEAD` is empty and a bare `gate` would block approved work. Name
+the gate and give it an explicit base - the branch you are delivering onto:
 
 ```sh
 #!/bin/sh
-exec gentle-mcp gate --base origin/main
+exec gentle-mcp gate --gate pre-push --base origin/main
 ```
 
+The same shape serves `pre-pr` and `release` in CI:
+`gentle-mcp gate --gate pre-pr --base origin/main`,
+`gentle-mcp gate --gate release --base origin/main`.
+
 From a checkout without a global install, call the build instead:
-`exec node dist/cli.js gate` (and
-`exec node dist/cli.js gate --base origin/main` for pre-push). The gate is
-exact-diff: any edit needs a new review. A missing project state is not an
-error, it is not covered.
+`exec node dist/cli.js gate --gate pre-commit` (and
+`exec node dist/cli.js gate --gate pre-push --base origin/main` for
+pre-push). The gate is exact-diff: any edit needs a new review. A missing
+project state is not an error, it is not covered.
 
 The whole review flow has a user-owned mode switch (ADR 0016):
 `gentle-mcp review-mode status|enable|disable [--scope global|clone]`
 (default scope clone; `--json` prints the status object). Any `off` wins,
 failures fail closed, and the mode is on by default. When it is off,
 `review_start` refuses as disabled, `review_coverage` answers
-`disabled: true`, and `gate` prints `disabled/unmanaged` and exits 0.
-Writes are CLI-only: the MCP `review_mode` tool reports status and never
-changes it. The global preference lives in
+`disabled: true`, and `gate` prints `gate <name>: disabled/unmanaged` and
+exits 0. Writes are CLI-only: the MCP `review_mode` tool reports status and
+never changes it. The global preference lives in
 `$GENTLE_MCP_HOME/.gentle-mcp/review-mode.json` (your home directory when
 the variable is unset); the clone preference lives in project state.
 

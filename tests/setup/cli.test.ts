@@ -1636,6 +1636,78 @@ describe('CLI gate command', () => {
     assert.equal(edited.status, 1, edited.stderr);
     assert.match(edited.stdout, /not covered/);
   });
+
+  test('gate defaults to the pre-commit gate in its human output', () => {
+    const { project } = tempGitProject();
+    const res = runCli(['gate', '--project', project]);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stdout, /^gate pre-commit: not covered: this diff has no approved receipt$/m);
+    assert.match(res.stdout, /run a review/);
+  });
+
+  test('gate --gate post-apply prints that gate name', () => {
+    const { project } = tempGitProject();
+    const res = runCli(['gate', '--project', project, '--gate', 'post-apply']);
+    assert.equal(res.status, 1, res.stderr);
+    assert.match(res.stdout, /^gate post-apply: not covered/m);
+  });
+
+  test('gate pre-push, pre-pr and release require --base', () => {
+    const { project } = tempGitProject();
+    for (const name of ['pre-push', 'pre-pr', 'release']) {
+      const res = runCli(['gate', '--project', project, '--gate', name]);
+      assert.equal(res.status, 2, `${name}: ${res.stderr}`);
+      assert.match(res.stderr, new RegExp(`gate ${name} requires --base <ref>`));
+    }
+  });
+
+  test('gate pre-push with a real base runs coverage and names the gate', async () => {
+    const { project } = tempGitProject();
+    git(project, 'add', '.');
+    git(project, 'commit', '-q', '-m', 'second');
+    const first = git(project, 'rev-parse', 'HEAD~1');
+
+    await approvedReview(project, first);
+    const covered = runCli(['gate', '--project', project, '--base', first, '--gate', 'pre-push']);
+    assert.equal(covered.status, 0, covered.stderr);
+    assert.match(covered.stdout, /^gate pre-push: covered by r-gate/m);
+  });
+
+  test('gate rejects an invalid gate name as a usage error', () => {
+    const { project } = tempGitProject();
+    const res = runCli(['gate', '--project', project, '--gate', 'bogus']);
+    assert.equal(res.status, 2, res.stderr);
+    assert.match(res.stderr, /expected --gate post-apply\|pre-commit\|pre-push\|pre-pr\|release, got bogus/);
+  });
+
+  test('gate --json includes the gate name', () => {
+    const { project } = tempGitProject();
+    const before = runCli(['gate', '--project', project, '--json']);
+    assert.equal(before.status, 1, before.stderr);
+    assert.equal(JSON.parse(before.stdout).gate, 'pre-commit');
+
+    const other = runCli(['gate', '--project', project, '--json', '--gate', 'post-apply']);
+    assert.equal(other.status, 1, other.stderr);
+    assert.equal(JSON.parse(other.stdout).gate, 'post-apply');
+  });
+
+  test('gate disabled mode names the gate and exits 0', () => {
+    const { base, project } = tempGitProject();
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const env = { GENTLE_MCP_HOME: home };
+    assert.equal(runCli(['review-mode', 'disable', '--project', project], env).status, 0);
+
+    const res = runCli(['gate', '--project', project], env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^gate pre-commit: disabled\/unmanaged: receipt-driven development is off$/m);
+
+    const json = runCli(['gate', '--project', project, '--json', '--gate', 'post-apply'], env);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.disabled, true);
+    assert.equal(parsed.gate, 'post-apply');
+  });
 });
 
 describe('CLI review-mode command', () => {

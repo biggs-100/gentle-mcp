@@ -15,6 +15,12 @@ import {
 } from './server/setup.js';
 import { summarizeStatus } from './server/status.js';
 
+/** The delivery gates a hook or CI job names, mirroring gentle-ai (ADR 0019). */
+const GATE_NAMES = ['post-apply', 'pre-commit', 'pre-push', 'pre-pr', 'release'] as const;
+type GateName = (typeof GATE_NAMES)[number];
+/** Gates that compare against a long-lived ref, so a base is mandatory. */
+const GATES_REQUIRING_BASE: readonly GateName[] = ['pre-push', 'pre-pr', 'release'];
+
 interface Flags {
   project?: string;
   config?: string;
@@ -29,6 +35,7 @@ interface Flags {
   context7Url?: string;
   registerContext7: boolean;
   base?: string;
+  gate?: GateName;
   scope?: string;
   json: boolean;
   dryRun: boolean;
@@ -98,7 +105,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode> [claude|opencode|status|enable|disable] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode> [claude|opencode|status|enable|disable] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -160,6 +167,14 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
         // hook or CI job must never read that as "the base was honored".
         if (flags.base.trim().length === 0) throw new Error('--base requires a non-empty ref');
         break;
+      case '--gate': {
+        const name = value();
+        if (!(GATE_NAMES as readonly string[]).includes(name)) {
+          throw new Error(`expected --gate ${GATE_NAMES.join('|')}, got ${name}`);
+        }
+        flags.gate = name as GateName;
+        break;
+      }
       case '--scope':
         flags.scope = value();
         break;
@@ -277,6 +292,16 @@ async function main(): Promise<void> {
   if (command === 'gate') {
     // One implementation, no duplicated matching: the gate is the same
     // coverage check the review_coverage MCP tool answers with.
+    const gateName: GateName = flags.gate ?? 'pre-commit';
+    // pre-push, pre-pr and release compare against a long-lived ref: a bare
+    // gate after committing would capture an empty diff and block approved
+    // work, so the base is required there. post-apply and pre-commit judge
+    // the working tree against its own tip and keep --base optional.
+    if (GATES_REQUIRING_BASE.includes(gateName) && flags.base === undefined) {
+      console.error(`gentle-mcp: gate ${gateName} requires --base <ref>`);
+      process.exitCode = 2;
+      return;
+    }
     let coverage: ReviewCoverage;
     try {
       coverage = await createReviewService(new JsonStateStore()).coverage(projectPath, { baseRef: flags.base });
@@ -290,20 +315,20 @@ async function main(): Promise<void> {
       // and exits 0 before the covered check, so a standing opt-out never
       // blocks delivery as if approval were merely missing.
       if (flags.json) {
-        process.stdout.write(`${JSON.stringify(coverage, null, 2)}\n`);
+        process.stdout.write(`${JSON.stringify({ ...coverage, gate: gateName }, null, 2)}\n`);
       } else {
-        process.stdout.write('disabled/unmanaged: receipt-driven development is off\n');
+        process.stdout.write(`gate ${gateName}: disabled/unmanaged: receipt-driven development is off\n`);
       }
       process.exitCode = 0;
       return;
     }
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify(coverage, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ ...coverage, gate: gateName }, null, 2)}\n`);
     } else if (coverage.covered) {
       const receipt = coverage.receiptId !== undefined ? `receipt ${coverage.receiptId}, ` : '';
-      process.stdout.write(`covered by ${coverage.reviewId} (${receipt}lineage ${coverage.lineageId})\n`);
+      process.stdout.write(`gate ${gateName}: covered by ${coverage.reviewId} (${receipt}lineage ${coverage.lineageId})\n`);
     } else {
-      process.stdout.write('not covered: this diff has no approved receipt\n');
+      process.stdout.write(`gate ${gateName}: not covered: this diff has no approved receipt\n`);
       process.stdout.write('run a review, or check out the approved change\n');
     }
     process.exitCode = coverage.covered ? 0 : 1;
