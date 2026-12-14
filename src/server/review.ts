@@ -177,7 +177,10 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   /**
    * Resolve the effective review mode (ADR 0016): the global store plus the
    * loaded clone state (a null state means the clone scope is unset). A
-   * missing or corrupt global store never throws here: it fails closed.
+   * missing or corrupt global store never throws here: it fails closed. An
+   * unreadable project state projects off for the same reason - the mode is a
+   * safety net, so every failure resolves toward disabled, never toward a
+   * silent re-enable.
    */
   function modeStatus(projectRoot: string): ReviewModeStatus {
     let globalPreference: ReviewModePreference | undefined;
@@ -186,8 +189,13 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     } catch {
       globalPreference = 'off';
     }
-    const state = store.load(projectRoot);
-    return resolveReviewMode({ global: globalPreference, clone: state?.reviewMode });
+    let clonePreference: ReviewModePreference | undefined;
+    try {
+      clonePreference = store.load(projectRoot)?.reviewMode;
+    } catch {
+      clonePreference = 'off';
+    }
+    return resolveReviewMode({ global: globalPreference, clone: clonePreference });
   }
 
   return {

@@ -1896,6 +1896,28 @@ describe('review_mode tool over stdio', () => {
     assert.equal(reviews.mode(project).effective, 'off');
     assert.equal(reviews.mode(project).source, 'global');
   });
+
+  test('a wholly corrupt clone state file projects off instead of throwing, and review_start rejects as disabled', async () => {
+    // The mode is a safety net: an unreadable state must resolve toward
+    // disabled (fail closed), never surface as a generic state error, and the
+    // corrupt file must stay untouched - status is read-only.
+    const project = tempProject();
+    const home = tempHome();
+    mkdirSync(join(project, '.gentle-mcp'), { recursive: true });
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    writeFileSync(statePath, '{broken json');
+    const { responses } = await runGenericSession([
+      { method: 'tools/call', params: { name: 'review_mode', arguments: { projectPath: project } } },
+      { method: 'tools/call', params: { name: 'review_start', arguments: { projectPath: project } } },
+    ], { GENTLE_MCP_HOME: home });
+    const [modeRes, startRes] = responses;
+    const parsedMode = parsedTool(modeRes);
+    assert.equal(parsedMode?.ok, true, JSON.stringify(modeRes.result));
+    assert.deepEqual(parsedMode.mode, { effective: 'off', source: 'clone', global: 'unset', clone: 'off' });
+    assert.equal(startRes.result?.isError, true, JSON.stringify(startRes.result));
+    assert.match(String(parsedTool(startRes)?.error), /disabled/);
+    assert.equal(readFileSync(statePath, 'utf8'), '{broken json', 'review_mode status must not rewrite a corrupt state');
+  });
 });
 
 describe('canonical skill copies', () => {
