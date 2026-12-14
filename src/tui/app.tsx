@@ -10,11 +10,15 @@ interface MenuItem {
 const MENU_ITEMS: MenuItem[] = [
   { label: 'Setup', description: 'Register gentle-mcp in a host config' },
   { label: 'Status', description: 'Show project state and host records' },
+  { label: 'Context', description: 'Show the project context as text' },
   { label: 'Uninstall', description: 'Remove the registration from a host' },
   { label: 'Exit', description: 'Leave the interactive shell' },
 ];
 
 const EXIT_INDEX = MENU_ITEMS.length - 1;
+
+/** Logical lines the context screen shows at once; j/k scroll past them. */
+const CONTEXT_WINDOW = 20;
 
 /** Hosts the setup and uninstall flows can target: the value they take and its display name. */
 export type SetupHostChoice = 'claude' | 'opencode';
@@ -125,6 +129,7 @@ type Screen =
   | 'running'
   | 'done'
   | 'status'
+  | 'context'
   | 'uninstall-host'
   | 'uninstall-confirm'
   | 'uninstall-running'
@@ -143,6 +148,17 @@ const toUninstall = (result: unknown): UninstallSummary =>
 
 const toStatus = (result: unknown): StatusSummary =>
   typeof result === 'object' && result !== null ? (result as StatusSummary) : {};
+
+/**
+ * The text field of what `runContext` returns, structurally: the CLI context
+ * text lives in `text`, and anything else renders as empty rather than as
+ * `[object Object]`.
+ */
+const toContextText = (result: unknown): string => {
+  if (typeof result !== 'object' || result === null) return '';
+  const text = (result as { text?: unknown }).text;
+  return typeof text === 'string' ? text : '';
+};
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -167,6 +183,8 @@ export interface TuiAppProps {
   runSetup?: (draft: SetupDraft) => Promise<unknown>;
   /** Loads the project state summary. Injected by `runTui` (and by tests). */
   runStatus?: () => unknown;
+  /** Loads the project context text. Injected by `runTui` (and by tests). */
+  runContext?: () => unknown;
   /** Runs one uninstall request. Injected by `runTui` (and by tests). */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
@@ -246,7 +264,7 @@ function ResultPanel({
  * (host, confirm, running, done). One question per screen; Esc always goes
  * back one screen; a request runs only after an explicit confirm.
  */
-export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runUninstall }: TuiAppProps) {
+export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runUninstall }: TuiAppProps) {
   const { exit } = useApp();
   const [selected, setSelected] = useState(0);
   const [screen, setScreen] = useState<Screen>('menu');
@@ -257,6 +275,9 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
   const [outcome, setOutcome] = useState<SetupOutcome | null>(null);
   const [status, setStatus] = useState<StatusSummary | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [contextText, setContextText] = useState<string | null>(null);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [contextOffset, setContextOffset] = useState(0);
   const [uninstallHostIndex, setUninstallHostIndex] = useState(0);
   const [uninstallOutcome, setUninstallOutcome] = useState<UninstallOutcome | null>(null);
 
@@ -308,6 +329,24 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     }
   };
 
+  // A refresh goes back to the top: the window offset belongs to the text it
+  // was scrolling, and keeping it would point past a shorter new text.
+  const refreshContext = () => {
+    setContextOffset(0);
+    if (runContext === undefined) {
+      setContextText(null);
+      setContextError('context is not available in this build');
+      return;
+    }
+    try {
+      setContextText(toContextText(runContext()));
+      setContextError(null);
+    } catch (error) {
+      setContextText(null);
+      setContextError(errorMessage(error));
+    }
+  };
+
   const startUninstall = (host: SetupHostChoice) => {
     setUninstallOutcome(null);
     setScreen('uninstall-running');
@@ -355,6 +394,18 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
 
     if (screen === 'status') {
       if (input === 'r') refreshStatus();
+      else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'context') {
+      // The window is clamped to the logical line count, so holding j stops on
+      // the last screen instead of scrolling into empty space.
+      const lineCount = (contextText ?? '').split('\n').length;
+      const maxOffset = Math.max(0, lineCount - CONTEXT_WINDOW);
+      if (down) setContextOffset((current) => Math.min(maxOffset, current + 1));
+      else if (up) setContextOffset((current) => Math.max(0, current - 1));
+      else if (input === 'r') refreshContext();
       else if (back) setScreen('menu');
       return;
     }
@@ -420,6 +471,9 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       else if (MENU_ITEMS[selected].label === 'Status') {
         refreshStatus();
         setScreen('status');
+      } else if (MENU_ITEMS[selected].label === 'Context') {
+        refreshContext();
+        setScreen('context');
       } else setScreen('uninstall-host');
     } else if (back || input === 'q') leave();
   });
@@ -456,6 +510,53 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       <Keys>r refresh · esc back</Keys>
     </Panel>
   );
+
+  const renderContext = () => {
+    if (contextError !== null) {
+      return (
+        <Panel title="Context">
+          <Text color="red">Could not read the project context</Text>
+          <Text>{contextError}</Text>
+          <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+          <Keys>r retry · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (contextText === null) {
+      return (
+        <Panel title="Context">
+          <Text dimColor>Loading...</Text>
+          <Keys>esc back</Keys>
+        </Panel>
+      );
+    }
+    if (contextText === '') {
+      return (
+        <Panel title="Context">
+          <Text dimColor>(no context)</Text>
+          <Keys>r refresh · esc back</Keys>
+        </Panel>
+      );
+    }
+    // Ink wraps a long line on screen but the window counts logical lines: the
+    // slice is taken on the text's own line breaks, so nothing is cut silently
+    // and j always moves exactly one source line.
+    const allLines = contextText.split('\n');
+    const offset = Math.min(contextOffset, Math.max(0, allLines.length - CONTEXT_WINDOW));
+    const visible = allLines.slice(offset, offset + CONTEXT_WINDOW);
+    const overflows = allLines.length > CONTEXT_WINDOW;
+    const range = `lines ${offset + 1}-${offset + visible.length} of ${allLines.length}`;
+    const keys = `${overflows ? 'j/k or ↑/↓ scroll · ' : ''}r refresh · esc back`;
+    return (
+      <Panel title="Context">
+        {overflows ? <Text dimColor>{range}</Text> : null}
+        {visible.map((line, index) => (
+          <Text key={offset + index}>{line}</Text>
+        ))}
+        <Keys>{keys}</Keys>
+      </Panel>
+    );
+  };
 
   const renderUninstall = () => {
     if (screen === 'uninstall-host') {
@@ -605,6 +706,7 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
 
   const renderScreen = () => {
     if (screen === 'status') return renderStatus();
+    if (screen === 'context') return renderContext();
     if (screen === 'uninstall-host' || screen === 'uninstall-confirm' || screen === 'uninstall-running' || screen === 'uninstall-done') {
       return renderUninstall();
     }

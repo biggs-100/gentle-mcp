@@ -345,7 +345,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 
 `node dist/cli.js tui` opens an interactive terminal UI built with
 [Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
-menu with Setup, Status, Uninstall and Exit, moved with the arrow keys or
+menu with Setup, Status, Context, Uninstall and Exit, moved with the arrow keys or
 `k`/`j`, selected with Enter, and left with `q` or Escape. Setup runs a
 five-screen flow: pick the host (Claude Code or OpenCode), tick the components
 to register (Engram, CodeGraph, Context7) and optionally a dry run, review the
@@ -357,7 +357,10 @@ backup) or the error with what to do next; Enter returns to the menu.
 
 Status is read-only: it prints whether the project is initialized, its path,
 name and creation date, and one line per recorded host setup (`claude ·
-gentle-mcp, engram`); `r` reloads it and Esc goes back. Uninstall is a
+gentle-mcp, engram`); `r` reloads it and Esc goes back. Context is read-only
+too: it shows the text `gentle-mcp context` prints, one screen of 20 lines at a
+time with `j`/`k` (or the arrows) scrolling, a `lines x-y of n` header when the
+text overflows, `r` to reload and Esc to go back. Uninstall is a
 four-screen flow: pick the host, confirm on a warning that names the host and
 says the config backup is restored, wait (keys ignored, like setup), and read
 the result (config path, backup, plugin and external servers removed, skills

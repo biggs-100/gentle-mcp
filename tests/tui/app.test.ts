@@ -72,10 +72,10 @@ async function pickHost(
 }
 
 describe('TUI app shell', () => {
-  test('renders the header, the 4 menu items and the footer keys', async () => {
+  test('renders the header, the 5 menu items and the footer keys', async () => {
     const { lastFrame } = await renderApp();
     const frame = lastFrame();
-    for (const label of ['Setup', 'Status', 'Uninstall', 'Exit']) {
+    for (const label of ['Setup', 'Status', 'Context', 'Uninstall', 'Exit']) {
       assert.ok(frame.includes(label), `menu must render ${label}; frame:\n${frame}`);
     }
     assert.ok(frame.includes('gentle-mcp'), 'header must name the tool');
@@ -365,6 +365,136 @@ describe('Status screen', () => {
   });
 });
 
+describe('Context screen', () => {
+  /** 25 logical lines, each unique, so a scroll offset is visible in the text. */
+  const LONG_TEXT = Array.from({ length: 25 }, (_, index) => `line-${String(index + 1).padStart(2, '0')}`).join('\n');
+
+  /** Move the menu pointer to Context and open it. */
+  async function openContext(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
+    stdin.write('\r');
+  }
+
+  /** The content lines of the Context panel, with its border and padding stripped. */
+  const contextLines = (frame: string) =>
+    frame
+      .split('\n')
+      .filter((line) => line.startsWith('│'))
+      .map((line) => line.replaceAll('│', '').trim());
+
+  test('the menu lists Context between Status and Uninstall, and Enter opens it', async () => {
+    let calls = 0;
+    const { stdin, waitFor, lastFrame } = await renderApp({
+      runContext: () => {
+        calls += 1;
+        return { text: 'a short context' };
+      },
+    });
+    const menu = lastFrame().split('\n').map((line) => line.trim());
+    const order = ['Setup', 'Status', 'Context', 'Uninstall', 'Exit'].map((label) =>
+      menu.findIndex((line) => line.includes(label)),
+    );
+    assert.deepEqual(
+      [...order].sort((a, b) => a - b),
+      order,
+      `menu order must be Setup, Status, Context, Uninstall, Exit; frame:\n${lastFrame()}`,
+    );
+    await openContext(stdin, waitFor);
+    const frame = await waitFor((current) => current.includes('a short context'));
+    assert.ok(frame.includes('Context'), `the Context panel must be titled; frame:\n${frame}`);
+    assert.equal(calls, 1, 'opening the screen loads it once');
+  });
+
+  test('long text shows the first 20 lines, j scrolls one line, k scrolls back, and the header carries the range', async () => {
+    const { stdin, waitFor } = await renderApp({ runContext: () => ({ text: LONG_TEXT }) });
+    await openContext(stdin, waitFor);
+    let frame = await waitFor((current) => current.includes('lines 1-20 of 25'));
+    let lines = contextLines(frame);
+    assert.ok(lines.includes('line-01'), `the first line must show; frame:\n${frame}`);
+    assert.ok(lines.includes('line-20'), `the twentieth line must show; frame:\n${frame}`);
+    assert.ok(!lines.includes('line-21'), `the twenty-first line must be hidden; frame:\n${frame}`);
+
+    stdin.write('j');
+    frame = await waitFor((current) => current.includes('lines 2-21 of 25'));
+    lines = contextLines(frame);
+    assert.ok(lines.includes('line-21'), `j must reveal the next line; frame:\n${frame}`);
+    assert.ok(!lines.includes('line-01'), `j must drop the first line; frame:\n${frame}`);
+
+    stdin.write('k');
+    frame = await waitFor((current) => current.includes('lines 1-20 of 25'));
+    lines = contextLines(frame);
+    assert.ok(lines.includes('line-01'), `k must bring the first line back; frame:\n${frame}`);
+    assert.ok(!lines.includes('line-21'), `k must hide the last line again; frame:\n${frame}`);
+  });
+
+  test('down at the end of the text stops on the last window instead of running past it', async () => {
+    const { stdin, waitFor } = await renderApp({ runContext: () => ({ text: LONG_TEXT }) });
+    await openContext(stdin, waitFor);
+    await waitFor((current) => current.includes('lines 1-20 of 25'));
+    for (let move = 0; move < 8; move++) stdin.write('j');
+    const frame = await waitFor((current) => current.includes('lines 6-25 of 25'));
+    assert.ok(contextLines(frame).includes('line-25'), `the last line must show; frame:\n${frame}`);
+  });
+
+  test('short text shows no range header', async () => {
+    const { stdin, waitFor } = await renderApp({ runContext: () => ({ text: 'first\nsecond\nthird' }) });
+    await openContext(stdin, waitFor);
+    const frame = await waitFor((current) => current.includes('third'));
+    assert.ok(frame.includes('second'), `every short line must show; frame:\n${frame}`);
+    assert.ok(!/lines \d+-\d+ of \d+/.test(frame), `short text must carry no range header; frame:\n${frame}`);
+  });
+
+  test('empty text shows (no context)', async () => {
+    const { stdin, waitFor } = await renderApp({ runContext: () => ({ text: '' }) });
+    await openContext(stdin, waitFor);
+    await waitFor((current) => current.includes('(no context)'));
+  });
+
+  test('a throwing runContext shows the error with the retry hint, and r retries', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runContext: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('catalog unreadable');
+        return { text: 'recovered context' };
+      },
+    });
+    await openContext(stdin, waitFor);
+    const errorFrame = await waitFor((current) => current.includes('catalog unreadable'));
+    assert.ok(errorFrame.includes('Could not read the project context'), `the error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the error must hint that r retries; frame:\n${errorFrame}`);
+    assert.ok(!errorFrame.includes('recovered context'), 'the failed load must not render stale text');
+    stdin.write('r');
+    await waitFor((current) => current.includes('recovered context'));
+    assert.equal(calls, 2, 'r must retry after an error');
+  });
+
+  test('r refreshes the text', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runContext: () => {
+        calls += 1;
+        return { text: `load ${calls}` };
+      },
+    });
+    await openContext(stdin, waitFor);
+    await waitFor((current) => current.includes('load 1'));
+    stdin.write('r');
+    await waitFor((current) => current.includes('load 2'));
+  });
+
+  test('Esc returns to the menu', async () => {
+    const { stdin, waitFor } = await renderApp({ runContext: () => ({ text: 'a short context' }) });
+    await openContext(stdin, waitFor);
+    await waitFor((current) => current.includes('a short context'));
+    stdin.write('\u001B');
+    await waitFor((current) => pointerLine(current, 'Context') !== undefined);
+  });
+});
+
 describe('Uninstall flow', () => {
   const FAKE_UNINSTALL = {
     host: 'opencode',
@@ -385,6 +515,8 @@ describe('Uninstall flow', () => {
   async function openUninstallHostPicker(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
     stdin.write('\r');
@@ -501,6 +633,7 @@ describe('runTui', () => {
     };
     const fakeRunSetup = async () => ({});
     const fakeRunStatus = () => ({ initialized: false, projectPath: '/work/project' });
+    const fakeRunContext = () => ({ text: 'fake context' });
     const fakeRunUninstall = async () => ({});
     const code = await runTui({
       stdin: { isTTY: true } as any,
@@ -510,6 +643,7 @@ describe('runTui', () => {
       entrypoint: '/work/dist/index.js',
       runSetup: fakeRunSetup,
       runStatus: fakeRunStatus,
+      runContext: fakeRunContext,
       runUninstall: fakeRunUninstall,
     });
     assert.equal(code, 0);
@@ -520,6 +654,7 @@ describe('runTui', () => {
     assert.equal(captured.props.entrypoint, '/work/dist/index.js');
     assert.equal(captured.props.runSetup, fakeRunSetup, 'the injected runSetup must reach the app');
     assert.equal(captured.props.runStatus, fakeRunStatus, 'the injected runStatus must reach the app');
+    assert.equal(captured.props.runContext, fakeRunContext, 'the injected runContext must reach the app');
     assert.equal(captured.props.runUninstall, fakeRunUninstall, 'the injected runUninstall must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');

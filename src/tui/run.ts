@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
+import { buildContextText } from '../server/context.js';
 import { summarizeStatus } from '../server/status.js';
 import {
   defaultCodegraphCommand,
@@ -53,6 +54,8 @@ export interface RunTuiDeps {
   runSetup?: (draft: SetupDraft) => Promise<unknown>;
   /** Loads the status summary; defaults to the `status` command's own summary. */
   runStatus?: () => unknown;
+  /** Loads the context text; defaults to the `context` command's own text. */
+  runContext?: () => unknown;
   /** Runs one uninstall request; defaults to `uninstallHost` with the CLI's options. */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
@@ -73,6 +76,9 @@ export async function runTui({
   // rejection the TUI renders, never an uncaught crash.
   runSetup = async (draft) => setupHost(draft.host ?? 'claude', optionsForDraft(draft, projectPath, entrypoint)),
   runStatus = () => summarizeStatus(new JsonStateStore(), projectPath),
+  // The same helper the CLI branch calls, so the screen shows exactly the
+  // text `gentle-mcp context` prints (no flags: the TUI has no --max-tasks).
+  runContext = () => buildContextText({ projectRoot: projectPath }),
   // Uninstall takes the same options the CLI builds for its branch: the
   // project and entrypoint, with config and plugins dir left to their defaults.
   runUninstall = async (host) => uninstallHost(host, { projectPath, entrypoint, dryRun: false }),
@@ -92,6 +98,7 @@ export async function runTui({
       entrypoint,
       runSetup,
       runStatus,
+      runContext,
       runUninstall,
     }),
     { stdin, stdout },

@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
+import { buildContextText } from './server/context.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
@@ -11,7 +12,6 @@ import {
   type SetupHost,
   type SetupOptions,
 } from './server/setup.js';
-import { buildContext, defaultCatalogLoader } from './server/skills.js';
 import { summarizeStatus } from './server/status.js';
 
 interface Flags {
@@ -188,17 +188,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'context') {
-    let maxTasks: number | undefined;
-    if (flags.maxTasks !== undefined) {
-      maxTasks = Number(flags.maxTasks);
-      if (!Number.isInteger(maxTasks) || maxTasks < 0) {
-        throw new Error(`--max-tasks must be a non-negative integer, got ${JSON.stringify(flags.maxTasks)}`);
-      }
-    }
-    const { context, text } = buildContext(new JsonStateStore(), defaultCatalogLoader, {
-      projectRoot: projectPath,
-      maxTasks,
-    });
+    const { context, text } = buildContextText({ projectRoot: projectPath, maxTasks: flags.maxTasks });
     if (flags.json) {
       process.stdout.write(`${JSON.stringify({ ok: true, context, text }, null, 2)}\n`);
     } else {
