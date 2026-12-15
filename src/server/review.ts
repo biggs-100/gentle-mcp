@@ -9,6 +9,15 @@ import {
 } from '../adapters/git-diff.js';
 import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
 import { createProbeMaterializer } from '../adapters/probe-tree.js';
+import { createProbeCommandRunner } from '../adapters/probe-runner.js';
+import {
+  ProbeTreeRefusedError,
+  REPLAY_MAX_STDOUT_BYTES,
+  REPLAY_TIMEOUT_MS,
+  replayClaimsMatch,
+  validateReplayClaim,
+  type ReplayClaim,
+} from '../domain/probe-tree.js';
 import { initialState, withReviewMode, withReviews, type ProjectState } from '../domain/project-state.js';
 import { checkConsent, ConsentRequiredError } from '../domain/consent.js';
 import {
@@ -74,7 +83,7 @@ import {
   type ReviewLens,
   type ReviewStatus,
 } from '../domain/review.js';
-import type { MaterializeProbe } from '../ports/probe-tree.js';
+import type { MaterializeProbe, ProbeCommandResult, RunProbeCommand } from '../ports/probe-tree.js';
 import type { ReviewModeStore } from '../ports/review-mode-store.js';
 import type { ExecuteLens } from '../ports/review-executor.js';
 import type { StateStore } from '../ports/state-store.js';
@@ -99,6 +108,12 @@ export interface ReviewServiceDeps {
    * materialize in v1.
    */
   materializeProbe?: MaterializeProbe;
+  /**
+   * The probe-command runner port (ADR 0035). Defaults to the spawn
+   * adapter: a claimed reproduction is replayed without a shell inside a
+   * fresh submit-time probe tree and admitted only on exit+stdout match.
+   */
+  runProbeCommand?: RunProbeCommand;
   /** Global review-mode store; defaults to the JSON store under the user's home. */
   globalModeStore?: ReviewModeStore;
 }
@@ -358,6 +373,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   const now = deps.now ?? (() => new Date().toISOString());
   const captureDiff = deps.captureDiff ?? captureDiffAdapter;
   const materializeProbe = deps.materializeProbe ?? createProbeMaterializer();
+  const runProbeCommand = deps.runProbeCommand ?? createProbeCommandRunner();
   const globalModeStore = deps.globalModeStore ?? new JsonReviewModeStore();
 
   function findReview(state: ProjectState, reviewId: string): Review {
@@ -1080,7 +1096,15 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     async relayRefuteSubmit(
       projectRoot: string,
       reviewId: string,
-      input: { findingIndex: number; expectedRevision: number; by: string; reason: string; path?: string; line?: number },
+      input: {
+        findingIndex: number;
+        expectedRevision: number;
+        by: string;
+        reason: string;
+        path?: string;
+        line?: number;
+        reproduction?: ReplayClaim;
+      },
     ): Promise<Review> {
       const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
       const captured = await captureDiff(projectRoot, before.baseRef);
@@ -1089,6 +1113,46 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           'candidate_moved',
           'the candidate diff changed since this review was started; start a new review for the moved candidate',
         );
+      }
+      if (input.reproduction !== undefined) {
+        // Server-side replay (ADR 0035): validate the claim before any
+        // probe exists, materialize a FRESH submit-time probe from the
+        // captured manifest (never a request-time directory), run the
+        // claimed argv there, dispose in `finally`, and admit only on an
+        // exit+stdout match after probe-path normalization.
+        const validated = validateReplayClaim(input.reproduction);
+        if (!validated.ok) {
+          throw new ProbeTreeRefusedError('replay_malformed', validated.reason);
+        }
+        const claim = validated.claim;
+        const materialized = await materializeProbe({
+          projectRoot,
+          baseRef: before.baseRef,
+          patch: captured.patch,
+          frozenFiles: captured.frozenFiles ?? [],
+        });
+        let actual: ProbeCommandResult;
+        try {
+          actual = await runProbeCommand({
+            cwd: materialized.probeDir,
+            argv: claim.argv,
+            timeoutMs: REPLAY_TIMEOUT_MS,
+            maxStdoutBytes: REPLAY_MAX_STDOUT_BYTES,
+          });
+        } finally {
+          try {
+            await materialized.dispose();
+          } catch {
+            // Disposal failure never replaces the outcome being propagated.
+          }
+        }
+        if (!replayClaimsMatch(claim, actual)) {
+          throw new ProbeTreeRefusedError(
+            'replay_mismatch',
+            `reproduction replay did not match the claim (claimed exit ${claim.exitCode}, actual exit ${actual.exitCode ?? 'null'}; ` +
+              'exit code and normalized stdout must both match)',
+          );
+        }
       }
       return admitRefutation(projectRoot, reviewId, input);
     },

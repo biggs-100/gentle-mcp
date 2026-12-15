@@ -204,6 +204,9 @@ export function composeRefutationPrompt(request: RefutationPromptRequest): strin
     '{"by":"<refuter identity>","reason":"...","path":"optional relative frozen path","line":1}',
     'Omit path and line when your refutation does not cite one frozen file.',
     'Or respond with exactly {"upheld":true} if the blocker holds: an upheld blocker is not refuted, and no refutation is submitted for it.',
+    'To submit verified reproduction, include "reproduction": {"argv": [...], "exitCode": 0, "stdout": "<exact stdout, keep it small>"} in your submission: ' +
+      'the argv is executed without a shell inside a fresh verified probe tree, and the refutation is admitted only if the replay exit code and stdout match the claim after probe-path normalization. ' +
+      'Prefer relative paths in command output.',
   ].join('\n\n');
   return sections;
 }

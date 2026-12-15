@@ -2740,7 +2740,7 @@ describe('review lens execution over the built service', () => {
   // sequences the diff fingerprint per capture: start consumes the first,
   // the pre-execution re-check the second, the post-execution one the third
   // (a shorter list repeats its last value).
-  async function startedReview(options: { hashes?: string[]; executeLens?: any; materializeProbe?: any } = {}) {
+  async function startedReview(options: { hashes?: string[]; executeLens?: any; materializeProbe?: any; runProbeCommand?: any } = {}) {
     const { createReviewService } = (await import('../../dist/server/review.js')) as any;
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = tempProject();
@@ -2763,6 +2763,7 @@ describe('review lens execution over the built service', () => {
         };
       },
       ...(options.executeLens !== undefined ? { executeLens: options.executeLens } : {}),
+      ...(options.runProbeCommand !== undefined ? { runProbeCommand: options.runProbeCommand } : {}),
       materializeProbe:
         options.materializeProbe ??
         (async () => ({ probeDir: join(project, 'probe-fixture'), verifiedFiles: 1, dispose: async () => undefined })),
@@ -3038,8 +3039,8 @@ describe('review lens execution over the built service', () => {
   // Relayed refutation (feature 0051): a blocker is captured by capturer-x,
   // the host refuter is handed a prompt, and its submission is admitted
   // through the same domain refutation the direct review_refute path uses.
-  async function startedReviewWithBlocker(options: { hashes?: string[]; severity?: string; materializeProbe?: any } = {}) {
-    const ctx = await startedReview({ hashes: options.hashes, materializeProbe: options.materializeProbe });
+  async function startedReviewWithBlocker(options: { hashes?: string[]; severity?: string; materializeProbe?: any; runProbeCommand?: any } = {}) {
+    const ctx = await startedReview({ hashes: options.hashes, materializeProbe: options.materializeProbe, runProbeCommand: options.runProbeCommand });
     const captured = ctx.reviews.capture(ctx.project, ctx.started.id, {
       lens: 'reliability',
       severity: options.severity ?? 'blocker',
@@ -3330,6 +3331,257 @@ describe('review lens execution over the built service', () => {
     );
     assert.equal(store.load(project).reviews[0].findings[0].refutedBy, undefined);
     assert.equal(store.load(project).reviews[0].evidence.length, revision);
+  });
+
+  // Server-side replay (feature 0053): a claimed reproduction is replayed in
+  // a FRESH submit-time probe tree and admitted only on exit+stdout match.
+  function replayFixture(result: { exitCode: number | null; stdout: string }) {
+    let disposeCalls = 0;
+    let materializeCalls = 0;
+    const runRequests: any[] = [];
+    const submitProbeDir = join(tmpdir(), 'gentle-mcp-probe-submitBBB', 'tree');
+    return {
+      submitProbeDir,
+      get disposeCalls() { return disposeCalls; },
+      get materializeCalls() { return materializeCalls; },
+      runRequests,
+      materializeProbe: async () => {
+        materializeCalls += 1;
+        return { probeDir: submitProbeDir, verifiedFiles: 1, dispose: async () => { disposeCalls += 1; } };
+      },
+      runProbeCommand: async (request: any) => {
+        runRequests.push(request);
+        return { stderr: '', ...result };
+      },
+    };
+  }
+
+  const replayInput = (reproduction: any) => ({
+    findingIndex: 0,
+    expectedRevision: 0, // replaced by caller
+    by: 'refuter-y',
+    reason: 'reproduced in probe',
+    reproduction,
+  });
+
+  test('relay refute replay: a matching claim admits the refutation and disposes the fresh probe', async () => {
+    const fx = replayFixture({ exitCode: 3, stdout: 'boom happened\n' });
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    const submitted = await reviews.relayRefuteSubmit(project, started.id, {
+      ...replayInput({ argv: ['node', 'check.mjs'], exitCode: 3, stdout: 'boom happened\n' }),
+      expectedRevision: revision,
+    });
+    assert.equal(submitted.findings[0].refutedBy, 'refuter-y');
+    assert.equal(fx.materializeCalls, 1, 'replay materializes exactly one fresh probe');
+    assert.equal(fx.disposeCalls, 1, 'the replay probe is disposed');
+    assert.equal(fx.runRequests.length, 1);
+    assert.equal(fx.runRequests[0].cwd, fx.submitProbeDir, 'replay runs inside the submit-time probe, never a request-time dir');
+    assert.deepEqual([...fx.runRequests[0].argv], ['node', 'check.mjs']);
+    assert.equal(fx.runRequests[0].timeoutMs, 60_000);
+    assert.equal(fx.runRequests[0].maxStdoutBytes, 256 * 1024);
+    assert.equal(store.load(project).reviews[0].evidence.length, revision + 1);
+  });
+
+  test('relay refute replay: exit mismatch refuses replay_mismatch, stores nothing, disposes the probe', async () => {
+    const fx = replayFixture({ exitCode: 0, stdout: 'boom happened\n' });
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    await assert.rejects(
+      () => reviews.relayRefuteSubmit(project, started.id, {
+        ...replayInput({ argv: ['node', 'check.mjs'], exitCode: 3, stdout: 'boom happened\n' }),
+        expectedRevision: revision,
+      }),
+      (error: any) => {
+        assert.equal(error.code, 'replay_mismatch');
+        assert.match(error.message, /claimed exit 3/);
+        assert.match(error.message, /actual exit 0/);
+        return true;
+      },
+    );
+    assert.equal(fx.disposeCalls, 1);
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute replay: stdout mismatch refuses replay_mismatch and stores nothing', async () => {
+    const fx = replayFixture({ exitCode: 3, stdout: 'something else\n' });
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    await assert.rejects(
+      () => reviews.relayRefuteSubmit(project, started.id, {
+        ...replayInput({ argv: ['node', 'check.mjs'], exitCode: 3, stdout: 'boom happened\n' }),
+        expectedRevision: revision,
+      }),
+      /replay_mismatch/,
+    );
+    assert.equal(fx.disposeCalls, 1);
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute replay: path-variant stdout still matches after probe-path normalization', async () => {
+    const claimed = 'ran in C:\\Temp\\gentle-mcp-probe-requestAAA\\tree\n';
+    const fx = replayFixture({ exitCode: 0, stdout: 'ran in C:\\Temp\\gentle-mcp-probe-submitBBB\\tree\n' });
+    const { reviews, project, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    const submitted = await reviews.relayRefuteSubmit(project, started.id, {
+      ...replayInput({ argv: ['node', 'check.mjs'], exitCode: 0, stdout: claimed }),
+      expectedRevision: revision,
+    });
+    assert.equal(submitted.findings[0].refutedBy, 'refuter-y', 'probe-path variants normalize to a match');
+    assert.equal(fx.disposeCalls, 1);
+  });
+
+  test('relay refute replay: a malformed claim refuses replay_malformed before the materializer runs', async () => {
+    const fx = replayFixture({ exitCode: 0, stdout: '' });
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    await assert.rejects(
+      () => reviews.relayRefuteSubmit(project, started.id, {
+        ...replayInput({ argv: [], exitCode: 0, stdout: '' }),
+        expectedRevision: revision,
+      }),
+      (error: any) => {
+        assert.equal(error.code, 'replay_malformed');
+        assert.match(error.message, /^replay_malformed: /);
+        return true;
+      },
+    );
+    assert.equal(fx.materializeCalls, 0, 'a malformed claim never materializes a probe');
+    assert.equal(fx.runRequests.length, 0);
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute replay: a runner refusal propagates typed, disposes the probe, and stores nothing', async () => {
+    const { ProbeTreeRefusedError } = (await import('../../dist/domain/probe-tree.js')) as any;
+    let disposeCalls = 0;
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: async () => ({
+        probeDir: join(tmpdir(), 'gentle-mcp-probe-timeoutfx', 'tree'),
+        verifiedFiles: 1,
+        dispose: async () => { disposeCalls += 1; },
+      }),
+      runProbeCommand: async () => {
+        throw new ProbeTreeRefusedError('replay_timeout', 'the replay exceeded its timeout');
+      },
+    });
+    await assert.rejects(
+      () => reviews.relayRefuteSubmit(project, started.id, {
+        ...replayInput({ argv: ['node', 'slow.mjs'], exitCode: 0, stdout: '' }),
+        expectedRevision: revision,
+      }),
+      (error: any) => {
+        assert.equal(error.code, 'replay_timeout');
+        return true;
+      },
+    );
+    assert.equal(disposeCalls, 1, 'the probe is disposed even when the runner refuses');
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute replay: submit without a reproduction never materializes or runs a probe command', async () => {
+    const fx = replayFixture({ exitCode: 0, stdout: '' });
+    const { reviews, project, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: fx.materializeProbe,
+      runProbeCommand: fx.runProbeCommand,
+    });
+    const submitted = await reviews.relayRefuteSubmit(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+      by: 'refuter-y',
+      reason: 'guarded upstream',
+    });
+    assert.equal(submitted.findings[0].refutedBy, 'refuter-y');
+    assert.equal(fx.materializeCalls, 0, 'without reproduction, behaviour is exactly as before');
+    assert.equal(fx.runRequests.length, 0);
+  });
+});
+
+describe('probe command runner adapter', () => {
+  function scriptIn(dir: string, name: string, body: string): string {
+    const path = join(dir, name);
+    writeFileSync(path, body);
+    return path;
+  }
+
+  test('probe runner: a script printing known stdout with exit 3 returns that exit and stdout', async () => {
+    const { createProbeCommandRunner } = (await import('../../dist/adapters/probe-runner.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-probe-runner-'));
+    try {
+      const script = scriptIn(dir, 'ok.mjs', "process.stdout.write('hello replay\\n'); process.exitCode = 3;\n");
+      const result = await createProbeCommandRunner()({ cwd: dir, argv: [process.execPath, script] });
+      assert.equal(result.exitCode, 3);
+      assert.equal(result.stdout, 'hello replay\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('probe runner: a sleeping script over a short timeout refuses replay_timeout', async () => {
+    const { createProbeCommandRunner } = (await import('../../dist/adapters/probe-runner.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-probe-runner-'));
+    try {
+      const script = scriptIn(dir, 'slow.mjs', 'setTimeout(() => undefined, 10_000);\n');
+      await assert.rejects(
+        () => createProbeCommandRunner()({ cwd: dir, argv: [process.execPath, script], timeoutMs: 150 }),
+        (error: any) => {
+          assert.equal(error.code, 'replay_timeout');
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('probe runner: a nonexistent executable refuses replay_unavailable', async () => {
+    const { createProbeCommandRunner } = (await import('../../dist/adapters/probe-runner.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-probe-runner-'));
+    try {
+      await assert.rejects(
+        () => createProbeCommandRunner()({ cwd: dir, argv: ['gentle-mcp-definitely-not-a-real-executable-xyz'] }),
+        (error: any) => {
+          assert.equal(error.code, 'replay_unavailable');
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('probe runner: stdout over the cap refuses replay_output_too_large instead of truncating', async () => {
+    const { createProbeCommandRunner } = (await import('../../dist/adapters/probe-runner.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-probe-runner-'));
+    try {
+      const script = scriptIn(dir, 'loud.mjs', "process.stdout.write('x'.repeat(10_000));\n");
+      await assert.rejects(
+        () => createProbeCommandRunner()({ cwd: dir, argv: [process.execPath, script], maxStdoutBytes: 100 }),
+        (error: any) => {
+          assert.equal(error.code, 'replay_output_too_large');
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

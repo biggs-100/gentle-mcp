@@ -1035,7 +1035,7 @@ export function createServer(
   server.registerTool(
     'review_relay_refute_submit',
     {
-      description: 'Submit one relayed refutation the host agent produced from a review_relay_refute_request prompt and admit it like review_refute: the candidate hash is re-checked, and admission runs inside the lock through the domain refutation rules (blocker-only, once, refuter differs from the capturer, frozen citation when claimed). A moved candidate is refused as candidate_moved — either way a refusal stores nothing. Only valid while the review is capturing.',
+      description: 'Submit one relayed refutation the host agent produced from a review_relay_refute_request prompt and admit it like review_refute: the candidate hash is re-checked, and admission runs inside the lock through the domain refutation rules (blocker-only, once, refuter differs from the capturer, frozen citation when claimed). A moved candidate is refused as candidate_moved — either way a refusal stores nothing. Only valid while the review is capturing. An optional reproduction claim (argv, exitCode, stdout) is replayed server-side in a fresh probe tree and admitted only on exit+stdout match; argv runs without a shell.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -1045,11 +1045,18 @@ export function createServer(
         reason: z.string(),
         path: z.string().optional(),
         line: z.number().int().min(1).optional(),
+        reproduction: z
+          .object({
+            argv: z.array(z.string()).min(1),
+            exitCode: z.number().int(),
+            stdout: z.string(),
+          })
+          .optional(),
         expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, findingIndex, by, reason, path, line, expectedRevision }) => {
+    async ({ projectPath, reviewId, findingIndex, by, reason, path, line, reproduction, expectedRevision }) => {
       try {
         return success({
           review: withRevision(
@@ -1059,6 +1066,7 @@ export function createServer(
               reason,
               path,
               line,
+              ...(reproduction !== undefined ? { reproduction } : {}),
               expectedRevision,
             }),
           ),

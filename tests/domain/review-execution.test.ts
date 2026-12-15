@@ -9,6 +9,13 @@ import {
   validateExecutedResult,
 } from '../../src/domain/review-execution.ts';
 import { FINDING_SEVERITIES, REVIEW_LENSES } from '../../src/domain/review.ts';
+import {
+  PROBE_REFUSALS,
+  REPLAY_MAX_CLAIM_STDOUT_CHARS,
+  normalizeProbePaths,
+  replayClaimsMatch,
+  validateReplayClaim,
+} from '../../src/domain/probe-tree.ts';
 
 const ATTESTED = 'command:fake-lens';
 
@@ -226,6 +233,91 @@ describe('executed lens result validation', () => {
     assert.ok(prompt.includes(probeDir), `prompt must name the absolute probe tree: ${prompt}`);
     assert.match(prompt, /reproduce/i, `prompt must instruct reproducing the blocker: ${prompt}`);
     assert.ok(prompt.includes('path:line'), `prompt must instruct citing path:line from the probe tree: ${prompt}`);
+  });
+
+  test('replay claim validator admits a valid claim and refuses malformed shapes', () => {
+    const valid = validateReplayClaim({ argv: ['node', 'check.mjs'], exitCode: 3, stdout: 'out\n' });
+    assert.equal(valid.ok, true);
+    assert.deepEqual(valid.ok ? valid.claim : null, { argv: ['node', 'check.mjs'], exitCode: 3, stdout: 'out\n' });
+
+    const refused = (claim: unknown, pattern: RegExp) => {
+      const validated = validateReplayClaim(claim);
+      assert.equal(validated.ok, false, `expected refusal for ${JSON.stringify(claim)?.slice(0, 80)}`);
+      assert.match(validated.ok === false ? validated.reason : '', pattern);
+    };
+    refused({ argv: [], exitCode: 0, stdout: '' }, /argv/);
+    refused({ argv: Array.from({ length: 17 }, () => 'x'), exitCode: 0, stdout: '' }, /argv/);
+    refused({ argv: [''], exitCode: 0, stdout: '' }, /argv/);
+    refused({ argv: ['x'.repeat(1025)], exitCode: 0, stdout: '' }, /argv/);
+    refused({ argv: [42], exitCode: 0, stdout: '' }, /argv/);
+    refused({ argv: ['node'], exitCode: 1.5, stdout: '' }, /exitCode/);
+    refused({ argv: ['node'], exitCode: '0', stdout: '' }, /exitCode/);
+    refused({ argv: ['node'], exitCode: 0, stdout: 42 }, /stdout/);
+    refused({ argv: ['node'], exitCode: 0, stdout: 'x'.repeat(REPLAY_MAX_CLAIM_STDOUT_CHARS + 1) }, /stdout/);
+    refused('not a claim', /object/);
+    refused(null, /object/);
+    // Boundary: stdout exactly at the claim cap is admitted.
+    assert.equal(
+      validateReplayClaim({ argv: ['node'], exitCode: 0, stdout: 'x'.repeat(REPLAY_MAX_CLAIM_STDOUT_CHARS) }).ok,
+      true,
+    );
+  });
+
+  test('probe refusal set is extended with the replay refusals', () => {
+    assert.deepEqual([...PROBE_REFUSALS], [
+      'probe_materialization_failed',
+      'probe_symlink_refused',
+      'replay_malformed',
+      'replay_mismatch',
+      'replay_output_too_large',
+      'replay_unavailable',
+      'replay_timeout',
+    ]);
+  });
+
+  test('probe path normalization makes different probe tokens compare equal and leaves other text untouched', () => {
+    const a = normalizeProbePaths('ran in C:\\Temp\\gentle-mcp-probe-abc123\\tree and done');
+    const b = normalizeProbePaths('ran in C:\\Temp\\gentle-mcp-probe-XYZ_9-zz\\tree and done');
+    assert.equal(a, b);
+    assert.equal(a, 'ran in C:\\Temp\\gentle-mcp-probe-<probe>\\tree and done');
+    assert.equal(normalizeProbePaths('no probe here, gentle-mcp-probe- stays'), 'no probe here, gentle-mcp-probe- stays');
+    assert.equal(normalizeProbePaths('gentle-mcp-probe-one then gentle-mcp-probe-two'), 'gentle-mcp-probe-<probe> then gentle-mcp-probe-<probe>');
+  });
+
+  test('replay match requires equal exit and normalized stdout, and a null exit never matches', () => {
+    const claim = { argv: ['node'], exitCode: 3, stdout: 'in gentle-mcp-probe-requestAAA out\n' };
+    assert.equal(replayClaimsMatch(claim, { exitCode: 3, stdout: 'in gentle-mcp-probe-requestAAA out\n' }), true);
+    assert.equal(replayClaimsMatch(claim, { exitCode: 3, stdout: 'in gentle-mcp-probe-submitBBB out\n' }), true, 'path-variant stdout matches after normalization');
+    assert.equal(replayClaimsMatch(claim, { exitCode: 0, stdout: 'in gentle-mcp-probe-requestAAA out\n' }), false, 'exit mismatch');
+    assert.equal(replayClaimsMatch(claim, { exitCode: null, stdout: 'in gentle-mcp-probe-requestAAA out\n' }), false, 'null exit');
+    assert.equal(replayClaimsMatch(claim, { exitCode: 3, stdout: 'different\n' }), false, 'stdout mismatch');
+  });
+
+  test('refutation prompt carries the optional reproduction claim contract', () => {
+    const sha = 'a'.repeat(64);
+    const prompt = composeRefutationPrompt({
+      reviewId: 'review-exec-1',
+      findingIndex: 0,
+      baseRef: 'HEAD',
+      diffSha256: sha,
+      patch: 'patch',
+      frozenFiles: [{ path: 'app.ts', sha256: sha, size: 12, lineCount: 3 }],
+      finding: {
+        lens: 'reliability',
+        severity: 'blocker',
+        path: 'app.ts',
+        line: 2,
+        message: 'boom',
+        attestedBy: 'capturer-x',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+      },
+      probeDir: 'C:\\Temp\\gentle-mcp-probe-abc\\tree',
+    });
+    assert.ok(prompt.includes('"reproduction"'), `prompt must carry the reproduction form: ${prompt}`);
+    assert.ok(prompt.includes('"argv"') && prompt.includes('"exitCode"') && prompt.includes('"stdout"'), `prompt must carry reproduction fields: ${prompt}`);
+    assert.match(prompt, /without a shell/i, `prompt must say argv runs without a shell: ${prompt}`);
+    assert.match(prompt, /fresh verified probe/i, `prompt must say replay runs in a fresh verified probe tree: ${prompt}`);
+    assert.match(prompt, /relative paths/i, `prompt must prefer relative paths in command output: ${prompt}`);
   });
 
   test('the refusal set is the closed set the service can raise', () => {

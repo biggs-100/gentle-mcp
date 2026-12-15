@@ -1,0 +1,15 @@
+# replay-one-refuter
+Base: 6b12cf17daab39292ef31fada3ee9a4f11e5da55
+Mirror: odd/replay-one-refuter/tasks
+Light: yes
+
+## Requirements (verbatim, from the user)
+R1 · "Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim"
+
+## Done when
+
+## Steps
+- [ ] T1 · Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim   R1 · S1
+
+## History
+L1 · "Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim"
