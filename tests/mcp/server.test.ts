@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_relay_request', 'review_relay_submit', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_relay_request', 'review_relay_submit', 'review_relay_refute_request', 'review_relay_refute_submit', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -3030,6 +3030,155 @@ describe('review lens execution over the built service', () => {
       /revision conflict/,
     );
     assert.equal(store.load(project).reviews[0].findings.length, 0);
+  });
+
+  // Relayed refutation (feature 0051): a blocker is captured by capturer-x,
+  // the host refuter is handed a prompt, and its submission is admitted
+  // through the same domain refutation the direct review_refute path uses.
+  async function startedReviewWithBlocker(options: { hashes?: string[]; severity?: string } = {}) {
+    const ctx = await startedReview({ hashes: options.hashes });
+    const captured = ctx.reviews.capture(ctx.project, ctx.started.id, {
+      lens: 'reliability',
+      severity: options.severity ?? 'blocker',
+      path: 'app.ts',
+      line: 2,
+      message: 'guarded upstream is not checked',
+      attestedBy: 'capturer-x',
+      expectedRevision: ctx.started.revision,
+    });
+    return { ...ctx, captured, revision: captured.evidence.length };
+  }
+
+  test('relay refute request returns a prompt naming the blocker and capturer and stores nothing', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    const before = store.load(project).reviews[0];
+    const request = await reviews.relayRefuteRequest(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+    });
+    assert.equal(request.reviewId, started.id);
+    assert.equal(request.findingIndex, 0);
+    assert.equal(request.expectedRevision, revision);
+    assert.ok(request.prompt.includes('guarded upstream is not checked'), `prompt must carry the blocker: ${request.prompt}`);
+    assert.ok(request.prompt.includes('capturer-x'), `prompt must name the capturer: ${request.prompt}`);
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings[0].refutedBy, undefined, 'relay refute request stores no refutation');
+    assert.equal(after.evidence.length, before.evidence.length, 'relay refute request records no evidence');
+    assert.equal(after.evidence.length, revision, 'relay refute request bumps no revision');
+  });
+
+  test('relay refute submit by an independent refuter admits with a citation and seals approved', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    await reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision });
+    const submitted = await reviews.relayRefuteSubmit(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+      by: 'refuter-y',
+      reason: 'guarded upstream',
+      path: 'app.ts',
+      line: 1,
+    });
+    assert.equal(submitted.findings[0].refutedBy, 'refuter-y');
+    assert.equal(submitted.findings[0].refutedReason, 'guarded upstream');
+    assert.match(String(submitted.findings[0].refutationDigest), /^[0-9a-f]{64}$/);
+    assert.equal(store.load(project).reviews[0].evidence.length, revision + 1);
+    const sealed = await reviews.seal(project, started.id, revision + 1);
+    assert.equal(sealed.verdict, 'approved', 'a refuted blocker no longer moves the verdict');
+  });
+
+  test('relay refute submit by the capturer refuses the independence rule and stores nothing', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    await reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision });
+    await assert.rejects(
+      () =>
+        reviews.relayRefuteSubmit(project, started.id, {
+          findingIndex: 0,
+          expectedRevision: revision,
+          by: 'capturer-x',
+          reason: 'self refutation',
+        }),
+      /cannot be refuted by the identity that captured it/,
+    );
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute submit after the candidate moved refuses candidate_moved and stores nothing', async () => {
+    // Hash sequence: start SHA -> request SHA -> submit MOVED.
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({ hashes: [SHA, SHA, MOVED] });
+    await reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision });
+    await assert.rejects(
+      () =>
+        reviews.relayRefuteSubmit(project, started.id, {
+          findingIndex: 0,
+          expectedRevision: revision,
+          by: 'refuter-y',
+          reason: 'guarded upstream',
+        }),
+      /candidate_moved/,
+    );
+    const stored = store.load(project).reviews[0];
+    assert.equal(stored.findings[0].refutedBy, undefined);
+    assert.equal(stored.evidence.length, revision);
+  });
+
+  test('relay refute submit with a stale revision refuses and stores nothing', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    await reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision });
+    await assert.rejects(
+      () =>
+        reviews.relayRefuteSubmit(project, started.id, {
+          findingIndex: 0,
+          expectedRevision: 0,
+          by: 'refuter-y',
+          reason: 'guarded upstream',
+        }),
+      /revision conflict/,
+    );
+    assert.equal(store.load(project).reviews[0].findings[0].refutedBy, undefined);
+    assert.equal(store.load(project).reviews[0].evidence.length, revision);
+  });
+
+  test('a second relay refute submit on the already-refuted finding refuses and stores nothing more', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    await reviews.relayRefuteSubmit(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+      by: 'refuter-y',
+      reason: 'guarded upstream',
+    });
+    await assert.rejects(
+      () =>
+        reviews.relayRefuteSubmit(project, started.id, {
+          findingIndex: 0,
+          expectedRevision: revision + 1,
+          by: 'refuter-y',
+          reason: 'guarded upstream',
+        }),
+      /already refuted/,
+    );
+    assert.equal(store.load(project).reviews[0].evidence.length, revision + 1);
+  });
+
+  test('relay refute request on an out-of-range index refuses and stores nothing', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker();
+    await assert.rejects(
+      () => reviews.relayRefuteRequest(project, started.id, { findingIndex: 99, expectedRevision: revision }),
+      /finding index out of range: 99/,
+    );
+    assert.equal(store.load(project).reviews[0].findings[0].refutedBy, undefined);
+    assert.equal(store.load(project).reviews[0].evidence.length, revision);
+  });
+
+  test('relay refute request on a warning finding refuses and stores nothing', async () => {
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({ severity: 'warning' });
+    await assert.rejects(
+      () => reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision }),
+      /only blocker findings can be refuted/,
+    );
+    assert.equal(store.load(project).reviews[0].findings[0].refutedBy, undefined);
+    assert.equal(store.load(project).reviews[0].evidence.length, revision);
   });
 });
 

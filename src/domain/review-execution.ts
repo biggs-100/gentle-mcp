@@ -1,4 +1,14 @@
-import type { FindingSeverity, FrozenFile, ReviewLens } from './review.js';
+import type { Finding, FindingSeverity, FrozenFile, ReviewLens } from './review.js';
+
+/**
+ * The composed prompt budget: the instruction, the frozen manifest and the
+ * patch must fit in 4 MiB of UTF-8 bytes. An over-budget prompt is refused
+ * before anything runs it - the evidence is never truncated, so a reviewer
+ * that cannot see the whole candidate must fail loudly instead of reviewing
+ * half of it. The command adapter re-exports this constant for its existing
+ * callers; the budget itself lives in the domain beside the composers.
+ */
+export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
 
 /**
  * The closed set of refusals one lens execution can produce. Every one of
@@ -101,9 +111,9 @@ const LENS_INSTRUCTIONS: Record<ReviewLens, string> = {
     'Observability: would we notice, from logs or state, that this broke?',
 };
 
-function manifestText(request: LensPromptRequest): string {
-  if (request.frozenFiles.length === 0) return '(no frozen files)';
-  return request.frozenFiles
+function manifestText(frozenFiles: readonly FrozenFile[]): string {
+  if (frozenFiles.length === 0) return '(no frozen files)';
+  return frozenFiles
     .map(
       (file) =>
         `- ${file.path} sha256=${file.sha256} size=${file.size} lines=${file.lineCount}` +
@@ -127,12 +137,60 @@ export function composeLensPrompt(request: LensPromptRequest): string {
     `You are executing one review lens: ${request.lens}.`,
     instruction,
     `Review this frozen candidate: review ${request.reviewId}, base ${request.baseRef.length > 0 ? request.baseRef : '(unborn HEAD)'}, diff ${request.diffSha256}.`,
-    `Frozen manifest:\n${manifestText(request)}`,
+    `Frozen manifest:\n${manifestText(request.frozenFiles)}`,
     `Patch:\n${request.patch}`,
     'Respond with one JSON object on stdout and nothing else:',
     `{"findings":[{"lens":"${request.lens}","severity":"blocker|warning|suggestion","path":"relative/path","line":1,"message":"..."}]}`,
     'Omit path and line when the finding is not tied to one file.',
     'A lens that found nothing is never silence: report exactly one suggestion finding whose message begins with "clean:" and states that this lens found nothing, because the review seals on one finding per planned lens.',
+  ].join('\n\n');
+}
+
+/**
+ * Everything the refutation prompt composer needs: structurally identical to
+ * the relay request the service assembles, declared here so the domain stays
+ * importable without the port.
+ */
+export interface RefutationPromptRequest {
+  readonly reviewId: string;
+  readonly findingIndex: number;
+  readonly baseRef: string;
+  readonly diffSha256: string;
+  readonly patch: string;
+  readonly frozenFiles: readonly FrozenFile[];
+  readonly finding: Finding;
+}
+
+/**
+ * Compose the one prompt one refuter receives: the blocker finding under
+ * refutation (lens, severity, path and line when present, message and the
+ * capturer's attestedBy), the independence instruction, the frozen candidate
+ * (review id, base, diff hash, manifest) and the patch, followed by the exact
+ * output contract. Deterministic for a given request, so the same frozen
+ * candidate and finding always compose the same bytes.
+ */
+export function composeRefutationPrompt(request: RefutationPromptRequest): string {
+  const { finding } = request;
+  const capturer = finding.attestedBy ?? '(unknown)';
+  const findingLines = [
+    `- lens: ${finding.lens}`,
+    `- severity: ${finding.severity}`,
+    ...(finding.path !== undefined ? [`- path: ${finding.path}`] : []),
+    ...(finding.line !== undefined ? [`- line: ${finding.line}`] : []),
+    `- message: ${finding.message}`,
+    `- captured by (attestedBy): ${capturer}`,
+  ];
+  return [
+    `You are refuting one blocker finding (index ${request.findingIndex}) on a frozen review candidate. Decide whether this blocker holds against the frozen evidence.`,
+    `Blocker finding:\n${findingLines.join('\n')}`,
+    `Refuter independence: your identity as the refuter must not be the capturer. The "by" identity you submit must never be ${capturer} - the identity that captured this finding cannot refute it, and the server refuses self-refutation.`,
+    `Review this frozen candidate: review ${request.reviewId}, base ${request.baseRef.length > 0 ? request.baseRef : '(unborn HEAD)'}, diff ${request.diffSha256}.`,
+    `Frozen manifest:\n${manifestText(request.frozenFiles)}`,
+    `Patch:\n${request.patch}`,
+    'Respond with one JSON object on stdout and nothing else:',
+    '{"by":"<refuter identity>","reason":"...","path":"optional relative frozen path","line":1}',
+    'Omit path and line when your refutation does not cite one frozen file.',
+    'Or respond with exactly {"upheld":true} if the blocker holds: an upheld blocker is not refuted, and no refutation is submitted for it.',
   ].join('\n\n');
 }
 

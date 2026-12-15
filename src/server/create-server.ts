@@ -343,6 +343,18 @@ const reviewRelayRequestOutputSchema = z.union([
   }),
   toolErrorSchema,
 ]);
+const reviewRelayRefuteRequestOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    request: z.object({
+      reviewId: z.string(),
+      findingIndex: z.number().int(),
+      expectedRevision: z.number().int(),
+      prompt: z.string(),
+    }),
+  }),
+  toolErrorSchema,
+]);
 const reviewStartOutputSchema = z.union([
   z.object({ ok: z.literal(true), review: reviewSummarySchema }),
   z.object({ ok: z.literal(false), error: z.string(), consent: consentRequestSchema.optional() }),
@@ -983,6 +995,70 @@ export function createServer(
               expectedRevision,
               attestedBy,
               findings,
+            }),
+          ),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_relay_refute_request',
+    {
+      description: 'Compose the refutation prompt for one blocker finding for a host subagent, run the returned prompt with a host subagent (the refuter identity must differ from the capturer), then submit its result with review_relay_refute_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for an unrefuted blocker; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded. If the subagent upholds the blocker, simply do not submit.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        findingIndex: z.number().int().min(0),
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewRelayRefuteRequestOutputSchema,
+    },
+    async ({ projectPath, reviewId, findingIndex, expectedRevision }) => {
+      try {
+        return success({
+          request: await reviews.relayRefuteRequest(resolve(projectPath ?? process.cwd()), reviewId, {
+            findingIndex,
+            expectedRevision,
+          }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_relay_refute_submit',
+    {
+      description: 'Submit one relayed refutation the host agent produced from a review_relay_refute_request prompt and admit it like review_refute: the candidate hash is re-checked, and admission runs inside the lock through the domain refutation rules (blocker-only, once, refuter differs from the capturer, frozen citation when claimed). A moved candidate is refused as candidate_moved — either way a refusal stores nothing. Only valid while the review is capturing.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        findingIndex: z.number().int().min(0),
+        by: z.string(),
+        reason: z.string(),
+        path: z.string().optional(),
+        line: z.number().int().min(1).optional(),
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, findingIndex, by, reason, path, line, expectedRevision }) => {
+      try {
+        return success({
+          review: withRevision(
+            await reviews.relayRefuteSubmit(resolve(projectPath ?? process.cwd()), reviewId, {
+              findingIndex,
+              by,
+              reason,
+              path,
+              line,
+              expectedRevision,
             }),
           ),
         });

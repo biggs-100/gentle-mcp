@@ -17,10 +17,11 @@ import {
   type ReviewModeStatus,
 } from '../domain/review-mode.js';
 import { reviewStatusFor, type ReviewStatusView } from '../domain/status.js';
-import { MAX_PROMPT_BYTES } from '../adapters/command-executor.js';
 import {
   LensExecutionRefusedError,
+  MAX_PROMPT_BYTES,
   composeLensPrompt,
+  composeRefutationPrompt,
   validateExecutedResult,
   type ValidatedExecutedFinding,
 } from '../domain/review-execution.js';
@@ -222,6 +223,19 @@ export interface CaptureFindingInput {
 export interface RelayLensRequest {
   reviewId: string;
   lens: ReviewLens;
+  expectedRevision: number;
+  prompt: string;
+}
+
+/**
+ * One relayed refutation request (ADR 0033): the composed refutation prompt
+ * the host agent runs with its own subagent mechanism, plus the revision it
+ * was composed against. Stateless by design, like the lens relay: issuing it
+ * stores nothing, bumps no revision and records no evidence.
+ */
+export interface RelayRefuteRequest {
+  reviewId: string;
+  findingIndex: number;
   expectedRevision: number;
   prompt: string;
 }
@@ -445,6 +459,35 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         );
       }
       if (findings.length > 0) store.save(input.projectRoot, replaceReview(state, updated));
+      return cloneReview(updated);
+    });
+  }
+
+  /**
+   * The shared locked refutation admission for the direct and relayed paths
+   * (ADR 0033): revision CAS, domain `refuteFinding`, one clock and one save,
+   * exactly once. The domain owns every refutation rule - bounds, blocker-only,
+   * not-already-refuted, frozen-citation validity and refuter independence -
+   * so a submission by the capturer refuses here and stores nothing, with no
+   * second check in the service.
+   */
+  function admitRefutation(
+    projectRoot: string,
+    reviewId: string,
+    input: { findingIndex: number; by: string; reason: string; path?: string; line?: number; expectedRevision: number },
+  ): Review {
+    return locked(store, projectRoot, () => {
+      const state = loadExisting(projectRoot, reviewId);
+      const review = findReview(state, reviewId);
+      assertRevision(review, input.expectedRevision);
+      const updated = refuteFindingInDomain(review, input.findingIndex, {
+        by: input.by,
+        reason: input.reason,
+        ...(input.path !== undefined ? { path: input.path } : {}),
+        ...(input.line !== undefined ? { line: input.line } : {}),
+        now: now(),
+      });
+      store.save(projectRoot, replaceReview(state, updated));
       return cloneReview(updated);
     });
   }
@@ -909,25 +952,105 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
+    /**
+     * Compose one relayed refutation for the host agent (ADR 0033): revision
+     * CAS and `capturing` status, the same target pre-checks the domain
+     * `refuteFinding` refuses on (index in range, blocker severity, not
+     * already refuted) so a prompt is never composed for nonsense, a recapture
+     * whose `diffSha256` must still match the frozen candidate
+     * (`candidate_moved`), then the domain-composed prompt over the fresh
+     * capture, budget-checked like the lens relay. Stateless by design:
+     * nothing is stored, no revision is bumped and no evidence is recorded.
+     */
+    async relayRefuteRequest(
+      projectRoot: string,
+      reviewId: string,
+      input: { findingIndex: number; expectedRevision: number },
+    ): Promise<RelayRefuteRequest> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertRevision(before, input.expectedRevision);
+      if (before.status !== 'capturing') {
+        throw new Error(`cannot refute findings on a ${before.status} review`);
+      }
+      if (
+        typeof input.findingIndex !== 'number' ||
+        !Number.isInteger(input.findingIndex) ||
+        input.findingIndex < 0 ||
+        input.findingIndex >= before.findings.length
+      ) {
+        throw new Error(`finding index out of range: ${input.findingIndex}`);
+      }
+      const finding = before.findings[input.findingIndex];
+      if (finding.severity !== 'blocker') {
+        throw new Error('only blocker findings can be refuted');
+      }
+      if (finding.refutedBy !== undefined) {
+        throw new Error(`finding already refuted: ${input.findingIndex}`);
+      }
+      const captured = await captureDiff(projectRoot, before.baseRef);
+      if (captured.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
+        );
+      }
+      const prompt = composeRefutationPrompt({
+        reviewId: before.id,
+        findingIndex: input.findingIndex,
+        baseRef: before.baseRef,
+        diffSha256: before.diffSha256,
+        patch: captured.patch,
+        frozenFiles: before.frozenFiles ?? [],
+        finding,
+      });
+      const promptBytes = Buffer.byteLength(prompt, 'utf8');
+      if (promptBytes > MAX_PROMPT_BYTES) {
+        throw new LensExecutionRefusedError(
+          'context_budget_exceeded',
+          `composed refutation prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
+            'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
+        );
+      }
+      return {
+        reviewId: before.id,
+        findingIndex: input.findingIndex,
+        expectedRevision: revisionFor(before),
+        prompt,
+      };
+    },
+
+    /**
+     * Admit one relayed refutation the host agent submits back (ADR 0033):
+     * the candidate is recaptured and its hash compared first
+     * (`candidate_moved`), then the submission runs through the same locked
+     * admission as `refute` - revision CAS, domain `refuteFinding` (bounds,
+     * independence, frozen citation), one clock and one save. The
+     * `{"upheld":true}` outcome is never submitted: the tool schema requires
+     * `by`/`reason`, and the absence of a submission is the uphold signal.
+     * A refused submit stores nothing.
+     */
+    async relayRefuteSubmit(
+      projectRoot: string,
+      reviewId: string,
+      input: { findingIndex: number; expectedRevision: number; by: string; reason: string; path?: string; line?: number },
+    ): Promise<Review> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      const captured = await captureDiff(projectRoot, before.baseRef);
+      if (captured.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
+        );
+      }
+      return admitRefutation(projectRoot, reviewId, input);
+    },
+
     refute(
       projectRoot: string,
       reviewId: string,
       input: { findingIndex: number; by: string; reason: string; path?: string; line?: number; expectedRevision: number },
     ): Review {
-      return locked(store, projectRoot, () => {
-        const state = loadExisting(projectRoot, reviewId);
-        const review = findReview(state, reviewId);
-        assertRevision(review, input.expectedRevision);
-        const updated = refuteFindingInDomain(review, input.findingIndex, {
-          by: input.by,
-          reason: input.reason,
-          ...(input.path !== undefined ? { path: input.path } : {}),
-          ...(input.line !== undefined ? { line: input.line } : {}),
-          now: now(),
-        });
-        store.save(projectRoot, replaceReview(state, updated));
-        return cloneReview(updated);
-      });
+      return admitRefutation(projectRoot, reviewId, input);
     },
 
     async seal(projectRoot: string, reviewId: string, expectedRevision: number): Promise<Review> {

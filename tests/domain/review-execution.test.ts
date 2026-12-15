@@ -5,6 +5,7 @@ import {
   EXECUTION_REFUSALS,
   LensExecutionRefusedError,
   composeLensPrompt,
+  composeRefutationPrompt,
   validateExecutedResult,
 } from '../../src/domain/review-execution.ts';
 import { FINDING_SEVERITIES, REVIEW_LENSES } from '../../src/domain/review.ts';
@@ -163,6 +164,42 @@ describe('executed lens result validation', () => {
       ),
       `prompt must carry the clean: contract sentence: ${prompt}`,
     );
+  });
+
+  test('refutation prompt carries the blocker, capturer, manifest, patch and both contract forms', () => {
+    const sha = 'a'.repeat(64);
+    const prompt = composeRefutationPrompt({
+      reviewId: 'review-exec-1',
+      findingIndex: 0,
+      baseRef: 'HEAD',
+      diffSha256: sha,
+      patch: 'diff --git a/app.ts b/app.ts\n+const x = 1;\n',
+      frozenFiles: [{ path: 'app.ts', sha256: sha, size: 12, lineCount: 3 }],
+      finding: {
+        lens: 'reliability',
+        severity: 'blocker',
+        path: 'app.ts',
+        line: 2,
+        message: 'guarded upstream is not checked',
+        attestedBy: 'capturer-x',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    assert.ok(prompt.includes('guarded upstream is not checked'), `prompt must carry the finding message: ${prompt}`);
+    assert.ok(prompt.includes('capturer-x'), `prompt must name the capturer attestedBy: ${prompt}`);
+    assert.ok(
+      prompt.includes('must not be the capturer') || prompt.includes('never the capturer') || prompt.includes('must never be capturer-x'),
+      `prompt must instruct the refuter identity is never the capturer: ${prompt}`,
+    );
+    assert.ok(
+      prompt.includes(`- app.ts sha256=${sha} size=12 lines=3`),
+      `prompt must carry the frozen manifest line: ${prompt}`,
+    );
+    assert.ok(prompt.includes('+const x = 1;'), `prompt must carry the patch text: ${prompt}`);
+    assert.ok(prompt.includes('"by"') && prompt.includes('"reason"'), `prompt must carry the by/reason contract: ${prompt}`);
+    assert.ok(prompt.includes('{"upheld":true}'), `prompt must carry the upheld contract form: ${prompt}`);
+    assert.ok(prompt.includes('blocker'), `prompt must say this is a blocker refutation: ${prompt}`);
+    assert.ok(prompt.includes('reliability'), `prompt must carry the finding lens: ${prompt}`);
   });
 
   test('the refusal set is the closed set the service can raise', () => {

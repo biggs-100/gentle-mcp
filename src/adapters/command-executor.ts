@@ -2,20 +2,13 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 
-import { LensExecutionRefusedError, composeLensPrompt } from '../domain/review-execution.js';
+import { LensExecutionRefusedError, MAX_PROMPT_BYTES, composeLensPrompt } from '../domain/review-execution.js';
 
-export { composeLensPrompt };
+// The prompt budget lives in the domain beside the composers (ADR 0033); it
+// is re-exported here so existing adapter imports keep working.
+export { MAX_PROMPT_BYTES, composeLensPrompt };
 import type { FindingSeverity, ReviewLens } from '../domain/review.js';
 import type { ExecuteLens, ExecutedFinding, LensExecutionRequest, LensExecutionResult } from '../ports/review-executor.js';
-
-/**
- * The composed prompt budget: the lens instruction, the frozen manifest and
- * the patch must fit in 4 MiB of UTF-8 bytes. An over-budget prompt is
- * refused before the command is spawned - the evidence is never truncated,
- * so a lens that cannot see the whole candidate must fail loudly instead of
- * reviewing half of it.
- */
-export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
 
 /** Bound on the result an executor may print, so a runaway tool cannot fill memory. */
 export const MAX_RESULT_BYTES = 8 * 1024 * 1024;
