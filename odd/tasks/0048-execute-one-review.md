@@ -12,3 +12,4 @@ R1 · "Execute one review lens on the frozen candidate and admit or reject the c
 
 ## History
 L1 · "Execute one review lens on the frozen candidate and admit or reject the captured result"
+L2 · Reliability review approved with one causal WARNING standing: no stdio end-to-end test exercises GENTLE_MCP_LENS_EXECUTOR through src/index.ts into review_execute, so dropping that binding would ship green while every call refuses executor_unavailable; candidate for a later feature
