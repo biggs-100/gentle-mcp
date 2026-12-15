@@ -520,7 +520,7 @@ plugin at `plugins/claude-code/`, OpenCode plugin at
 
 **Claude Code marketplace.** The repo root carries
 `.claude-plugin/marketplace.json` publishing `./plugins/claude-code` as
-`gentle-mcp@1.1.0`:
+`gentle-mcp@1.2.0`:
 
 ```sh
 claude plugin marketplace add /path/to/gentle-mcp   # or this repo's git origin
@@ -538,8 +538,9 @@ in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
 (`bin`: `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`,
 `skills`, `README.md`, `LICENSE`).
 `npx -p gentle-mcp-server gentle-mcp setup claude --register-engram` (or `setup opencode`)
-registers both servers without a checkout. Future releases publish
-through GitHub Actions trusted publishing — see
+registers both servers without a checkout. v1.2.0 is tagged in git and
+its npm publication happens when the `v1.2.0` tag is pushed; releases
+publish through GitHub Actions trusted publishing — see
 [`docs/trusted-publishing.md`](docs/trusted-publishing.md).
 
 ## Done-when completeness matrix

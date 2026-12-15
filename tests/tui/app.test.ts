@@ -12,7 +12,7 @@ import { runTui } from '../../dist/tui/run.js';
  * instance plus a `waitFor` bound to its latest committed frame.
  */
 async function renderApp(props: Partial<Omit<TuiAppProps, 'version'>> = {}) {
-  const instance = render(createElement(TuiApp, { version: '1.1.0', onExit: () => {}, ...props }));
+  const instance = render(createElement(TuiApp, { version: '1.2.0', onExit: () => {}, ...props }));
   const lastFrame = () => instance.lastFrame() ?? '';
   // Ink parses input on its own stream events and commits frames asynchronously,
   // so poll the predicate instead of sleeping a fixed amount: fast when the frame
@@ -79,7 +79,7 @@ describe('TUI app shell', () => {
       assert.ok(frame.includes(label), `menu must render ${label}; frame:\n${frame}`);
     }
     assert.ok(frame.includes('gentle-mcp'), 'header must name the tool');
-    assert.ok(frame.includes('1.1.0'), 'header must show the installed version');
+    assert.ok(frame.includes('1.2.0'), 'header must show the installed version');
     for (const key of ['enter', 'q', 'esc']) {
       assert.ok(frame.toLowerCase().includes(key), `footer must list the ${key} key; frame:\n${frame}`);
     }
@@ -648,7 +648,7 @@ describe('runTui', () => {
     });
     assert.equal(code, 0);
     assert.equal(captured.type, TuiApp);
-    assert.equal(captured.props.version, '1.1.0');
+    assert.equal(captured.props.version, '1.2.0');
     assert.equal(typeof captured.props.onExit, 'function');
     assert.equal(captured.props.projectPath, '/work/project');
     assert.equal(captured.props.entrypoint, '/work/dist/index.js');

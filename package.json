@@ -1,6 +1,6 @@
 {
   "name": "gentle-mcp-server",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": false,
   "type": "module",
   "description": "MCP-first engineering environment for Claude Code and OpenCode: memory via registered Engram, evidence-gated workflow tasks, lite review, and skills served over MCP.",
