@@ -17,7 +17,13 @@ import {
   type ReviewModeStatus,
 } from '../domain/review-mode.js';
 import { reviewStatusFor, type ReviewStatusView } from '../domain/status.js';
-import { LensExecutionRefusedError, validateExecutedResult } from '../domain/review-execution.js';
+import { MAX_PROMPT_BYTES } from '../adapters/command-executor.js';
+import {
+  LensExecutionRefusedError,
+  composeLensPrompt,
+  validateExecutedResult,
+  type ValidatedExecutedFinding,
+} from '../domain/review-execution.js';
 import {
   assessRisk,
   correctionBudgetFor,
@@ -208,6 +214,19 @@ export interface CaptureFindingInput {
 }
 
 /**
+ * One relayed lens execution request (ADR 0032): the composed prompt the host
+ * agent runs with its own subagent mechanism, plus the revision it was
+ * composed against. Stateless by design: issuing it stores nothing, bumps no
+ * revision and records no evidence.
+ */
+export interface RelayLensRequest {
+  reviewId: string;
+  lens: ReviewLens;
+  expectedRevision: number;
+  prompt: string;
+}
+
+/**
  * Compare-and-swap guard (ADR 0025, required by ADR 0026): every mutation
  * must pass the revision it observed via review_status (the STATUS binding
  * revision, or the last summary revision). A missing or malformed
@@ -357,6 +376,77 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       clonePreference = 'off';
     }
     return resolveReviewMode({ global: globalPreference, clone: clonePreference });
+  }
+
+  /** A lens may only execute (in-process or relayed) while capturing and in the frozen plan. */
+  function assertExecutable(candidate: Review, lens: ReviewLens): void {
+    if (candidate.status !== 'capturing') {
+      throw new Error(`cannot execute a lens on a ${candidate.status} review`);
+    }
+    const plan = lensPlanFor(candidate);
+    if (!plan.includes(lens)) {
+      throw new LensExecutionRefusedError(
+        'lens_not_planned',
+        `lens "${lens}" is not in this review's selected lens plan (${plan.join(', ')})`,
+      );
+    }
+  }
+
+  /**
+   * The shared post-execution admission tail for the command and relay paths
+   * (ADR 0031/0032): validate the whole result, recapture and compare the
+   * candidate hash, then admit every finding inside the store lock with one
+   * clock and one save. Validation precedes any admission and the drift
+   * check precedes the lock, so a malformed result or a moved candidate
+   * stores nothing, whichever transport produced the result.
+   */
+  async function admitExecutedResult(input: {
+    projectRoot: string;
+    reviewId: string;
+    lens: ReviewLens;
+    expectedRevision: number;
+    before: Review;
+    result: unknown;
+  }): Promise<Review> {
+    const validated = validateExecutedResult(input.result, input.lens);
+    if (!validated.ok) {
+      throw new LensExecutionRefusedError(validated.code, validated.reason);
+    }
+    const { attestedBy, findings } = validated;
+    const capturedAfter = await captureDiff(input.projectRoot, input.before.baseRef);
+    if (capturedAfter.diffSha256 !== input.before.diffSha256) {
+      throw new LensExecutionRefusedError(
+        'candidate_moved',
+        'the candidate diff changed while the lens executed; its result is refused and nothing was stored',
+      );
+    }
+    return locked(store, input.projectRoot, () => {
+      const state = loadExisting(input.projectRoot, input.reviewId);
+      const review = findReview(state, input.reviewId);
+      assertRevision(review, input.expectedRevision);
+      assertExecutable(review, input.lens);
+      // One clock for every finding of this execution, and one save at the
+      // end: a finding that fails admission refuses the whole result.
+      const timestamp = now();
+      let updated = review;
+      for (const finding of findings) {
+        updated = captureFindingInDomain(
+          updated,
+          {
+            lens: finding.lens,
+            severity: finding.severity,
+            ...(finding.path !== undefined ? { path: finding.path } : {}),
+            ...(finding.line !== undefined ? { line: finding.line } : {}),
+            message: finding.message,
+            attestedBy,
+            recordedAt: timestamp,
+          },
+          timestamp,
+        );
+      }
+      if (findings.length > 0) store.save(input.projectRoot, replaceReview(state, updated));
+      return cloneReview(updated);
+    });
   }
 
   return {
@@ -717,21 +807,9 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       reviewId: string,
       input: { lens: ReviewLens; expectedRevision: number },
     ): Promise<Review> {
-      const assertExecutable = (candidate: Review): void => {
-        if (candidate.status !== 'capturing') {
-          throw new Error(`cannot execute a lens on a ${candidate.status} review`);
-        }
-        const plan = lensPlanFor(candidate);
-        if (!plan.includes(input.lens)) {
-          throw new LensExecutionRefusedError(
-            'lens_not_planned',
-            `lens "${input.lens}" is not in this review's selected lens plan (${plan.join(', ')})`,
-          );
-        }
-      };
       const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
       assertRevision(before, input.expectedRevision);
-      assertExecutable(before);
+      assertExecutable(before, input.lens);
       const capturedBefore = await captureDiff(projectRoot, before.baseRef);
       if (capturedBefore.diffSha256 !== before.diffSha256) {
         throw new LensExecutionRefusedError(
@@ -751,44 +829,83 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         patch: capturedBefore.patch,
         frozenFiles: before.frozenFiles ?? [],
       });
-      const validated = validateExecutedResult(executed, input.lens);
-      if (!validated.ok) {
-        throw new LensExecutionRefusedError(validated.code, validated.reason);
-      }
-      const { attestedBy, findings } = validated;
-      const capturedAfter = await captureDiff(projectRoot, before.baseRef);
-      if (capturedAfter.diffSha256 !== before.diffSha256) {
+      return admitExecutedResult({
+        projectRoot,
+        reviewId,
+        lens: input.lens,
+        expectedRevision: input.expectedRevision,
+        before,
+        result: executed,
+      });
+    },
+
+    /**
+     * Compose one relayed lens execution for the host agent (ADR 0032): the
+     * same pre-execution checks as `executeLens`, then the domain-composed
+     * prompt over the fresh capture. Stateless by design: nothing is stored,
+     * no revision is bumped and no evidence is recorded, so the caller runs
+     * the prompt with its own subagent mechanism and submits the JSON result
+     * through `relaySubmit`.
+     */
+    async relayRequest(
+      projectRoot: string,
+      reviewId: string,
+      input: { lens: ReviewLens; expectedRevision: number },
+    ): Promise<RelayLensRequest> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertRevision(before, input.expectedRevision);
+      assertExecutable(before, input.lens);
+      const captured = await captureDiff(projectRoot, before.baseRef);
+      if (captured.diffSha256 !== before.diffSha256) {
         throw new LensExecutionRefusedError(
           'candidate_moved',
-          'the candidate diff changed while the lens executed; its result is refused and nothing was stored',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
         );
       }
-      return locked(store, projectRoot, () => {
-        const state = loadExisting(projectRoot, reviewId);
-        const review = findReview(state, reviewId);
-        assertRevision(review, input.expectedRevision);
-        assertExecutable(review);
-        // One clock for every finding of this execution, and one save at the
-        // end: a finding that fails admission refuses the whole result.
-        const timestamp = now();
-        let updated = review;
-        for (const finding of findings) {
-          updated = captureFindingInDomain(
-            updated,
-            {
-              lens: finding.lens,
-              severity: finding.severity,
-              ...(finding.path !== undefined ? { path: finding.path } : {}),
-              ...(finding.line !== undefined ? { line: finding.line } : {}),
-              message: finding.message,
-              attestedBy,
-              recordedAt: timestamp,
-            },
-            timestamp,
-          );
-        }
-        if (findings.length > 0) store.save(projectRoot, replaceReview(state, updated));
-        return cloneReview(updated);
+      const prompt = composeLensPrompt({
+        reviewId: before.id,
+        lens: input.lens,
+        baseRef: before.baseRef,
+        diffSha256: before.diffSha256,
+        patch: captured.patch,
+        frozenFiles: before.frozenFiles ?? [],
+      });
+      const promptBytes = Buffer.byteLength(prompt, 'utf8');
+      if (promptBytes > MAX_PROMPT_BYTES) {
+        throw new LensExecutionRefusedError(
+          'context_budget_exceeded',
+          `composed lens prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
+            'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
+        );
+      }
+      return { reviewId: before.id, lens: input.lens, expectedRevision: revisionFor(before), prompt };
+    },
+
+    /**
+     * Admit one relayed lens result the host agent submits back (ADR 0032):
+     * the candidate result is built from the submitted identity and findings
+     * and runs through the same admission tail as `executeLens` - whole-result
+     * validation, candidate-hash re-check, then locked admission. A refused
+     * submit stores nothing.
+     */
+    async relaySubmit(
+      projectRoot: string,
+      reviewId: string,
+      input: {
+        lens: ReviewLens;
+        expectedRevision: number;
+        attestedBy: string;
+        findings: readonly ValidatedExecutedFinding[];
+      },
+    ): Promise<Review> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      return admitExecutedResult({
+        projectRoot,
+        reviewId,
+        lens: input.lens,
+        expectedRevision: input.expectedRevision,
+        before,
+        result: { attestedBy: input.attestedBy, findings: input.findings },
       });
     },
 

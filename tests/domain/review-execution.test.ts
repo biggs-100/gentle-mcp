@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import {
   EXECUTION_REFUSALS,
   LensExecutionRefusedError,
+  composeLensPrompt,
   validateExecutedResult,
 } from '../../src/domain/review-execution.ts';
 import { FINDING_SEVERITIES, REVIEW_LENSES } from '../../src/domain/review.ts';
@@ -134,6 +135,34 @@ describe('executed lens result validation', () => {
   test('a blank attestedBy is refused as malformed_result', () => {
     const reason = refusalOf(validateExecutedResult(result([], '   '), 'reliability'));
     assert.match(reason, /attestedBy/);
+  });
+
+  test('relay lens prompt composition carries the lens instruction, frozen manifest, patch and clean contract', () => {
+    const sha = 'a'.repeat(64);
+    const prompt = composeLensPrompt({
+      reviewId: 'review-exec-1',
+      lens: 'reliability',
+      baseRef: 'HEAD',
+      diffSha256: sha,
+      patch: 'diff --git a/app.ts b/app.ts\n+const x = 1;\n',
+      frozenFiles: [{ path: 'app.ts', sha256: sha, size: 12, lineCount: 3 }],
+    });
+    assert.ok(prompt.includes('You are executing one review lens: reliability.'), `prompt: ${prompt}`);
+    assert.ok(
+      prompt.includes('Error paths: what happens on failure, timeout, partial write, empty input?'),
+      `prompt must carry the reliability lens instruction: ${prompt}`,
+    );
+    assert.ok(
+      prompt.includes(`- app.ts sha256=${sha} size=12 lines=3`),
+      `prompt must carry the frozen manifest line: ${prompt}`,
+    );
+    assert.ok(prompt.includes('+const x = 1;'), `prompt must carry the patch text: ${prompt}`);
+    assert.ok(
+      prompt.includes(
+        'report exactly one suggestion finding whose message begins with "clean:" and states that this lens found nothing',
+      ),
+      `prompt must carry the clean: contract sentence: ${prompt}`,
+    );
   });
 
   test('the refusal set is the closed set the service can raise', () => {

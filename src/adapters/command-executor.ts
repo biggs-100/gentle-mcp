@@ -2,7 +2,9 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 
-import { LensExecutionRefusedError } from '../domain/review-execution.js';
+import { LensExecutionRefusedError, composeLensPrompt } from '../domain/review-execution.js';
+
+export { composeLensPrompt };
 import type { FindingSeverity, ReviewLens } from '../domain/review.js';
 import type { ExecuteLens, ExecutedFinding, LensExecutionRequest, LensExecutionResult } from '../ports/review-executor.js';
 
@@ -20,31 +22,6 @@ export const MAX_RESULT_BYTES = 8 * 1024 * 1024;
 
 /** Default wall clock for one lens execution. */
 export const DEFAULT_EXECUTOR_TIMEOUT_MS = 120_000;
-
-/**
- * One paragraph per lens, taken verbatim from `skills/review/references/lenses.md`
- * (the bullets of each lens joined into a paragraph). The executor receives
- * the paragraph of the lens it was asked for, so the checklist lives in the
- * skill file and only this copy travels with the prompt.
- */
-const LENS_INSTRUCTIONS: Record<ReviewLens, string> = {
-  risk:
-    'What can break if this ships as-is: data loss, security exposure, irreversible side effects, surprising cost. ' +
-    'Boundaries touched for the first time, new external inputs, new persisted state. ' +
-    'Anything that would be hard or impossible to undo after merge.',
-  readability:
-    'Can the next reader tell what changed and why without archaeology? ' +
-    "Names, structure and comments match the surrounding code's conventions. " +
-    'Dead code, commented-out blocks, or mystery flags left behind.',
-  reliability:
-    'Error paths: what happens on failure, timeout, partial write, empty input? ' +
-    'Concurrent or repeated runs: idempotent where it must be, loud where it must not silently succeed. ' +
-    'Tests actually cover the new behavior, including the failure edge.',
-  resilience:
-    'Degradation: when a dependency or input is unavailable, does the change fail safe, retry boundedly, or cascade? ' +
-    'Limits and caps on unbounded work (loops, retries, file sizes, memory). ' +
-    'Observability: would we notice, from logs or state, that this broke?',
-};
 
 /** The attested identity bound in review.ts: a finding's attestedBy is at most 200 characters. */
 const ATTESTED_BY_MAX_CHARS = 200;
@@ -67,41 +44,6 @@ function describeError(error: unknown): string {
     return typeof code === 'string' ? `${code}: ${error.message}` : error.message;
   }
   return String(error);
-}
-
-function manifestText(request: LensExecutionRequest): string {
-  if (request.frozenFiles.length === 0) return '(no frozen files)';
-  return request.frozenFiles
-    .map(
-      (file) =>
-        `- ${file.path} sha256=${file.sha256} size=${file.size} lines=${file.lineCount}` +
-        `${file.deleted === true ? ' (deleted)' : ''}${file.binary === true ? ' (binary)' : ''}`,
-    )
-    .join('\n');
-}
-
-/**
- * Compose the one prompt one lens receives: the lens instruction, the frozen
- * candidate (review id, base, diff hash, manifest) and the patch, followed by
- * the exact output contract. Deterministic for a given request, so the same
- * frozen candidate always composes the same bytes.
- */
-export function composeLensPrompt(request: LensExecutionRequest): string {
-  const instruction = LENS_INSTRUCTIONS[request.lens];
-  if (instruction === undefined) {
-    throw new Error(`unknown review lens: ${String(request.lens)}`);
-  }
-  return [
-    `You are executing one review lens: ${request.lens}.`,
-    instruction,
-    `Review this frozen candidate: review ${request.reviewId}, base ${request.baseRef.length > 0 ? request.baseRef : '(unborn HEAD)'}, diff ${request.diffSha256}.`,
-    `Frozen manifest:\n${manifestText(request)}`,
-    `Patch:\n${request.patch}`,
-    'Respond with one JSON object on stdout and nothing else:',
-    `{"findings":[{"lens":"${request.lens}","severity":"blocker|warning|suggestion","path":"relative/path","line":1,"message":"..."}]}`,
-    'Omit path and line when the finding is not tied to one file.',
-    'A lens that found nothing is never silence: report exactly one suggestion finding whose message begins with "clean:" and states that this lens found nothing, because the review seals on one finding per planned lens.',
-  ].join('\n\n');
 }
 
 function parseLensResult(stdout: string, command: string): LensExecutionResult {

@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_relay_request', 'review_relay_submit', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -2906,6 +2906,130 @@ describe('review lens execution over the built service', () => {
     );
     assert.equal(executed, 1, 'the second drift check runs after the executor');
     assert.equal(store.load(project).reviews[0].findings.length, 0, 'a late drift stores nothing');
+  });
+
+  test('relay request returns a prompt with the fixture patch and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview();
+    const before = store.load(project).reviews[0];
+    const request = await reviews.relayRequest(project, started.id, {
+      lens: 'reliability',
+      expectedRevision: started.revision,
+    });
+    assert.equal(request.reviewId, started.id);
+    assert.equal(request.lens, 'reliability');
+    assert.equal(request.expectedRevision, started.revision);
+    assert.ok(request.prompt.includes(PATCH), `relay prompt must carry the fixture patch: ${request.prompt}`);
+    assert.ok(request.prompt.includes('+const x = 1;'), `relay prompt must carry the patch text: ${request.prompt}`);
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings.length, 0, 'relay request stores no findings');
+    assert.equal(after.evidence.length, before.evidence.length, 'relay request records no evidence');
+    assert.equal(after.evidence.length, started.revision, 'relay request bumps no revision');
+  });
+
+  test('relay request on a moved candidate refuses candidate_moved and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview({ hashes: [SHA, MOVED] });
+    await assert.rejects(
+      () => reviews.relayRequest(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /candidate_moved/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
+  });
+
+  test('relay request on an unplanned lens refuses lens_not_planned', async () => {
+    const { project, reviews, started } = await startedReview();
+    await assert.rejects(
+      () => reviews.relayRequest(project, started.id, { lens: 'risk', expectedRevision: started.revision }),
+      /lens_not_planned/,
+    );
+  });
+
+  test('relay submit admits a valid submitted result with the host attestedBy and one clock, then seals approved', async () => {
+    const { project, reviews, started } = await startedReview();
+    await reviews.relayRequest(project, started.id, { lens: 'reliability', expectedRevision: started.revision });
+    const submitted = await reviews.relaySubmit(project, started.id, {
+      lens: 'reliability',
+      expectedRevision: started.revision,
+      attestedBy: 'host-agent',
+      findings: [
+        { lens: 'reliability', severity: 'warning', path: 'app.ts', line: 2, message: '  error path is covered  ' },
+      ],
+    });
+    assert.equal(submitted.findings.length, 1);
+    assert.equal(submitted.findings[0].message, 'error path is covered');
+    assert.equal(submitted.findings[0].attestedBy, 'host-agent', 'the submitted attestedBy is bound to the finding');
+    assert.equal(submitted.findings[0].recordedAt, NOW);
+    assert.equal(submitted.evidence.length, started.revision + 1);
+    const sealed = await reviews.seal(project, started.id, started.revision + 1);
+    assert.equal(sealed.verdict, 'approved');
+    assert.deepEqual(sealed.findings.map((finding: any) => finding.lens), ['reliability']);
+  });
+
+  test('relay submit with empty findings refuses malformed_result and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview();
+    await assert.rejects(
+      () =>
+        reviews.relaySubmit(project, started.id, {
+          lens: 'reliability',
+          expectedRevision: started.revision,
+          attestedBy: 'host-agent',
+          findings: [],
+        }),
+      /malformed_result/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
+  });
+
+  test('relay submit with a malformed tail refuses the whole result and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview();
+    await assert.rejects(
+      () =>
+        reviews.relaySubmit(project, started.id, {
+          lens: 'reliability',
+          expectedRevision: started.revision,
+          attestedBy: 'host-agent',
+          findings: [
+            { lens: 'reliability', severity: 'warning', message: 'valid first finding' },
+            { lens: 'reliability', severity: 'critical', message: 'unknown severity' },
+          ],
+        }),
+      /malformed_result/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0, 'a malformed tail admits no valid head');
+  });
+
+  test('relay submit after the candidate moved between request and submit refuses candidate_moved and stores nothing', async () => {
+    // Hash sequence: start SHA -> request SHA -> submit MOVED.
+    const { project, store, reviews, started } = await startedReview({ hashes: [SHA, SHA, MOVED] });
+    await reviews.relayRequest(project, started.id, { lens: 'reliability', expectedRevision: started.revision });
+    await assert.rejects(
+      () =>
+        reviews.relaySubmit(project, started.id, {
+          lens: 'reliability',
+          expectedRevision: started.revision,
+          attestedBy: 'host-agent',
+          findings: [{ lens: 'reliability', severity: 'warning', message: 'looks fine' }],
+        }),
+      /candidate_moved/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
+  });
+
+  test('relay submit with a stale revision refuses before admission and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview();
+    await assert.rejects(
+      () =>
+        reviews.relaySubmit(project, started.id, {
+          lens: 'reliability',
+          expectedRevision: 0,
+          attestedBy: 'host-agent',
+          findings: [{ lens: 'reliability', severity: 'warning', message: 'looks fine' }],
+        }),
+      /revision conflict/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
   });
 });
 

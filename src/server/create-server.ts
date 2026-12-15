@@ -331,6 +331,18 @@ const reviewSummarySchema = z.object({
   invalidateReason: z.string().optional(),
 });
 const reviewOutputSchema = z.union([z.object({ ok: z.literal(true), review: reviewSchema }), toolErrorSchema]);
+const reviewRelayRequestOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    request: z.object({
+      reviewId: z.string(),
+      lens: reviewLensSchema,
+      expectedRevision: z.number().int(),
+      prompt: z.string(),
+    }),
+  }),
+  toolErrorSchema,
+]);
 const reviewStartOutputSchema = z.union([
   z.object({ ok: z.literal(true), review: reviewSummarySchema }),
   z.object({ ok: z.literal(false), error: z.string(), consent: consentRequestSchema.optional() }),
@@ -907,6 +919,71 @@ export function createServer(
         return success({
           review: withRevision(
             await reviews.executeLens(resolve(projectPath ?? process.cwd()), reviewId, { lens, expectedRevision }),
+          ),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_relay_request',
+    {
+      description: 'Compose one relayed lens execution for the host agent: run the returned prompt with a host subagent, then submit its JSON result with review_relay_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for a lens in its frozen plan; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        lens: reviewLensSchema,
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewRelayRequestOutputSchema,
+    },
+    async ({ projectPath, reviewId, lens, expectedRevision }) => {
+      try {
+        return success({
+          request: await reviews.relayRequest(resolve(projectPath ?? process.cwd()), reviewId, { lens, expectedRevision }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_relay_submit',
+    {
+      description: 'Submit one relayed lens result the host agent produced from a review_relay_request prompt and admit it like review_execute: the whole result is validated first, the candidate hash is re-checked, and admission runs inside the lock with the submitted attestedBy. A malformed result is refused as malformed_result and a moved candidate as candidate_moved — either way nothing is stored. Only valid while the review is capturing and only for a lens in its frozen plan.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        lens: reviewLensSchema,
+        expectedRevision: expectedRevisionField,
+        attestedBy: z.string(),
+        findings: z.array(
+          z.object({
+            lens: reviewLensSchema,
+            severity: findingSeveritySchema,
+            path: z.string().optional(),
+            line: z.number().int().optional(),
+            message: z.string(),
+          }),
+        ),
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, lens, expectedRevision, attestedBy, findings }) => {
+      try {
+        return success({
+          review: withRevision(
+            await reviews.relaySubmit(resolve(projectPath ?? process.cwd()), reviewId, {
+              lens,
+              expectedRevision,
+              attestedBy,
+              findings,
+            }),
           ),
         });
       } catch (error) {
