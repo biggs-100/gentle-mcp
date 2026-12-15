@@ -9,7 +9,7 @@ R1 · "Record a SHA-256 ownership ledger for installed files and refuse to unins
 ## Done when
 
 ## Steps
-- [ ] T1 · Record a SHA-256 ownership ledger for installed files and refuse to uninstall user-modified bytes   R1 · S1
+- [x] T1 · Record a SHA-256 ownership ledger for installed files and refuse to uninstall user-modified bytes   R1 · S1 · tree:216d2962372390d7e290e3d5de041d100a5982c0
 
 ## History
 L1 · "Record a SHA-256 ownership ledger for installed files and refuse to uninstall user-modified bytes"
