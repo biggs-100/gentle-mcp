@@ -8,7 +8,7 @@ R1 · "Add a review status operation that derives the next transition and revisi
 ## Done when
 
 ## Steps
-- [ ] T1 · Add a review status operation that derives the next transition and revision   R1
+- [x] T1 · Add a review status operation that derives the next transition and revision   R1 · tree:04324151587fc51a365c65302c132ac287419d90
 
 ## History
 L1 · "Add a review status operation that derives the next transition and revision"
