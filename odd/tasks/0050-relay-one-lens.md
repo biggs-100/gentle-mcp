@@ -8,7 +8,7 @@ R1 · "Relay one lens execution to the host agent and admit its submitted result
 ## Done when
 
 ## Steps
-- [ ] T1 · Relay one lens execution to the host agent and admit its submitted result   R1
+- [x] T1 · Relay one lens execution to the host agent and admit its submitted result   R1 · tree:3f26e4f1d7278d0d736ed0f9b4cc25372f31d595
 
 ## History
 L1 · "Relay one lens execution to the host agent and admit its submitted result"
