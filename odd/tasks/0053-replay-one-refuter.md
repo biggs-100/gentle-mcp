@@ -9,7 +9,7 @@ R1 · "Replay one refuter command in a fresh probe tree and admit the refutation
 ## Done when
 
 ## Steps
-- [ ] T1 · Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim   R1 · S1
+- [x] T1 · Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim   R1 · S1 · tree:06f0949e11a8ac6166ea6fbac44989f5adceae7e
 
 ## History
 L1 · "Replay one refuter command in a fresh probe tree and admit the refutation only if exit and stdout match the claim"
