@@ -351,6 +351,7 @@ const reviewRelayRefuteRequestOutputSchema = z.union([
       findingIndex: z.number().int(),
       expectedRevision: z.number().int(),
       prompt: z.string(),
+      probeDir: z.string(),
     }),
   }),
   toolErrorSchema,
@@ -1007,7 +1008,7 @@ export function createServer(
   server.registerTool(
     'review_relay_refute_request',
     {
-      description: 'Compose the refutation prompt for one blocker finding for a host subagent, run the returned prompt with a host subagent (the refuter identity must differ from the capturer), then submit its result with review_relay_refute_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for an unrefuted blocker; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded. If the subagent upholds the blocker, simply do not submit.',
+      description: 'Compose the refutation prompt for one blocker finding for a host subagent, run the returned prompt with a host subagent (the refuter identity must differ from the capturer), then submit its result with review_relay_refute_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for an unrefuted blocker; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded. The frozen candidate is materialized into a hash-verified probe tree; the prompt names its absolute path. If the subagent upholds the blocker, simply do not submit.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,

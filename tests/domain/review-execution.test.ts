@@ -202,6 +202,32 @@ describe('executed lens result validation', () => {
     assert.ok(prompt.includes('reliability'), `prompt must carry the finding lens: ${prompt}`);
   });
 
+  test('refutation prompt with probeDir names the probe tree and instructs reproducing inside it', () => {
+    const sha = 'a'.repeat(64);
+    const probeDir = 'C:\\Users\\test\\AppData\\Local\\Temp\\gentle-mcp-probe-abc\\tree';
+    const prompt = composeRefutationPrompt({
+      reviewId: 'review-exec-1',
+      findingIndex: 0,
+      baseRef: 'HEAD',
+      diffSha256: sha,
+      patch: 'diff --git a/app.ts b/app.ts\n+const x = 1;\n',
+      frozenFiles: [{ path: 'app.ts', sha256: sha, size: 12, lineCount: 3 }],
+      finding: {
+        lens: 'reliability',
+        severity: 'blocker',
+        path: 'app.ts',
+        line: 2,
+        message: 'guarded upstream is not checked',
+        attestedBy: 'capturer-x',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+      },
+      probeDir,
+    });
+    assert.ok(prompt.includes(probeDir), `prompt must name the absolute probe tree: ${prompt}`);
+    assert.match(prompt, /reproduce/i, `prompt must instruct reproducing the blocker: ${prompt}`);
+    assert.ok(prompt.includes('path:line'), `prompt must instruct citing path:line from the probe tree: ${prompt}`);
+  });
+
   test('the refusal set is the closed set the service can raise', () => {
     assert.deepEqual([...EXECUTION_REFUSALS], [
       'executor_unavailable',

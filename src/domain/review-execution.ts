@@ -159,6 +159,12 @@ export interface RefutationPromptRequest {
   readonly patch: string;
   readonly frozenFiles: readonly FrozenFile[];
   readonly finding: Finding;
+  /**
+   * The absolute probe tree materialized from the frozen candidate (ADR
+   * 0034). When present, the prompt points the refuter at that tree; when
+   * absent, the composed prompt is byte-identical to the pre-probe form.
+   */
+  readonly probeDir?: string;
 }
 
 /**
@@ -180,18 +186,26 @@ export function composeRefutationPrompt(request: RefutationPromptRequest): strin
     `- message: ${finding.message}`,
     `- captured by (attestedBy): ${capturer}`,
   ];
-  return [
+  const sections = [
     `You are refuting one blocker finding (index ${request.findingIndex}) on a frozen review candidate. Decide whether this blocker holds against the frozen evidence.`,
     `Blocker finding:\n${findingLines.join('\n')}`,
     `Refuter independence: your identity as the refuter must not be the capturer. The "by" identity you submit must never be ${capturer} - the identity that captured this finding cannot refute it, and the server refuses self-refutation.`,
     `Review this frozen candidate: review ${request.reviewId}, base ${request.baseRef.length > 0 ? request.baseRef : '(unborn HEAD)'}, diff ${request.diffSha256}.`,
     `Frozen manifest:\n${manifestText(request.frozenFiles)}`,
     `Patch:\n${request.patch}`,
+    ...(request.probeDir !== undefined && request.probeDir.length > 0
+      ? [
+          `Probe tree: ${request.probeDir}\n` +
+            'The frozen candidate has been materialized into the probe tree above, byte-for-byte against the frozen manifest. ' +
+            'Reproduce the blocker by running commands inside that tree, and cite path:line from the probe tree when you refute it.',
+        ]
+      : []),
     'Respond with one JSON object on stdout and nothing else:',
     '{"by":"<refuter identity>","reason":"...","path":"optional relative frozen path","line":1}',
     'Omit path and line when your refutation does not cite one frozen file.',
     'Or respond with exactly {"upheld":true} if the blocker holds: an upheld blocker is not refuted, and no refutation is submitted for it.',
   ].join('\n\n');
+  return sections;
 }
 
 /** Message bound, matching the finding admission rule in review.ts. */

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -2740,7 +2740,7 @@ describe('review lens execution over the built service', () => {
   // sequences the diff fingerprint per capture: start consumes the first,
   // the pre-execution re-check the second, the post-execution one the third
   // (a shorter list repeats its last value).
-  async function startedReview(options: { hashes?: string[]; executeLens?: any } = {}) {
+  async function startedReview(options: { hashes?: string[]; executeLens?: any; materializeProbe?: any } = {}) {
     const { createReviewService } = (await import('../../dist/server/review.js')) as any;
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = tempProject();
@@ -2763,6 +2763,9 @@ describe('review lens execution over the built service', () => {
         };
       },
       ...(options.executeLens !== undefined ? { executeLens: options.executeLens } : {}),
+      materializeProbe:
+        options.materializeProbe ??
+        (async () => ({ probeDir: join(project, 'probe-fixture'), verifiedFiles: 1, dispose: async () => undefined })),
     });
     const started = await reviews.start(project, {
       lenses: ['reliability'],
@@ -3035,8 +3038,8 @@ describe('review lens execution over the built service', () => {
   // Relayed refutation (feature 0051): a blocker is captured by capturer-x,
   // the host refuter is handed a prompt, and its submission is admitted
   // through the same domain refutation the direct review_refute path uses.
-  async function startedReviewWithBlocker(options: { hashes?: string[]; severity?: string } = {}) {
-    const ctx = await startedReview({ hashes: options.hashes });
+  async function startedReviewWithBlocker(options: { hashes?: string[]; severity?: string; materializeProbe?: any } = {}) {
+    const ctx = await startedReview({ hashes: options.hashes, materializeProbe: options.materializeProbe });
     const captured = ctx.reviews.capture(ctx.project, ctx.started.id, {
       lens: 'reliability',
       severity: options.severity ?? 'blocker',
@@ -3065,6 +3068,154 @@ describe('review lens execution over the built service', () => {
     assert.equal(after.findings[0].refutedBy, undefined, 'relay refute request stores no refutation');
     assert.equal(after.evidence.length, before.evidence.length, 'relay refute request records no evidence');
     assert.equal(after.evidence.length, revision, 'relay refute request bumps no revision');
+  });
+
+  test('relay refute request returns the probeDir and points its prompt at the probe tree, storing nothing', async () => {
+    const requests: any[] = [];
+    const probeDir = join(tmpdir(), 'gentle-mcp-probe-service-fixture', 'tree');
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: async (request: any) => {
+        requests.push(request);
+        return { probeDir, verifiedFiles: 1, dispose: async () => undefined };
+      },
+    });
+    const before = store.load(project).reviews[0];
+    const request = await reviews.relayRefuteRequest(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+    });
+    assert.equal(requests.length, 1, 'the materializer runs once for the relay refute request');
+    assert.equal(requests[0].projectRoot, project);
+    assert.equal(requests[0].baseRef, 'HEAD');
+    assert.equal(requests[0].patch, PATCH);
+    assert.deepEqual(requests[0].frozenFiles, [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }]);
+    assert.equal(request.probeDir, probeDir);
+    assert.ok(request.prompt.includes(probeDir), `prompt must name the probe tree: ${request.prompt}`);
+    assert.match(request.prompt, /reproduce/i, `prompt must instruct reproducing inside the probe tree: ${request.prompt}`);
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings[0].refutedBy, undefined, 'relay refute request stores no refutation');
+    assert.equal(after.evidence.length, before.evidence.length, 'relay refute request records no evidence');
+  });
+
+  test('relay refute request whose final prompt exceeds the budget disposes the probe tree and stores nothing', async () => {
+    const { MAX_PROMPT_BYTES, composeRefutationPrompt } = (await import('../../dist/domain/review-execution.js')) as any;
+    let disposeCalls = 0;
+    // Calibrate from the real budget constant and the real composer: the
+    // draft prompt (no probe section) fits, the final prompt with a long
+    // probeDir does not, so the refusal can only happen after materialization.
+    // The blocker the harness captures, in the fields the composer reads.
+    const finding = {
+      lens: 'reliability',
+      severity: 'blocker',
+      path: 'app.ts',
+      line: 2,
+      message: 'guarded upstream is not checked',
+      attestedBy: 'capturer-x',
+    };
+    const base = {
+      reviewId: 'review-exec-1',
+      findingIndex: 0,
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      patch: PATCH,
+      frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+      finding,
+    };
+    const draftBytes = Buffer.byteLength(composeRefutationPrompt(base), 'utf8');
+    const oneCharBytes = Buffer.byteLength(composeRefutationPrompt({ ...base, probeDir: 'x' }), 'utf8');
+    const overhead = oneCharBytes - draftBytes - 1;
+    assert.ok(draftBytes <= MAX_PROMPT_BYTES, `draft prompt must fit the budget (${draftBytes} <= ${MAX_PROMPT_BYTES})`);
+    const longProbeDir = 'p'.repeat(MAX_PROMPT_BYTES - draftBytes - overhead + 65);
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: async () => ({
+        probeDir: longProbeDir,
+        verifiedFiles: 1,
+        dispose: async () => {
+          disposeCalls += 1;
+        },
+      }),
+    });
+    const before = store.load(project).reviews[0];
+    await assert.rejects(
+      () => reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision }),
+      (error: any) => {
+        assert.equal(error.code, 'context_budget_exceeded');
+        return true;
+      },
+    );
+    assert.equal(disposeCalls, 1, 'a final-budget refusal disposes the materialized probe tree exactly once');
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings[0].refutedBy, undefined, 'a budget refusal stores no refutation');
+    assert.equal(after.evidence.length, before.evidence.length, 'a budget refusal records no evidence');
+  });
+
+  test('relay refute request on a legacy review without a stored manifest materializes from the hash-matched capture', async () => {
+    const requests: any[] = [];
+    const probeDir = join(tmpdir(), 'gentle-mcp-probe-legacy-fixture', 'tree');
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: async (request: any) => {
+        requests.push(request);
+        return { probeDir, verifiedFiles: 1, dispose: async () => undefined };
+      },
+    });
+    // Legacy shape: the stored review predates frozen manifests, so its
+    // stored frozenFiles is undefined; the recapture (hash-matched above)
+    // is the only manifest source that names the frozen bytes.
+    const state = store.load(project);
+    state.reviews[0].frozenFiles = undefined;
+    store.save(project, state);
+    assert.deepEqual(store.load(project).reviews[0].frozenFiles ?? [], [], 'fixture must be legacy-shaped (no stored manifest entries)');
+    const request = await reviews.relayRefuteRequest(project, started.id, {
+      findingIndex: 0,
+      expectedRevision: revision,
+    });
+    assert.equal(requests.length, 1, 'the materializer runs once for the relay refute request');
+    assert.deepEqual(
+      requests[0].frozenFiles,
+      [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+      'the materializer receives the captured manifest, not the absent stored one',
+    );
+    assert.equal(request.probeDir, probeDir);
+    assert.ok(request.prompt.includes(`app.ts sha256=${SHA}`), `prompt manifest must come from the capture: ${request.prompt}`);
+    assert.ok(!request.prompt.includes('(no frozen files)'), 'prompt manifest must be non-empty for a legacy review');
+  });
+
+  test('relay refute request with a refusing probe materializer propagates probe_materialization_failed and stores nothing', async () => {
+    const { ProbeTreeRefusedError } = (await import('../../dist/domain/probe-tree.js')) as any;
+    const { project, store, reviews, started, revision } = await startedReviewWithBlocker({
+      materializeProbe: async () => {
+        throw new ProbeTreeRefusedError('probe_materialization_failed', 'the frozen candidate could not be materialized');
+      },
+    });
+    const before = store.load(project).reviews[0];
+    await assert.rejects(
+      () => reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision }),
+      (error: any) => {
+        assert.equal(error.code, 'probe_materialization_failed');
+        assert.match(error.message, /^probe_materialization_failed: /);
+        return true;
+      },
+    );
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings[0].refutedBy, undefined, 'a refused materialization stores no refutation');
+    assert.equal(after.evidence.length, before.evidence.length, 'a refused materialization records no evidence');
+  });
+
+  test('relay refute request on a moved candidate refuses before the probe materializer runs', async () => {
+    let materialized = 0;
+    const { store, reviews, project, started, revision } = await startedReviewWithBlocker({
+      hashes: [SHA, MOVED],
+      materializeProbe: async () => {
+        materialized += 1;
+        return { probeDir: join(tmpdir(), 'gentle-mcp-probe-moved-fixture'), verifiedFiles: 1, dispose: async () => undefined };
+      },
+    });
+    await assert.rejects(
+      () => reviews.relayRefuteRequest(project, started.id, { findingIndex: 0, expectedRevision: revision }),
+      /candidate_moved/,
+    );
+    assert.equal(materialized, 0, 'the candidate-moved check precedes materialization');
+    assert.equal(store.load(project).reviews[0].evidence.length, revision);
   });
 
   test('relay refute submit by an independent refuter admits with a citation and seals approved', async () => {
@@ -3179,6 +3330,298 @@ describe('review lens execution over the built service', () => {
     );
     assert.equal(store.load(project).reviews[0].findings[0].refutedBy, undefined);
     assert.equal(store.load(project).reviews[0].evidence.length, revision);
+  });
+});
+
+describe('probe tree materializer adapter', () => {
+  function sha256OfFile(path: string): string {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  }
+
+  async function probeFixture(): Promise<{ project: string; captured: any }> {
+    const project = tempProject();
+    await git(project, 'init', '-q');
+    await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(project, 'config', 'user.name', 'gentle-mcp test');
+    await git(project, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(project, 'keep.ts'), 'export const keep = 1;\n');
+    writeFileSync(join(project, 'b.ts'), 'export const b = 1;\n');
+    await git(project, 'add', '.');
+    await git(project, 'commit', '-q', '-m', 'initial');
+    writeFileSync(join(project, 'a.ts'), 'export const a = 2;\n');
+    writeFileSync(join(project, 'new.ts'), 'export const n = 1;\n');
+    await git(project, 'rm', '-q', 'b.ts');
+    const { captureDiff } = (await import('../../dist/adapters/git-diff.js')) as any;
+    const captured = await captureDiff(project, 'HEAD');
+    return { project, captured };
+  }
+
+  test('probe materializer adapter reproduces modified, untracked and deleted files over the base tree', async () => {
+    const { project, captured } = await probeFixture();
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const materialize = createProbeMaterializer();
+    const result = await materialize({
+      projectRoot: project,
+      baseRef: captured.baseRef,
+      patch: captured.patch,
+      frozenFiles: captured.frozenFiles,
+    });
+    try {
+      const byPath = new Map(captured.frozenFiles.map((file: any) => [file.path, file]));
+      assert.equal(sha256OfFile(join(result.probeDir, 'a.ts')), byPath.get('a.ts').sha256);
+      assert.equal(sha256OfFile(join(result.probeDir, 'new.ts')), byPath.get('new.ts').sha256);
+      assert.equal(existsSync(join(result.probeDir, 'b.ts')), false, 'deleted frozen file must be absent');
+      assert.equal(readFileSync(join(result.probeDir, 'keep.ts'), 'utf8'), 'export const keep = 1;\n');
+      assert.equal(result.verifiedFiles, captured.frozenFiles.filter((file: any) => !file.deleted).length);
+    } finally {
+      rmSync(result.probeDir, { recursive: true, force: true });
+      rmSync(join(dirname(result.probeDir)), { recursive: true, force: true });
+    }
+  });
+
+  test('probe materializer tampered manifest refuses probe_materialization_failed and removes the probe root', async () => {
+    const { project, captured } = await probeFixture();
+    const tampered = captured.frozenFiles.map((file: any) =>
+      file.path === 'new.ts' ? { ...file, sha256: '0'.repeat(64) } : file,
+    );
+    const probeRoots = () => new Set(readdirSync(tmpdir()).filter((name: string) => name.startsWith('gentle-mcp-probe-')));
+    const before = probeRoots();
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const materialize = createProbeMaterializer();
+    await assert.rejects(
+      () =>
+        materialize({
+          projectRoot: project,
+          baseRef: captured.baseRef,
+          patch: captured.patch,
+          frozenFiles: tampered,
+        }),
+      /probe_materialization_failed/,
+    );
+    const leaked = [...probeRoots()].filter((name) => !before.has(name));
+    assert.deepEqual(leaked, [], 'a refused materialization removes the whole probe root');
+  });
+
+  function canCreateSymlink(t: any, project: string): boolean {
+    try {
+      symlinkSync(join(project, 'target.txt'), join(project, '.symlink-capability'));
+      rmSync(join(project, '.symlink-capability'), { force: true });
+      return true;
+    } catch {
+      t.skip(
+        'creating a symlink requires elevated privilege on this host (Windows without Developer Mode/admin rights; '
+          + 'with core.symlinks=false git checks a committed symlink out as a plain text file, so no materializer '
+          + 'input can plant a real link in the probe tree)',
+      );
+      return false;
+    }
+  }
+
+  async function initProbeRepo(project: string): Promise<void> {
+    await git(project, 'init', '-q');
+    await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(project, 'config', 'user.name', 'gentle-mcp test');
+    await git(project, 'config', 'commit.gpgsign', 'false');
+    await git(project, 'config', 'core.symlinks', 'true');
+  }
+
+  // Commit path -> targetText as a git symlink (mode 120000) without the
+  // worktree file itself being a link: the blob content is the target name.
+  async function commitSymlink(project: string, path: string, targetText: string): Promise<void> {
+    const blobFile = join(project, '.symlink-blob');
+    writeFileSync(blobFile, targetText);
+    const { stdout } = await execFileAsync('git', ['hash-object', '-w', blobFile], { cwd: project, encoding: 'utf8' });
+    rmSync(blobFile, { force: true });
+    await git(project, 'update-index', '--add', '--cacheinfo', `120000,${stdout.trim()},${path}`);
+  }
+
+  test('probe materializer refuses a manifest entry whose probe path is a symlink, even when its target bytes match', async (t) => {
+    const project = tempProject();
+    await initProbeRepo(project);
+    const targetContent = 'export const t = 1;\n';
+    writeFileSync(join(project, 'target.txt'), targetContent);
+    if (!canCreateSymlink(t, project)) return;
+    await git(project, 'add', 'target.txt');
+    await commitSymlink(project, 'link.ts', 'target.txt');
+    await git(project, 'commit', '-q', '-m', 'initial');
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const materialize = createProbeMaterializer();
+    const targetSha = createHash('sha256').update(targetContent).digest('hex');
+    await assert.rejects(
+      () =>
+        materialize({
+          projectRoot: project,
+          baseRef: 'HEAD',
+          patch: '',
+          // The entry hashes the bytes read *through* the link: a reader
+          // that follows the symlink sees a perfect match and keeps it.
+          frozenFiles: [{ path: 'link.ts', sha256: targetSha, size: Buffer.byteLength(targetContent), lineCount: 1 }],
+        }),
+      /probe_symlink_refused/,
+    );
+  });
+
+  test('probe materializer refuses a manifest entry under a symlinked parent directory in the probe tree', async (t) => {
+    const project = tempProject();
+    await initProbeRepo(project);
+    const content = 'export const f = 1;\n';
+    mkdirSync(join(project, 'realdir'));
+    writeFileSync(join(project, 'realdir', 'file.ts'), content);
+    writeFileSync(join(project, 'target.txt'), '');
+    if (!canCreateSymlink(t, project)) return;
+    await git(project, 'add', 'realdir/file.ts');
+    await commitSymlink(project, 'dirlink', 'realdir');
+    await git(project, 'commit', '-q', '-m', 'initial');
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const materialize = createProbeMaterializer();
+    const sha = createHash('sha256').update(content).digest('hex');
+    await assert.rejects(
+      () =>
+        materialize({
+          projectRoot: project,
+          baseRef: 'HEAD',
+          patch: '',
+          frozenFiles: [{ path: 'dirlink/file.ts', sha256: sha, size: Buffer.byteLength(content), lineCount: 1 }],
+        }),
+      /probe_symlink_refused/,
+    );
+  });
+
+  test('probe materializer with an unborn baseRef verifies overlay-only entries', async () => {
+    const project = tempProject();
+    await git(project, 'init', '-q');
+    await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(project, 'config', 'user.name', 'gentle-mcp test');
+    await git(project, 'config', 'commit.gpgsign', 'false');
+    writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n');
+    const { captureDiff } = (await import('../../dist/adapters/git-diff.js')) as any;
+    const captured = await captureDiff(project, '');
+    assert.equal(captured.baseRef, '', 'fixture must capture against the unborn-HEAD label');
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const result = await createProbeMaterializer()({
+      projectRoot: project,
+      baseRef: '',
+      patch: captured.patch,
+      frozenFiles: captured.frozenFiles,
+    });
+    try {
+      const entry = captured.frozenFiles.find((file: any) => file.path === 'a.ts');
+      assert.ok(entry, 'unborn capture must manifest the untracked file');
+      assert.equal(sha256OfFile(join(result.probeDir, 'a.ts')), entry.sha256);
+      assert.equal(result.verifiedFiles, captured.frozenFiles.filter((file: any) => !file.deleted).length);
+    } finally {
+      await result.dispose?.();
+      rmSync(dirname(result.probeDir), { recursive: true, force: true });
+    }
+  });
+
+  test('probe materializer replays a binary file change byte-for-byte', async () => {
+    const project = tempProject();
+    await git(project, 'init', '-q');
+    await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(project, 'config', 'user.name', 'gentle-mcp test');
+    await git(project, 'config', 'commit.gpgsign', 'false');
+    const beforeBytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    const afterBytes = Buffer.concat([Buffer.from(Array.from({ length: 256 }, (_, i) => 255 - i)), Buffer.from([0, 0, 10, 13])]);
+    writeFileSync(join(project, 'bin.dat'), beforeBytes);
+    await git(project, 'add', '.');
+    await git(project, 'commit', '-q', '-m', 'initial');
+    writeFileSync(join(project, 'bin.dat'), afterBytes);
+    const { captureDiff } = (await import('../../dist/adapters/git-diff.js')) as any;
+    const captured = await captureDiff(project, 'HEAD');
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const result = await createProbeMaterializer()({
+      projectRoot: project,
+      baseRef: captured.baseRef,
+      patch: captured.patch,
+      frozenFiles: captured.frozenFiles,
+    });
+    try {
+      const entry = captured.frozenFiles.find((file: any) => file.path === 'bin.dat');
+      assert.ok(entry?.binary, 'capture must flag the binary entry');
+      assert.deepEqual(readFileSync(join(result.probeDir, 'bin.dat')), afterBytes);
+      assert.equal(sha256OfFile(join(result.probeDir, 'bin.dat')), entry.sha256);
+    } finally {
+      await result.dispose?.();
+      rmSync(dirname(result.probeDir), { recursive: true, force: true });
+    }
+  });
+
+  test('probe materializer refuses a path-escaping manifest entry and writes nothing outside the probe root', async () => {
+    const { project, captured } = await probeFixture();
+    const evil = { path: '../evil.ts', sha256: '0'.repeat(64), size: 1, lineCount: 1 };
+    const probeRoots = () => new Set(readdirSync(tmpdir()).filter((name: string) => name.startsWith('gentle-mcp-probe-')));
+    const before = probeRoots();
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    await assert.rejects(
+      () =>
+        createProbeMaterializer()({
+          projectRoot: project,
+          baseRef: captured.baseRef,
+          patch: captured.patch,
+          frozenFiles: [evil, ...captured.frozenFiles],
+        }),
+      /probe_materialization_failed/,
+    );
+    assert.equal(existsSync(join(project, 'evil.ts')), false, 'nothing may be written inside the project');
+    assert.equal(existsSync(join(dirname(project), 'evil.ts')), false, 'nothing may escape beside the project');
+    assert.equal(existsSync(join(tmpdir(), 'evil.ts')), false, 'nothing may escape into the temp root');
+    const leaked = [...probeRoots()].filter((name) => !before.has(name));
+    assert.deepEqual(leaked, [], 'a refused materialization removes the whole probe root');
+  });
+
+  test('probe materializer refuses an entry over the size cap before reading the worktree file', async () => {
+    const { project, captured } = await probeFixture();
+    const oversized = captured.frozenFiles.map((file: any) =>
+      file.path === 'a.ts' ? { ...file, size: 16 * 1024 * 1024 + 1 } : file,
+    );
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    await assert.rejects(
+      () =>
+        createProbeMaterializer()({
+          projectRoot: project,
+          baseRef: captured.baseRef,
+          patch: captured.patch,
+          frozenFiles: oversized,
+        }),
+      /probe_materialization_failed: frozen entry exceeds the 16 MiB probe cap/,
+    );
+  });
+
+  test('probe materializer returns the probeDir under the pkg prefix for a subdirectory project', async () => {
+    const project = tempProject();
+    await git(project, 'init', '-q');
+    await git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    await git(project, 'config', 'user.name', 'gentle-mcp test');
+    await git(project, 'config', 'commit.gpgsign', 'false');
+    const pkg = join(project, 'pkg');
+    mkdirSync(pkg);
+    writeFileSync(join(pkg, 'code.ts'), 'export const c = 1;\n');
+    writeFileSync(join(pkg, 'keep.ts'), 'export const keep = 1;\n');
+    await git(project, 'add', '.');
+    await git(project, 'commit', '-q', '-m', 'initial');
+    writeFileSync(join(pkg, 'code.ts'), 'export const c = 2;\n');
+    writeFileSync(join(pkg, 'new.ts'), 'export const n = 1;\n');
+    const { captureDiff } = (await import('../../dist/adapters/git-diff.js')) as any;
+    const captured = await captureDiff(pkg, 'HEAD');
+    const { createProbeMaterializer } = (await import('../../dist/adapters/probe-tree.js')) as any;
+    const result = await createProbeMaterializer()({
+      projectRoot: pkg,
+      baseRef: captured.baseRef,
+      patch: captured.patch,
+      frozenFiles: captured.frozenFiles,
+    });
+    try {
+      assert.equal(result.probeDir.split(/[\\/]/).at(-1), 'pkg', 'probeDir must sit under the pkg prefix');
+      const byPath = new Map(captured.frozenFiles.map((file: any) => [file.path, file]));
+      assert.equal(sha256OfFile(join(result.probeDir, 'code.ts')), byPath.get('code.ts').sha256);
+      assert.equal(sha256OfFile(join(result.probeDir, 'new.ts')), byPath.get('new.ts').sha256);
+      assert.equal(readFileSync(join(result.probeDir, 'keep.ts'), 'utf8'), 'export const keep = 1;\n');
+    } finally {
+      await result.dispose?.();
+      rmSync(dirname(dirname(result.probeDir)), { recursive: true, force: true });
+    }
   });
 });
 

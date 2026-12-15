@@ -8,6 +8,7 @@ import {
   type DiffCapture,
 } from '../adapters/git-diff.js';
 import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
+import { createProbeMaterializer } from '../adapters/probe-tree.js';
 import { initialState, withReviewMode, withReviews, type ProjectState } from '../domain/project-state.js';
 import { checkConsent, ConsentRequiredError } from '../domain/consent.js';
 import {
@@ -73,6 +74,7 @@ import {
   type ReviewLens,
   type ReviewStatus,
 } from '../domain/review.js';
+import type { MaterializeProbe } from '../ports/probe-tree.js';
 import type { ReviewModeStore } from '../ports/review-mode-store.js';
 import type { ExecuteLens } from '../ports/review-executor.js';
 import type { StateStore } from '../ports/state-store.js';
@@ -90,6 +92,13 @@ export interface ReviewServiceDeps {
    * executor.
    */
   executeLens?: ExecuteLens;
+  /**
+   * The probe-tree materializer port (ADR 0034). Defaults to the temp-tree
+   * adapter: a relayed refutation materializes the frozen candidate and
+   * points its prompt at the probe tree, while lens execution does not
+   * materialize in v1.
+   */
+  materializeProbe?: MaterializeProbe;
   /** Global review-mode store; defaults to the JSON store under the user's home. */
   globalModeStore?: ReviewModeStore;
 }
@@ -238,6 +247,7 @@ export interface RelayRefuteRequest {
   findingIndex: number;
   expectedRevision: number;
   prompt: string;
+  probeDir: string;
 }
 
 /**
@@ -347,6 +357,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   const newId = deps.newId ?? (() => randomUUID());
   const now = deps.now ?? (() => new Date().toISOString());
   const captureDiff = deps.captureDiff ?? captureDiffAdapter;
+  const materializeProbe = deps.materializeProbe ?? createProbeMaterializer();
   const globalModeStore = deps.globalModeStore ?? new JsonReviewModeStore();
 
   function findReview(state: ProjectState, reviewId: string): Review {
@@ -959,8 +970,10 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      * already refuted) so a prompt is never composed for nonsense, a recapture
      * whose `diffSha256` must still match the frozen candidate
      * (`candidate_moved`), then the domain-composed prompt over the fresh
-     * capture, budget-checked like the lens relay. Stateless by design:
-     * nothing is stored, no revision is bumped and no evidence is recorded.
+     * capture, budget-checked like the lens relay. The frozen candidate is
+     * materialized into a probe tree (ADR 0034) and the prompt points at it;
+     * a materializer refusal propagates typed. Stateless by design: nothing
+     * is stored, no revision is bumped and no evidence is recorded.
      */
     async relayRefuteRequest(
       projectRoot: string,
@@ -994,28 +1007,63 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           'the candidate diff changed since this review was started; start a new review for the moved candidate',
         );
       }
-      const prompt = composeRefutationPrompt({
+      const assertWithinBudget = (candidate: string): void => {
+        const promptBytes = Buffer.byteLength(candidate, 'utf8');
+        if (promptBytes > MAX_PROMPT_BYTES) {
+          throw new LensExecutionRefusedError(
+            'context_budget_exceeded',
+            `composed refutation prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
+              'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
+          );
+        }
+      };
+      // Legacy reviews stored before frozen manifests existed carry no
+      // manifest of their own; the hash-matched fresh capture is the only
+      // manifest naming the frozen bytes, so both the materializer and the
+      // prompt take theirs from it. For reviews that stored a manifest the
+      // two are identical (the diff hash just compared), so nothing changes.
+      const capturedFrozenFiles = captured.frozenFiles ?? [];
+      const promptRequest = {
         reviewId: before.id,
         findingIndex: input.findingIndex,
         baseRef: before.baseRef,
         diffSha256: before.diffSha256,
         patch: captured.patch,
-        frozenFiles: before.frozenFiles ?? [],
+        frozenFiles: capturedFrozenFiles,
         finding,
+      };
+      // Budget first, so an over-budget candidate refuses before any probe
+      // tree is materialized; the final prompt is budget-checked again
+      // because the probe section is part of the bytes the host receives.
+      assertWithinBudget(composeRefutationPrompt(promptRequest));
+      const materialized = await materializeProbe({
+        projectRoot,
+        baseRef: before.baseRef,
+        patch: captured.patch,
+        frozenFiles: capturedFrozenFiles,
       });
-      const promptBytes = Buffer.byteLength(prompt, 'utf8');
-      if (promptBytes > MAX_PROMPT_BYTES) {
-        throw new LensExecutionRefusedError(
-          'context_budget_exceeded',
-          `composed refutation prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
-            'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
-        );
+      let prompt: string;
+      try {
+        prompt = composeRefutationPrompt({ ...promptRequest, probeDir: materialized.probeDir });
+        assertWithinBudget(prompt);
+      } catch (error) {
+        // The tree is already materialized and no prompt will point at it:
+        // dispose it (swallowing disposal failures) instead of stranding
+        // it in os.tmpdir(). A successful request never disposes; the host
+        // refuter uses the tree under ordinary OS-temp lifetime.
+        try {
+          await materialized.dispose();
+        } catch {
+          // Disposal failure never replaces the refusal being propagated.
+        }
+        throw error;
       }
       return {
         reviewId: before.id,
         findingIndex: input.findingIndex,
         expectedRevision: revisionFor(before),
         prompt,
+        probeDir: materialized.probeDir,
       };
     },
 
