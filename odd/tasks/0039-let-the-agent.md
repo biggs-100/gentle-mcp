@@ -8,7 +8,7 @@ R1 · "Let the agent escalate a review to high risk by citing an item and freeze
 ## Done when
 
 ## Steps
-- [ ] T1 · Let the agent escalate a review to high risk by citing an item and freeze it   R1
+- [x] T1 · Let the agent escalate a review to high risk by citing an item and freeze it   R1 · tree:1e992eff98772671d572b9ccfb26a768d8c13d5d
 
 ## History
 L1 · "Let the agent escalate a review to high risk by citing an item and freeze it"
