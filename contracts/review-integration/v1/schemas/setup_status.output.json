@@ -59,6 +59,34 @@
         }
       },
       "type": "object"
+    },
+    "update": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "enum": [
+            "latest",
+            "beta"
+          ],
+          "type": "string"
+        },
+        "checkedAt": {
+          "type": "string"
+        },
+        "latestVersion": {
+          "type": "string"
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "latestVersion",
+        "checkedAt",
+        "stale"
+      ],
+      "type": "object"
     }
   },
   "required": [

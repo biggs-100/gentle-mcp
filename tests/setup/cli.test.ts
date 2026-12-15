@@ -12,6 +12,9 @@ import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
 import { deleteBackup, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
+import { JsonUpdateCheckStore } from '../../dist/adapters/json-update-check-store.js';
+import { createRegistryVersionFetcher } from '../../dist/adapters/update-check.js';
+import { createUpdateService } from '../../dist/server/update.js';
 import { captureDiff } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState, withReviews, withTasks } from '../../src/domain/project-state.ts';
 import { REVIEW_LENSES, acknowledgeReview, captureFinding, createReview, sealReview } from '../../src/domain/review.ts';
@@ -38,9 +41,12 @@ function runCli(args: string[], env?: Record<string, string>) {
 }
 
 /** Async runCli for tests whose fake server lives in this process (spawnSync would block its event loop). */
-function runCliAsync(args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+function runCliAsync(args: string[], env?: Record<string, string>): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [CLI, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [CLI, ...args], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+    });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
@@ -2704,5 +2710,475 @@ describe('managed setup backups: retention and restore', () => {
     const protectedRun = runCli(['backup', 'restore', '--host', 'claude', '--project', project, '--config', config, '--id', backupId, '--dry-run']);
     assert.equal(protectedRun.status, 0, protectedRun.stderr);
     assert.doesNotMatch(protectedRun.stdout, /ledger protection unavailable/i, 'the owning project must not trigger the warning');
+  });
+});
+
+describe('npm registry update fetcher', () => {
+  const fakeFetch = (status: number, body: unknown) =>
+    (async () => ({ status, json: async () => body })) as any;
+
+  test('fetcher reads the requested dist-tag from the registry document', async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      seen.push(url);
+      return { status: 200, json: async () => ({ 'dist-tags': { latest: '1.3.0', beta: '1.4.0-beta.1' } }) };
+    }) as any;
+    const fetchDistTag = createRegistryVersionFetcher({ fetchImpl, registryBaseUrl: 'https://registry.example.test/' });
+    assert.equal(await fetchDistTag('latest'), '1.3.0');
+    assert.equal(await fetchDistTag('beta'), '1.4.0-beta.1');
+    assert.match(seen[0], /^https:\/\/registry\.example\.test\/gentle-mcp-server$/);
+  });
+
+  test('fetcher names a missing dist-tag, an invalid version, and a non-200 status', async () => {
+    const missingTag = createRegistryVersionFetcher({ fetchImpl: fakeFetch(200, { 'dist-tags': { latest: '1.3.0' } }) });
+    await assert.rejects(() => missingTag('beta'), /beta/);
+    const invalid = createRegistryVersionFetcher({ fetchImpl: fakeFetch(200, { 'dist-tags': { latest: 'banana' } }) });
+    await assert.rejects(() => invalid('latest'), /banana/);
+    const http500 = createRegistryVersionFetcher({ fetchImpl: fakeFetch(500, {}) });
+    await assert.rejects(() => http500('latest'), /500/);
+  });
+
+  test('fetcher refuses a non-https registry URL except loopback http, and an unparseable one', async () => {
+    assert.throws(
+      () => createRegistryVersionFetcher({ registryBaseUrl: 'http://evil.example' }),
+      (error: Error) => {
+        assert.match(error.message, /http:\/\/evil\.example/);
+        assert.match(error.message, /https:/);
+        return true;
+      },
+    );
+    assert.throws(() => createRegistryVersionFetcher({ registryBaseUrl: 'not a url' }), /not a url/);
+    // Loopback http stays allowed so local registry stubs keep working.
+    const seen: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      seen.push(url);
+      return { status: 200, json: async () => ({ 'dist-tags': { latest: '1.3.0' } }) };
+    }) as any;
+    const loopback = createRegistryVersionFetcher({ fetchImpl, registryBaseUrl: 'http://127.0.0.1:4873' });
+    assert.equal(await loopback('latest'), '1.3.0');
+    assert.match(seen[0], /^http:\/\/127\.0\.0\.1:4873\/gentle-mcp-server$/);
+    assert.doesNotThrow(() => createRegistryVersionFetcher({ registryBaseUrl: 'http://localhost:4873' }));
+    assert.doesNotThrow(() => createRegistryVersionFetcher({ registryBaseUrl: 'http://[::1]:4873' }));
+  });
+
+  test('fetcher abort timer spans the body read: headers resolved but json() stalls until abort times out', { timeout: 2_000 }, async () => {
+    const stallBody = ((_url: string, init: { signal: AbortSignal }) =>
+      Promise.resolve({
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () =>
+              reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })),
+            );
+          }),
+      })) as any;
+    const fetchDistTag = createRegistryVersionFetcher({ fetchImpl: stallBody, timeoutMs: 20 });
+    await assert.rejects(() => fetchDistTag('latest'), /timed out/i);
+  });
+
+  test('fetcher times out through its abort signal instead of hanging', async () => {
+    const hanging = ((_url: string, init: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () =>
+          reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })),
+        );
+      })) as any;
+    const fetchDistTag = createRegistryVersionFetcher({ fetchImpl: hanging, timeoutMs: 20 });
+    await assert.rejects(() => fetchDistTag('latest'), /timed out/i);
+  });
+});
+
+describe('JSON update-check cache store', () => {
+  test('save + load round-trips and leaves no temp file behind', () => {
+    const { base } = sandbox();
+    const dir = join(base, '.gentle-mcp');
+    const store = new JsonUpdateCheckStore(dir);
+    assert.equal(store.load(), null);
+    const record = { checkedAt: '2026-01-01T00:00:00.000Z', channel: 'latest' as const, latestVersion: '1.3.0' };
+    store.save(record);
+    assert.deepEqual(store.load(), record);
+    assert.deepEqual(readdirSync(dir), ['update-check.json']);
+  });
+
+  test('missing, corrupt or malformed cache files load as null, never throwing', () => {
+    const { base } = sandbox();
+    const dir = join(base, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    const store = new JsonUpdateCheckStore(dir);
+    writeFileSync(join(dir, 'update-check.json'), '{broken json');
+    assert.equal(store.load(), null);
+    writeFileSync(join(dir, 'update-check.json'), JSON.stringify({ checkedAt: '2026-01-01T00:00:00.000Z', channel: 'nightly', latestVersion: '1.3.0' }));
+    assert.equal(store.load(), null);
+    writeFileSync(join(dir, 'update-check.json'), JSON.stringify({ checkedAt: '2026-01-01T00:00:00.000Z', channel: 'latest', latestVersion: 'banana' }));
+    assert.equal(store.load(), null);
+  });
+
+  test('the default store resolves under GENTLE_MCP_HOME like the review-mode store', () => {
+    const { base } = sandbox();
+    const previous = process.env.GENTLE_MCP_HOME;
+    process.env.GENTLE_MCP_HOME = base;
+    try {
+      const store = new JsonUpdateCheckStore();
+      store.save({ checkedAt: '2026-01-01T00:00:00.000Z', channel: 'beta', latestVersion: '1.4.0-beta.1' });
+      assert.ok(existsSync(join(base, '.gentle-mcp', 'update-check.json')));
+    } finally {
+      if (previous === undefined) delete process.env.GENTLE_MCP_HOME;
+      else process.env.GENTLE_MCP_HOME = previous;
+    }
+  });
+});
+
+describe('update service check path', () => {
+  function harness(latest: string) {
+    const { base } = sandbox();
+    const store = new JsonUpdateCheckStore(join(base, '.gentle-mcp'));
+    let now = '2026-01-01T12:00:00.000Z';
+    let fetches = 0;
+    let fail = false;
+    const service = createUpdateService({
+      cacheStore: store,
+      now: () => now,
+      currentVersion: '1.2.0',
+      env: {},
+      fetchDistTag: async () => {
+        fetches++;
+        if (fail) throw new Error('registry exploded');
+        return latest;
+      },
+    });
+    return { service, store, fetches: () => fetches, setNow: (v: string) => { now = v; }, setFail: (v: boolean) => { fail = v; } };
+  }
+
+  test('check reports up-to-date and update-available against the current version', async () => {
+    const current = harness('1.2.0');
+    const upToDate = await current.service.checkForUpdate({});
+    assert.equal(upToDate.status, 'up-to-date');
+    if (upToDate.status === 'up-to-date') {
+      assert.equal(upToDate.latestVersion, '1.2.0');
+      assert.equal(upToDate.fromCache, false);
+      assert.equal(upToDate.cachePersisted, true);
+    }
+    const newer = harness('1.3.0');
+    const available = await newer.service.checkForUpdate({});
+    assert.equal(available.status, 'update-available');
+    if (available.status === 'update-available') assert.equal(available.currentVersion, '1.2.0');
+  });
+
+  test('a second check inside the cooldown does not refetch, force does, and a channel switch does', async () => {
+    const h = harness('1.3.0');
+    await h.service.checkForUpdate({});
+    const cached = await h.service.checkForUpdate({});
+    assert.equal(h.fetches(), 1);
+    if (cached.status === 'update-available') assert.equal(cached.fromCache, true);
+    await h.service.checkForUpdate({ force: true });
+    assert.equal(h.fetches(), 2);
+    await h.service.checkForUpdate({ channel: 'beta' });
+    assert.equal(h.fetches(), 3);
+  });
+
+  test('a fetch failure is unavailable with the last known cache, and never updates its timestamp', async () => {
+    const h = harness('1.3.0');
+    await h.service.checkForUpdate({});
+    h.setFail(true);
+    const result = await h.service.checkForUpdate({ force: true });
+    assert.equal(result.status, 'unavailable');
+    if (result.status === 'unavailable') {
+      assert.match(result.error, /registry exploded/);
+      assert.equal(result.lastKnown?.latestVersion, '1.3.0');
+      assert.equal(result.lastKnown?.checkedAt, '2026-01-01T12:00:00.000Z');
+    }
+    assert.equal(h.store.load()?.checkedAt, '2026-01-01T12:00:00.000Z');
+  });
+
+  test('an invalid channel from env or option is misconfigured: no fetch, no throw', async () => {
+    const h = harness('1.3.0');
+    const byOption = await h.service.checkForUpdate({ channel: 'nightly' });
+    assert.equal(byOption.status, 'misconfigured');
+    if (byOption.status === 'misconfigured') assert.match(byOption.error, /nightly/);
+    const envService = createUpdateService({
+      cacheStore: h.store,
+      now: () => '2026-01-01T12:00:00.000Z',
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_UPDATE_CHANNEL: 'nightly' },
+      fetchDistTag: async () => { throw new Error('must not fetch'); },
+    });
+    assert.equal((await envService.checkForUpdate({})).status, 'misconfigured');
+  });
+
+  test('a cache that cannot persist still reports the fresh result with cachePersisted false', async () => {
+    const service = createUpdateService({
+      cacheStore: { load: () => null, save: () => { throw new Error('disk full'); } },
+      now: () => '2026-01-01T12:00:00.000Z',
+      currentVersion: '1.2.0',
+      env: {},
+      fetchDistTag: async () => '1.3.0',
+    });
+    const result = await service.checkForUpdate({});
+    assert.equal(result.status, 'update-available');
+    if (result.status === 'update-available') assert.equal(result.cachePersisted, false);
+  });
+
+  test('cachedAdvisory never fetches, reports staleness by cooldown age, and survives a corrupt cache', async () => {
+    const h = harness('1.3.0');
+    assert.equal(h.service.cachedAdvisory(), null);
+    await h.service.checkForUpdate({});
+    const fresh = h.service.cachedAdvisory();
+    assert.deepEqual(fresh, { channel: 'latest', latestVersion: '1.3.0', checkedAt: '2026-01-01T12:00:00.000Z', stale: false });
+    h.setNow('2026-01-01T19:00:00.000Z');
+    assert.equal(h.service.cachedAdvisory()?.stale, true);
+    assert.equal(h.fetches(), 1, 'the passive advisory must never fetch');
+    const { base } = sandbox();
+    const dir = join(base, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'update-check.json'), '{broken json');
+    const corrupt = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(dir),
+      now: () => '2026-01-01T12:00:00.000Z',
+      currentVersion: '1.2.0',
+      env: {},
+      fetchDistTag: async () => { throw new Error('must not fetch'); },
+    });
+    assert.equal(corrupt.cachedAdvisory(), null);
+  });
+
+  test('a future-dated cache is stale in the advisory and rechecks in decide, one freshness home', async () => {
+    const h = harness('1.3.0');
+    h.store.save({ checkedAt: '2026-01-02T12:00:00.000Z', channel: 'latest', latestVersion: '1.3.0' });
+    assert.equal(h.service.cachedAdvisory()?.stale, true);
+    const result = await h.service.checkForUpdate({});
+    assert.equal(h.fetches(), 1, 'a future-dated cache must recheck, not stand as fresh');
+    if (result.status === 'update-available') assert.equal(result.fromCache, false);
+  });
+});
+
+describe('update service apply path', () => {
+  function fakeNpmCli(script: string) {
+    const { base } = sandbox();
+    const marker = join(base, 'argv.json');
+    const cli = join(base, 'npm-cli.js');
+    writeFileSync(cli, script.replaceAll('__MARKER__', JSON.stringify(marker).slice(1, -1)));
+    return { base, marker, cli };
+  }
+
+  test('apply spawns npm install -g <package>@<exact fetched version> shell-free with the resolved registry, names the target and restart, and refreshes the cache', async () => {
+    const fake = fakeNpmCli(
+      "const fs = require('node:fs');\nfs.writeFileSync('__MARKER__', JSON.stringify(process.argv.slice(2)));\n",
+    );
+    const store = new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp'));
+    const service = createUpdateService({
+      cacheStore: store,
+      now: () => '2026-01-01T12:00:00.000Z',
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli },
+      fetchDistTag: async () => '1.4.0',
+    });
+    const result = await service.applyUpdate({});
+    const argv = JSON.parse(readFileSync(fake.marker, 'utf8')) as string[];
+    assert.deepEqual(argv, ['install', '-g', 'gentle-mcp-server@1.4.0', '--registry', 'https://registry.npmjs.org']);
+    assert.ok(!argv.some((arg) => arg.includes('@latest') || arg.includes('@beta')), 'install must pin the fetched version, never re-resolve the dist-tag');
+    assert.equal(result.appliedTag, 'latest');
+    assert.equal(result.targetVersion, '1.4.0');
+    assert.match(result.message, /restart your host session/);
+    assert.deepEqual(store.load(), { checkedAt: '2026-01-01T12:00:00.000Z', channel: 'latest', latestVersion: '1.4.0' });
+  });
+
+  test('apply refuses naming every searched path when no npm-cli.js candidate exists', async () => {
+    const { base } = sandbox();
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: {},
+      execPath: join(base, 'node', 'node.exe'),
+      fetchDistTag: async () => '1.4.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), (error: Error) => {
+      assert.match(error.message, /npm-cli\.js/);
+      assert.match(error.message, /searched:/i);
+      assert.ok(error.message.includes(join(base, 'node')), error.message);
+      return true;
+    });
+  });
+
+  test('apply refuses with the output tail when npm exits non-zero', async () => {
+    const fake = fakeNpmCli("process.stderr.write('boom from npm\\n');\nprocess.exit(3);\n");
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli },
+      fetchDistTag: async () => '1.4.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), /boom from npm/);
+  });
+
+  test('apply installs from the same resolved registry the fetcher used, stripped of trailing slash', async () => {
+    const fake = fakeNpmCli("const fs = require('node:fs');\nfs.writeFileSync('__MARKER__', JSON.stringify(process.argv.slice(2)));\n");
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli, GENTLE_MCP_NPM_REGISTRY_URL: 'https://registry.example.test/' },
+      fetchDistTag: async () => '1.4.0',
+    });
+    await service.applyUpdate({ channel: 'beta' });
+    assert.deepEqual(JSON.parse(readFileSync(fake.marker, 'utf8')), [
+      'install',
+      '-g',
+      'gentle-mcp-server@1.4.0',
+      '--registry',
+      'https://registry.example.test',
+    ]);
+  });
+
+  test('apply refuses a non-https registry URL naming it and the rule, even with an injected fetcher', async () => {
+    const fake = fakeNpmCli("const fs = require('node:fs');\nfs.writeFileSync('__MARKER__', 'spawned');\n");
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli, GENTLE_MCP_NPM_REGISTRY_URL: 'http://evil.example' },
+      fetchDistTag: async () => '1.4.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), (error: Error) => {
+      assert.match(error.message, /http:\/\/evil\.example/);
+      assert.match(error.message, /https:/);
+      return true;
+    });
+    assert.equal(existsSync(fake.marker), false, 'a refused registry must never spawn the installer');
+  });
+
+  test('apply refuses a target that is not newer than the running version, naming both, without spawn or cache write', async () => {
+    const fake = fakeNpmCli("const fs = require('node:fs');\nfs.writeFileSync('__MARKER__', 'spawned');\n");
+    const store = new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp'));
+    const seeded = { checkedAt: '2025-12-01T00:00:00.000Z', channel: 'latest' as const, latestVersion: '1.1.0' };
+    store.save(seeded);
+    const service = createUpdateService({
+      cacheStore: store,
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli },
+      fetchDistTag: async () => '1.1.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), (error: Error) => {
+      assert.match(error.message, /1\.1\.0/);
+      assert.match(error.message, /1\.2\.0/);
+      assert.match(error.message, /newer|not.*greater|refus/i);
+      return true;
+    });
+    assert.equal(existsSync(fake.marker), false, 'a non-newer target must never spawn the installer');
+    assert.deepEqual(store.load(), seeded, 'a refused apply must not persist cache');
+  });
+
+  test('apply refuses a GENTLE_MCP_NPM_CLI override whose basename is not exactly npm-cli.js, naming it', async () => {
+    const { base } = sandbox();
+    const marker = join(base, 'argv.json');
+    const rogue = join(base, 'evil.js');
+    writeFileSync(rogue, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'spawned');\n`);
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: rogue },
+      fetchDistTag: async () => '1.4.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), (error: Error) => {
+      assert.match(error.message, /evil\.js/);
+      assert.match(error.message, /npm-cli\.js/);
+      return true;
+    });
+    assert.equal(existsSync(marker), false, 'a misnamed override must never be spawned');
+  });
+
+  test('apply timeout warns the install tree may be partially replaced and that re-running update --apply repairs it', async () => {
+    const fake = fakeNpmCli('setInterval(() => {}, 1000);\n');
+    const store = new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp'));
+    const service = createUpdateService({
+      cacheStore: store,
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli },
+      fetchDistTag: async () => '1.4.0',
+      applyTimeoutMs: 200,
+    });
+    await assert.rejects(() => service.applyUpdate({}), (error: Error) => {
+      assert.match(error.message, /partially/i);
+      assert.match(error.message, /update --apply/);
+      return true;
+    });
+    assert.equal(store.load(), null, 'a timed-out apply must not persist cache');
+  });
+
+  test('apply failure output tail is captured completely when the installer flushes slowly before exiting', async () => {
+    const fake = fakeNpmCli("process.stderr.write('boom slow flush\\n');\nsetTimeout(() => process.exit(3), 120);\n");
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(fake.base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: { GENTLE_MCP_NPM_CLI: fake.cli },
+      fetchDistTag: async () => '1.4.0',
+    });
+    await assert.rejects(() => service.applyUpdate({}), /boom slow flush/);
+  });
+
+  test('apply rejects an invalid channel before any fetch or spawn', async () => {
+    let fetches = 0;
+    const { base } = sandbox();
+    const service = createUpdateService({
+      cacheStore: new JsonUpdateCheckStore(join(base, '.gentle-mcp')),
+      currentVersion: '1.2.0',
+      env: {},
+      fetchDistTag: async () => { fetches++; return '1.4.0'; },
+    });
+    await assert.rejects(() => service.applyUpdate({ channel: 'nightly' }), /nightly/);
+    assert.equal(fetches, 0);
+  });
+});
+
+describe('update CLI verb and status advisory', () => {
+  function homeEnv(base: string) {
+    return { GENTLE_MCP_HOME: base };
+  }
+
+  test('update with an invalid channel exits non-zero naming it, on check and apply alike', async () => {
+    const { base } = sandbox();
+    const check = runCli(['update', '--channel', 'nightly', '--project', base], homeEnv(base));
+    assert.notEqual(check.status, 0, check.stdout);
+    assert.match(check.stderr + check.stdout, /nightly/);
+    const apply = runCli(['update', '--apply', '--channel', 'nightly', '--project', base, '--json'], homeEnv(base));
+    assert.notEqual(apply.status, 0, apply.stdout);
+    assert.match(apply.stderr + apply.stdout, /nightly/);
+  });
+
+  test('update --json against a local registry stub reports the check structurally', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ 'dist-tags': { latest: '9.9.9', beta: '9.9.9-beta.1' } }));
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise));
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address === 'object');
+      const { base } = sandbox();
+      const env = { ...homeEnv(base), GENTLE_MCP_NPM_REGISTRY_URL: `http://127.0.0.1:${address.port}` };
+      const run = await runCliAsync(['update', '--json', '--project', base], env);
+      assert.equal(run.status, 0, run.stderr);
+      const parsed = JSON.parse(run.stdout);
+      assert.equal(parsed.status, 'update-available');
+      assert.equal(parsed.latestVersion, '9.9.9');
+      assert.equal(parsed.channel, 'latest');
+    } finally {
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+    }
+  });
+
+  test('status carries the cached update advisory structurally and omits it without a cache', async () => {
+    const { base, project } = sandbox();
+    const noCache = runCli(['status', '--project', project], homeEnv(base));
+    assert.equal(noCache.status, 0, noCache.stderr);
+    assert.equal('update' in JSON.parse(noCache.stdout), false);
+    const cacheDir = join(base, '.gentle-mcp');
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'update-check.json'),
+      JSON.stringify({ schemaVersion: 1, checkedAt: new Date().toISOString(), channel: 'latest', latestVersion: '9.9.9' }),
+    );
+    const withCache = runCli(['status', '--project', project, '--json'], homeEnv(base));
+    assert.equal(withCache.status, 0, withCache.stderr);
+    const parsed = JSON.parse(withCache.stdout);
+    assert.equal(parsed.update.latestVersion, '9.9.9');
+    assert.equal(parsed.update.stale, false);
   });
 });

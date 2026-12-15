@@ -19,6 +19,7 @@ import {
   type SetupOptions,
 } from './server/setup.js';
 import { summarizeStatus } from './server/status.js';
+import { createUpdateService } from './server/update.js';
 
 /** The delivery gates a hook or CI job names, mirroring gentle-ai (ADR 0019). */
 const GATE_NAMES = ['post-apply', 'pre-commit', 'pre-push', 'pre-pr', 'release'] as const;
@@ -45,6 +46,9 @@ interface Flags {
   hostFlag?: string;
   backupId?: string;
   backupsDir?: string;
+  channel?: string;
+  force: boolean;
+  applyUpdate: boolean;
   json: boolean;
   dryRun: boolean;
 }
@@ -105,7 +109,7 @@ function usageError(error: unknown, command: string | undefined): Error {
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false, json: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
+  const flags: Flags = { dryRun: false, json: false, force: false, applyUpdate: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
   const positional: string[] = [];
   try {
     parseArgs(args, flags, positional);
@@ -113,7 +117,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -194,6 +198,15 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
         break;
       case '--backups-dir':
         flags.backupsDir = value();
+        break;
+      case '--channel':
+        flags.channel = value();
+        break;
+      case '--force':
+        flags.force = true;
+        break;
+      case '--apply':
+        flags.applyUpdate = true;
         break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
@@ -278,7 +291,59 @@ async function main(): Promise<void> {
   }
   if (command === 'status') {
     const summary = summarizeStatus(new JsonStateStore(), projectPath);
-    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    // Passive update advisory (ADR 0041): cache-derived only, never
+    // fetched here. This verb's established contract is JSON in both
+    // modes, so the advisory rides as a structural field (omitted when
+    // no cache exists) instead of a human line after the JSON.
+    let update: ReturnType<ReturnType<typeof createUpdateService>['cachedAdvisory']>;
+    try {
+      update = createUpdateService().cachedAdvisory();
+    } catch {
+      update = null;
+    }
+    const withUpdate = update === null ? summary : { ...summary, update };
+    process.stdout.write(`${JSON.stringify(withUpdate, null, 2)}\n`);
+    return;
+  }
+  if (command === 'update') {
+    const updates = createUpdateService();
+    const channelInput = flags.channel !== undefined ? { channel: flags.channel } : {};
+    if (flags.applyUpdate) {
+      // The one mutating path (ADR 0041): invalid channel, a failed
+      // fetch, a missing npm-cli.js, or a non-zero install all throw and
+      // exit 1 through main's catch, like sibling verbs.
+      const result = await updates.applyUpdate(channelInput);
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(`installed ${result.targetVersion} (${result.appliedTag})\n`);
+        process.stdout.write(`${result.message}\n`);
+      }
+      return;
+    }
+    const result = await updates.checkForUpdate({ ...channelInput, force: flags.force });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (result.status === 'update-available') {
+      process.stdout.write(
+        `update available: ${result.currentVersion} -> ${result.latestVersion} (channel ${result.channel}, checked ${result.checkedAt}${result.fromCache ? ', from cache' : ''})\n`,
+      );
+    } else if (result.status === 'up-to-date') {
+      process.stdout.write(
+        `up to date: ${result.currentVersion} (channel ${result.channel}, checked ${result.checkedAt}${result.fromCache ? ', from cache' : ''})\n`,
+      );
+    } else if (result.status === 'misconfigured') {
+      process.stdout.write(`update check misconfigured: ${result.error}\n`);
+    } else if (result.status === 'unavailable') {
+      const lastKnown =
+        result.lastKnown !== undefined
+          ? `; last known ${result.lastKnown.latestVersion} checked ${result.lastKnown.checkedAt}`
+          : '';
+      process.stdout.write(`update check unavailable: ${result.error}${lastKnown}\n`);
+    }
+    // An explicit invocation that could not answer fails loudly; the
+    // result above is still printed for --json consumers.
+    if (result.status === 'unavailable' || result.status === 'misconfigured') process.exitCode = 1;
     return;
   }
   if (command === 'review-mode') {
@@ -432,7 +497,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup|update)`);
 }
 
 main().catch((error: unknown) => {

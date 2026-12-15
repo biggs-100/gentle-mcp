@@ -20,6 +20,7 @@ import {
 } from './skills.js';
 import { createReviewService } from './review.js';
 import { createTaskService, OUTPUT_MAX_CHARS } from './tasks.js';
+import { createUpdateService, type UpdateService } from './update.js';
 
 /** Short instructions advertised at initialize time; hosts keep them in context. */
 export const SERVER_INSTRUCTIONS = GENTLE_MCP_NOTICE;
@@ -521,12 +522,22 @@ const healthOutputSchema = z.object({
   service: z.literal('gentle-mcp'),
 });
 
+const updateAdvisorySchema = z.object({
+  channel: z.enum(['latest', 'beta']),
+  latestVersion: z.string(),
+  checkedAt: z.string(),
+  stale: z.boolean(),
+});
+
 const setupStatusOutputSchema = z.object({
   initialized: z.boolean(),
   projectPath: z.string(),
   name: z.string().optional(),
   createdAt: z.string().optional(),
   setups: setupsSchema.optional(),
+  // Passive, cache-derived only (ADR 0041): present when a previous
+  // explicit check left a cache record; never fetched for this call.
+  update: updateAdvisorySchema.optional(),
 });
 
 const taskCreateInputSchema = z.object({
@@ -829,7 +840,7 @@ const contextGetInputSchema = z.object({
  * are additive and optional are a minor bump, breaking input/output changes
  * are a major bump with a new v<N> contracts directory (old versions kept).
  */
-export const REVIEW_INTEGRATION_CONTRACT_VERSION = '1.0.0';
+export const REVIEW_INTEGRATION_CONTRACT_VERSION = '1.1.0';
 
 export interface ToolContractSchema {
   name: string;
@@ -883,9 +894,11 @@ export function createServer(
   store: StateStore = new JsonStateStore(),
   catalogLoader: CatalogLoader = defaultCatalogLoader,
   lensExecutor?: ExecuteLens,
+  updateService?: UpdateService,
 ): McpServer {
   const tasks = createTaskService(store);
   const reviews = createReviewService(store, lensExecutor === undefined ? {} : { executeLens: lensExecutor });
+  const updates = updateService ?? createUpdateService();
   const skills = createSkillService(catalogLoader);
   const server = new McpServer(
     { name: 'gentle-mcp', version: VERSION },
@@ -941,7 +954,16 @@ export function createServer(
     async ({ projectPath }) => {
       const root = resolve(projectPath ?? process.cwd());
       const state = store.load(root);
-      const summary = state === null ? { initialized: false as const, projectPath: root } : summarize(state);
+      const base = state === null ? { initialized: false as const, projectPath: root } : summarize(state);
+      // Passive update advisory (ADR 0041): cache-derived only, never
+      // fetched here, and never allowed to fail this read-only tool.
+      let update: ReturnType<UpdateService['cachedAdvisory']>;
+      try {
+        update = updates.cachedAdvisory();
+      } catch {
+        update = null;
+      }
+      const summary = update === null ? base : { ...base, update };
       return { content: [{ type: 'text', text: JSON.stringify(summary) }], structuredContent: summary };
     },
   );

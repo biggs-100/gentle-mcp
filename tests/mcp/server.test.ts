@@ -350,8 +350,12 @@ describe('distribution v1', () => {
 });
 
 // Sequential tools/call over one stdio session; returns the parsed text-JSON of each call.
-async function callMcpTools(calls: Array<{ name: string; args: Record<string, unknown> }>): Promise<any[]> {
-  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+async function callMcpTools(calls: Array<{ name: string; args: Record<string, unknown> }>, env?: Record<string, string>): Promise<any[]> {
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+  });
   try {
     const pending = new Map<number, (msg: RpcResponse) => void>();
     let buffer = '';
@@ -408,6 +412,23 @@ describe('project tools over stdio', () => {
     const [status] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }]);
     assert.equal(status.initialized, false);
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('setup_status carries the cached update advisory when one exists and omits it otherwise', async () => {
+    const project = tempProject();
+    const home = mkdtempSync(join(tmpdir(), 'gentle-mcp-home-'));
+    const [withoutCache] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], { GENTLE_MCP_HOME: home });
+    assert.equal('update' in withoutCache, false);
+    const cacheDir = join(home, '.gentle-mcp');
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'update-check.json'),
+      JSON.stringify({ schemaVersion: 1, checkedAt: new Date().toISOString(), channel: 'latest', latestVersion: '9.9.9' }),
+    );
+    const [withCache] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], { GENTLE_MCP_HOME: home });
+    assert.equal(withCache.update.latestVersion, '9.9.9');
+    assert.equal(withCache.update.channel, 'latest');
+    assert.equal(withCache.update.stale, false);
   });
 
   test('project_init creates state once: a second call returns the same createdAt, then setup_status reports the record', async () => {
