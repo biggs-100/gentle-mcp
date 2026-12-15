@@ -231,6 +231,144 @@ function refusal(reason: string): ExecutedResultRefused {
   return { ok: false, code: 'malformed_result', reason };
 }
 
+/** Hard cap on parse attempts against fenced blocks (last block first). */
+const MAX_FENCED_PARSE_ATTEMPTS = 4;
+/** Hard cap on parse attempts against balanced spans scanned from prose. */
+const MAX_SCAN_PARSE_ATTEMPTS = 8;
+/** A balanced span larger than this is never parse-attempted in the scan. */
+const MAX_SCAN_SPAN_CHARS = 1024 * 1024;
+
+/**
+ * The contents of every fenced code block whose info string is empty or
+ * `json`, in document order. One forward pass: opening fences are located
+ * with `indexOf`, so total work stays linear in the input length.
+ */
+function fencedBlockContents(text: string): string[] {
+  const blocks: string[] = [];
+  let searchFrom = 0;
+  for (;;) {
+    const open = text.indexOf('```', searchFrom);
+    if (open < 0) return blocks;
+    const infoEnd = text.indexOf('\n', open + 3);
+    if (infoEnd < 0) return blocks;
+    const info = text.slice(open + 3, infoEnd).trim().toLowerCase();
+    const close = text.indexOf('```', infoEnd + 1);
+    if (close < 0) return blocks;
+    if (info === '' || info === 'json') {
+      blocks.push(text.slice(infoEnd + 1, close));
+    }
+    searchFrom = close + 3;
+  }
+}
+
+/**
+ * Whether any recorded `"findings"` string token starts inside `[start, end]`
+ * (`positions` is ascending, so this is a binary search, not a span rescan).
+ */
+function spanContainsFindingsToken(positions: readonly number[], start: number, end: number): boolean {
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (positions[mid] < start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < positions.length && positions[lo] <= end;
+}
+
+/**
+ * Extract the findings object from executor/provider text, purely and with
+ * bounded work. Free-text extraction is a heuristic (ADR 0039): the envelope
+ * structure and the caller's domain validator are the primary authority, and
+ * this function only has to find the candidate object. Preference order:
+ * (1) a direct parse of the trimmed text; (2) fenced ```json blocks, the
+ * LAST fenced block first, at most {@link MAX_FENCED_PARSE_ATTEMPTS} parse
+ * attempts — so a fenced answer beats a trailing unfenced example object in
+ * prose; (3) a single-pass balanced-span scan: one forward pass with a stack
+ * collects every brace-balanced span in O(n) (strings and escapes honoured),
+ * then parses are tried from the LAST span backwards, at most
+ * {@link MAX_SCAN_PARSE_ATTEMPTS} attempts, and only on spans of at most
+ * 1 MiB that contain a `"findings"` token and parse to an object whose key
+ * set is exactly `{findings}` — so a multi-key object that merely mentions
+ * findings, and brace-flood input with no balanced span at all, never reach
+ * a parser. Null when nothing qualifies. Deterministic, no I/O.
+ */
+export function extractFindingsJson(text: string): unknown | null {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed) && 'findings' in parsed) return parsed;
+  } catch {
+    // Not direct JSON: fall through to the bounded stages below.
+  }
+
+  const fenced = fencedBlockContents(trimmed);
+  let fencedAttempts = 0;
+  for (let i = fenced.length - 1; i >= 0 && fencedAttempts < MAX_FENCED_PARSE_ATTEMPTS; i -= 1) {
+    fencedAttempts += 1;
+    try {
+      const parsed: unknown = JSON.parse(fenced[i].trim());
+      if (isRecord(parsed) && 'findings' in parsed) return parsed;
+    } catch {
+      continue;
+    }
+  }
+
+  // Single forward pass: a stack of open-brace starts collects every
+  // balanced span in completion order (an outer span completes after the
+  // spans nested inside it, so scanning backwards tries outmost-last first).
+  // Positions of exact `"findings"` string tokens are recorded in the same
+  // pass, keeping the per-span eligibility check logarithmic.
+  const spans: { readonly start: number; readonly end: number }[] = [];
+  const findingsTokenAt: number[] = [];
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  let stringStart = -1;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+        if (i - stringStart === 9 && trimmed.slice(stringStart, i + 1) === '"findings"') {
+          findingsTokenAt.push(stringStart);
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      escaped = false;
+      stringStart = i;
+    } else if (ch === '{') {
+      stack.push(i);
+    } else if (ch === '}') {
+      const start = stack.pop();
+      if (start !== undefined) spans.push({ start, end: i });
+    }
+  }
+
+  let attempts = 0;
+  for (let i = spans.length - 1; i >= 0 && attempts < MAX_SCAN_PARSE_ATTEMPTS; i -= 1) {
+    const { start, end } = spans[i];
+    if (end - start + 1 > MAX_SCAN_SPAN_CHARS) continue;
+    if (!spanContainsFindingsToken(findingsTokenAt, start, end)) continue;
+    attempts += 1;
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1));
+      if (isRecord(parsed) && Object.keys(parsed).length === 1 && 'findings' in parsed) return parsed;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 /**
  * Validate one executor result for the requested lens, purely: every finding
  * must carry exactly that lens, a known severity, a trimmed message of 1..2000

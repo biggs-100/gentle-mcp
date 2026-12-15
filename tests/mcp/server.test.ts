@@ -4294,6 +4294,240 @@ describe('command review executor adapter', () => {
   });
 });
 
+describe('provider review executor adapter', () => {
+  // Fake provider binaries are node scripts in temp dirs. The provider
+  // executor spawns `bin` shell-less, so the fake is named as a command line
+  // (node + script), the same token form the command-executor env accepts:
+  // the runtime's own argv (-p, run, --format json, ...) follows the script.
+  const SHA = 'a'.repeat(64);
+  const REQUEST = {
+    reviewId: 'review-exec-1',
+    lens: 'reliability',
+    baseRef: 'HEAD',
+    diffSha256: SHA,
+    patch: 'diff --git a/app.ts b/app.ts\n+const x = 1;\n',
+    frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+  };
+
+  function providerScript(source: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-provider-'));
+    const file = join(dir, 'fake-provider.mjs');
+    writeFileSync(file, source);
+    return file;
+  }
+
+  function fakeBin(file: string): string {
+    return `"${process.execPath}" "${file}"`;
+  }
+
+  function claudeFakeSource(resultText: string): string {
+    return [
+      "let input = '';",
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (chunk) => { input += chunk; });",
+      "process.stdin.on('end', () => {",
+      `  const result = ${JSON.stringify(resultText)};`,
+      "  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result }) + '\\n');",
+      '});',
+      '',
+    ].join('\n');
+  }
+
+  test('a claude provider fake emitting an --output-format json envelope admits its findings', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const findings = [{ lens: 'reliability', severity: 'warning', message: 'fake claude finding' }];
+    const file = providerScript(
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        `  const sawPrompt = input.includes('reliability') && input.includes('+const x = 1;');`,
+        `  const result = JSON.stringify({ findings: [{ lens: 'reliability', severity: 'warning', message: 'fake claude finding prompt:' + sawPrompt }] });`,
+        "  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result }) + '\\n');",
+        '});',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file) });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:claude');
+    assert.deepEqual(result.findings, [{ ...findings[0], message: 'fake claude finding prompt:true' }]);
+  });
+
+  test('a claude provider executor with a model option attests provider:claude:<model> and passes --model', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        "  const modelArg = process.argv.includes('--model') ? process.argv[process.argv.indexOf('--model') + 1] : '(none)';",
+        "  const result = JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'model:' + modelArg }] });",
+        "  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result }) + '\\n');",
+        '});',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file), model: 'fake-model-1' });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:claude:fake-model-1');
+    assert.equal(result.findings[0].message, 'model:fake-model-1');
+  });
+
+  test('provider env resolution: opencode throws the unknown-provider error instead of spawning a tool-capable agent', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.throws(
+      () => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'opencode' }),
+      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude"/,
+    );
+  });
+
+  test('a provider binary exiting non-zero is refused as executor_unavailable', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript("process.stderr.write('fake provider boom');\nprocess.exit(3);\n");
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /executor_unavailable/);
+  });
+
+  test('provider stdout without any findings JSON is refused as malformed_result', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(claudeFakeSource('I reviewed it in prose and found nothing to encode.'));
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('a provider binary that outlives the timeout is refused as executor_timeout', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript('setInterval(() => {}, 1000);\n');
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file), timeoutMs: 150 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+  });
+
+  test('a provider that ignores SIGTERM is refused as executor_timeout only once the child is actually dead', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript('');
+    const marker = join(dirname(file), 'sigterm-fake.pid');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "process.on('SIGTERM', () => {});",
+        `writeFileSync(${JSON.stringify(marker)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file), timeoutMs: 200 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+    // The refusal is delivered on the child's close, so by the time it is
+    // observed the process must be dead (SIGTERM suffices on Windows, where
+    // it already terminates; elsewhere the SIGKILL escalation lands it).
+    const pid = Number(readFileSync(marker, 'utf8'));
+    let alive = true;
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        alive = false;
+        break;
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 50));
+    }
+    if (alive) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone between polls.
+      }
+    }
+    assert.equal(alive, false, `sigterm-ignoring fake provider (pid ${pid}) must be dead when the refusal is observed`);
+  });
+
+  test('an over-budget prompt is refused as context_budget_exceeded before the provider binary is spawned', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-provider-'));
+    const marker = join(dir, 'spawned.marker');
+    const file = join(dir, 'fake-provider.mjs');
+    writeFileSync(
+      file,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'spawned');\nsetInterval(() => {}, 1000);\n`,
+    );
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file) });
+    await assert.rejects(
+      () => execute({ ...REQUEST, patch: 'x'.repeat(4 * 1024 * 1024 + 1) }),
+      /context_budget_exceeded/,
+    );
+    assert.equal(existsSync(marker), false, 'the fake provider binary must never be spawned over budget');
+  });
+
+  test('provider env resolution: unset or blank GENTLE_MCP_LENS_PROVIDER configures no executor', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.equal(providerExecutorFromEnv({}), undefined);
+    assert.equal(providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '' }), undefined);
+    assert.equal(providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '   ' }), undefined);
+  });
+
+  test('provider env resolution: claude resolves case-insensitively with whitespace tolerated', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'claude' }), 'function');
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '  ClAuDe  ' }), 'function');
+  });
+
+  test('provider env resolution: an unknown non-blank provider throws naming it and listing supported providers', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'codex' }), /"codex".*supported providers are "claude"/);
+  });
+
+  test('provider env resolution: the model env reaches attestedBy through a fake provider binary', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(claudeFakeSource(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'env model fake' }] })));
+    const execute = providerExecutorFromEnv(
+      { GENTLE_MCP_LENS_PROVIDER: 'claude', GENTLE_MCP_LENS_PROVIDER_MODEL: '  env-model-1  ' },
+      { bin: fakeBin(file) },
+    );
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:claude:env-model-1');
+    assert.equal(result.findings[0].message, 'env model fake');
+  });
+
+  test('provider env resolution: GENTLE_MCP_LENS_PROVIDER_BIN reaches the executor with no overrides', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(claudeFakeSource(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'env bin fake' }] })));
+    const execute = providerExecutorFromEnv({
+      GENTLE_MCP_LENS_PROVIDER: 'claude',
+      GENTLE_MCP_LENS_PROVIDER_BIN: `  ${fakeBin(file)}  `,
+    });
+    const result = await execute(REQUEST);
+    assert.ok(result.attestedBy.startsWith('provider:claude'), `attestedBy: ${result.attestedBy}`);
+    assert.equal(result.findings[0].message, 'env bin fake');
+  });
+
+  // Invocability only: the probe runs `<bin> --version` through the host shell
+  // lookup (Windows resolves the npm .cmd/.ps1 shims that way; POSIX runs the
+  // bare name directly). It proves the binary can be invoked and exits 0 —
+  // it is NOT a live capture and must never be read as one.
+  test('provider invocability probe: claude --version exits 0 when resolvable (invocability only, NOT live capture)', (t) => {
+    const r = spawnSync('claude', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
+    if (r.error !== undefined || r.status !== 0) {
+      t.skip(`claude is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
+      return;
+    }
+    assert.equal(r.status, 0);
+  });
+
+  test('provider invocability probe: opencode --version exits 0 when resolvable (invocability only, NOT live capture)', (t) => {
+    const r = spawnSync('opencode', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
+    if (r.error !== undefined || r.status !== 0) {
+      t.skip(`opencode is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
+      return;
+    }
+    assert.equal(r.status, 0);
+  });
+});
+
 describe('review_execute over stdio with GENTLE_MCP_LENS_EXECUTOR configured', () => {
   // A fake lens executor: reads the composed prompt, pulls the lens out of
   // the `You are executing one review lens: <lens>.` line, refuses (exit 2)

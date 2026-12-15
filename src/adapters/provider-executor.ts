@@ -1,0 +1,371 @@
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+
+import { LensExecutionRefusedError, MAX_PROMPT_BYTES, composeLensPrompt, extractFindingsJson } from '../domain/review-execution.js';
+import type { FindingSeverity, ReviewLens } from '../domain/review.js';
+import type { ExecuteLens, ExecutedFinding, LensExecutionRequest, LensExecutionResult } from '../ports/review-executor.js';
+import { MAX_RESULT_BYTES } from './command-executor.js';
+
+/** Default wall clock for one provider lens execution. */
+export const PROVIDER_DEFAULT_TIMEOUT_MS = 300_000;
+
+/** The environment variable that names the provider runtime (only `claude` is supported). */
+export const LENS_PROVIDER_ENV = 'GENTLE_MCP_LENS_PROVIDER';
+
+/** The environment variable that optionally names the provider model. */
+export const LENS_PROVIDER_MODEL_ENV = 'GENTLE_MCP_LENS_PROVIDER_MODEL';
+
+/**
+ * The environment variable that optionally names the provider binary as a
+ * command line (whitespace tokens, double quotes group one token). This is
+ * the shipped-edge remedy for hosts where the bare binary name cannot be
+ * spawned shell-less — e.g. Windows npm `.cmd`/`.ps1` shims — because the
+ * process edge binds `providerExecutorFromEnv()` with no overrides.
+ */
+export const LENS_PROVIDER_BIN_ENV = 'GENTLE_MCP_LENS_PROVIDER_BIN';
+
+/** Grace between SIGTERM and the SIGKILL escalation after a triggered refusal. */
+const KILL_ESCALATION_MS = 2000;
+
+/** The attested identity bound in review.ts: a finding's attestedBy is at most 200 characters. */
+const ATTESTED_BY_MAX_CHARS = 200;
+
+/**
+ * The provider runtimes this adapter spawns directly. Only `claude`: it is
+ * the one host CLI with a verified tool-restriction flag (`--tools ""`
+ * disables all tools). OpenCode capture is deferred pending a VERIFIED
+ * tool-restriction mechanism (ADR 0039); until then OpenCode hosts use the
+ * relay transport (`review_relay_*`), matching the reference product.
+ */
+export type ProviderRuntime = 'claude';
+
+export interface ProviderExecutorOptions {
+  /** Which host CLI is the reviewer executor. */
+  readonly runtime: ProviderRuntime;
+  /**
+   * The binary to spawn, overriding the runtime default name. A command line
+   * (whitespace tokens, double quotes group one token) is accepted like the
+   * command executor's env form, so a real executable path on Windows (the
+   * `.cmd` npm shims cannot be spawned shell-less) or a `node script` fake
+   * in tests can be named. Defaults to the runtime's binary name.
+   */
+  readonly bin?: string;
+  /** Model passed with the runtime's model flag and suffixing attestedBy. */
+  readonly model?: string;
+  /** Wall clock before the execution is refused as `executor_timeout`. */
+  readonly timeoutMs?: number;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractClaudeText(stdout: string): string {
+  try {
+    const parsed: unknown = JSON.parse(stdout.trim());
+    if (isRecord(parsed) && typeof parsed.result === 'string') return parsed.result;
+  } catch {
+    // Not the `-p --output-format json` envelope: the raw stdout is the text.
+  }
+  return stdout;
+}
+
+// The one supported runtime, finalized against claude 2.1.87's real `--help`
+// on the host this feature was built on (ADR 0039): `-p`, `--output-format
+// json`, `--model`, and `--tools ""` (the help states `""` disables all
+// tools), prompt on stdin. Claude is captured tool-less by flag, so a
+// prompt-injected reviewer has no tools to act outside the frozen evidence
+// before admission. OpenCode has no verified tool-restriction flag in its
+// `run --help`, so no opencode descriptor exists here: OpenCode capture
+// goes through the relay (`review_relay_*`) until a verified agent-lockdown
+// mechanism exists.
+const CLAUDE_DEFAULT_BIN = 'claude';
+
+function buildClaudeArgs(model: string | undefined): string[] {
+  return [
+    '-p',
+    '--output-format',
+    'json',
+    ...(model !== undefined ? ['--model', model] : []),
+    '--tools',
+    '',
+  ];
+}
+
+/**
+ * Split a bin command line into tokens: whitespace separates tokens outside
+ * double quotes, double quotes group a token and are stripped, and `\"` is a
+ * literal quote. Same rules as the command executor's env value, so a
+ * `node script` fake or a spaced executable path resolves the same way.
+ */
+function splitBinCommandLine(value: string): string[] {
+  const tokens: string[] = [];
+  let token = '';
+  let hasToken = false;
+  let inQuotes = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '\\' && value[i + 1] === '"') {
+      token += '"';
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      hasToken = true;
+      continue;
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(token);
+        token = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(token);
+  return tokens;
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? `${code}: ${error.message}` : error.message;
+  }
+  return String(error);
+}
+
+function runProvider(
+  command: string,
+  args: readonly string[],
+  stdinText: string | null,
+  timeoutMs: number,
+  label: string,
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, [...args], { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    } catch (error) {
+      reject(new LensExecutionRefusedError('executor_unavailable', `${label} could not be spawned: ${describeError(error)}`));
+      return;
+    }
+    let settled = false;
+    // A refusal already decided at trigger time (timeout or stdout cap).
+    // Once set, stdout/stderr chunks are dropped so memory stays bounded
+    // while the child is being stopped, and the refusal is delivered on the
+    // child's `close` event — never at kill initiation — so no refusal is
+    // observed while the provider process is still alive.
+    let triggered: LensExecutionRefusedError | null = null;
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let stdout = '';
+    let stdoutBytes = 0;
+    let stderr = '';
+    const settle = (error: LensExecutionRefusedError | null, value?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      if (error !== null) {
+        reject(error);
+        return;
+      }
+      resolve(value as string);
+    };
+    const trigger = (error: LensExecutionRefusedError): void => {
+      if (settled || triggered !== null) return;
+      triggered = error;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // The child is already gone; its `close` event still delivers.
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Already gone; `close` delivers the triggered refusal.
+        }
+      }, KILL_ESCALATION_MS);
+      killTimer.unref?.();
+    };
+    timer = setTimeout(() => {
+      trigger(new LensExecutionRefusedError('executor_timeout', `${label} produced no result within ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.on('error', (error) => {
+      // A spawn error has no child to wait for: settle immediately. After a
+      // trigger, `close` owns delivery of the already-decided refusal.
+      if (triggered !== null) return;
+      settle(new LensExecutionRefusedError('executor_unavailable', `${label} could not be spawned: ${describeError(error)}`));
+    });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (settled || triggered !== null) return;
+      stdout += chunk;
+      stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+      if (stdoutBytes > MAX_RESULT_BYTES) {
+        trigger(
+          new LensExecutionRefusedError('malformed_result', `${label} printed more than ${MAX_RESULT_BYTES} bytes on stdout`),
+        );
+      }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      if (settled || triggered !== null) return;
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    child.on('close', (code) => {
+      // A triggered refusal stands whatever the close code is: a kill never
+      // converts a timeout/oversize outcome into a success or a new code.
+      if (triggered !== null) {
+        settle(triggered);
+        return;
+      }
+      if (code !== 0) {
+        const detail = stderr.trim().length > 0 ? `: ${stderr.trim().slice(0, 500)}` : '';
+        settle(new LensExecutionRefusedError('executor_unavailable', `${label} exited with code ${code}${detail}`));
+        return;
+      }
+      settle(null, stdout);
+    });
+    // A provider that exits before reading its stdin makes the write fail
+    // with EPIPE; the close/error path above already reports the real outcome.
+    child.stdin.on('error', () => undefined);
+    if (stdinText === null) child.stdin.end();
+    else child.stdin.end(stdinText);
+  });
+}
+
+function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attestedBy: string): LensExecutionResult {
+  const label = `${runtime} provider`;
+  if (extracted === null) {
+    throw new LensExecutionRefusedError('malformed_result', `${label} result carries no findings JSON`);
+  }
+  if (!isRecord(extracted)) {
+    throw new LensExecutionRefusedError('malformed_result', `${label} result must be a JSON object`);
+  }
+  const rawFindings = extracted.findings;
+  if (!Array.isArray(rawFindings)) {
+    throw new LensExecutionRefusedError('malformed_result', `${label} result findings must be an array`);
+  }
+  const findings: ExecutedFinding[] = rawFindings.map((entry, index) => {
+    const at = `findings[${index}]`;
+    if (!isRecord(entry)) {
+      throw new LensExecutionRefusedError('malformed_result', `${label} ${at} must be an object`);
+    }
+    if (typeof entry.lens !== 'string' || typeof entry.severity !== 'string' || typeof entry.message !== 'string') {
+      throw new LensExecutionRefusedError('malformed_result', `${label} ${at} needs a string lens, severity and message`);
+    }
+    if (entry.path !== undefined && typeof entry.path !== 'string') {
+      throw new LensExecutionRefusedError('malformed_result', `${label} ${at}.path must be a string when present`);
+    }
+    if (entry.line !== undefined && (typeof entry.line !== 'number' || !Number.isInteger(entry.line))) {
+      throw new LensExecutionRefusedError('malformed_result', `${label} ${at}.line must be an integer when present`);
+    }
+    return {
+      lens: entry.lens as ReviewLens,
+      severity: entry.severity as FindingSeverity,
+      ...(entry.path !== undefined ? { path: entry.path as string } : {}),
+      ...(entry.line !== undefined ? { line: entry.line as number } : {}),
+      message: entry.message,
+    };
+  });
+  return { attestedBy, findings };
+}
+
+/**
+ * The provider adapter for the lens-execution port: spawn the host CLI named
+ * by `runtime` (shell-less argv, never a shell string; today only `claude`,
+ * captured tool-less via `--tools ""`), feed it the composed lens prompt on
+ * stdin, and admit what it prints through the same extraction and shape
+ * checks as the command adapter. Every failure maps onto the closed refusal
+ * set and nothing else: an over-budget prompt is refused before any spawn
+ * (`context_budget_exceeded`), a spawn error or non-zero exit is
+ * `executor_unavailable`, an over-time run is `executor_timeout`, and a
+ * result with no findings JSON (or over the 8 MiB stdout cap) is
+ * `malformed_result`. The adapter only checks shape and field types; the
+ * domain validator owns the lens, severity, message, path and line rules,
+ * exactly as on the command and relay transports.
+ */
+export function createProviderExecutor(options: ProviderExecutorOptions): ExecuteLens {
+  if (options.runtime !== 'claude') {
+    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude)`);
+  }
+  const model = options.model?.trim();
+  const effectiveModel = model !== undefined && model.length > 0 ? model : undefined;
+  const timeoutMs = options.timeoutMs ?? PROVIDER_DEFAULT_TIMEOUT_MS;
+  const [command, ...binArgs] = splitBinCommandLine(options.bin?.trim() ?? CLAUDE_DEFAULT_BIN);
+  if (command === undefined || command.length === 0) {
+    throw new Error(`lens provider \"${options.runtime}\" names no binary: ${JSON.stringify(options.bin)}`);
+  }
+  // The identity is bound to every admitted finding; the 200-character bound
+  // is the finding rule's, so a pathological model name is clipped here
+  // instead of failing admission later (the command adapter does the same).
+  const attestedBy = `provider:${options.runtime}${effectiveModel !== undefined ? `:${effectiveModel}` : ''}`.slice(
+    0,
+    ATTESTED_BY_MAX_CHARS,
+  );
+  const label = `${options.runtime} provider`;
+
+  return async (request: LensExecutionRequest): Promise<LensExecutionResult> => {
+    const prompt = composeLensPrompt(request);
+    const promptBytes = Buffer.byteLength(prompt, 'utf8');
+    if (promptBytes > MAX_PROMPT_BYTES) {
+      throw new LensExecutionRefusedError(
+        'context_budget_exceeded',
+        `composed lens prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
+          'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
+      );
+    }
+    const args = [...binArgs, ...buildClaudeArgs(effectiveModel)];
+    const stdout = await runProvider(command, args, prompt, timeoutMs, label);
+    const text = extractClaudeText(stdout);
+    return parseProviderResult(extractFindingsJson(text), options.runtime, attestedBy);
+  };
+}
+
+/**
+ * Resolve the provider lens executor from the environment. Three variables:
+ * `GENTLE_MCP_LENS_PROVIDER` names the runtime (only `claude` is supported;
+ * trimmed and case-insensitive); `GENTLE_MCP_LENS_PROVIDER_MODEL` optionally
+ * names the model (trimmed); `GENTLE_MCP_LENS_PROVIDER_BIN` optionally names
+ * the binary command line (trimmed, tokenized exactly like the `bin` option:
+ * whitespace tokens, double quotes group one token) — the remedy, reachable
+ * from the shipped edge, for hosts where the bare default name cannot be
+ * spawned shell-less (Windows npm `.cmd`/`.ps1` shims). Bin precedence:
+ * the explicit `bin` override argument wins over
+ * `GENTLE_MCP_LENS_PROVIDER_BIN`, which wins over the default binary name.
+ * Unset or blank provider means no provider executor is configured. An
+ * unknown non-blank provider (including `opencode`, deferred pending a
+ * verified tool-restriction mechanism — see ADR 0039) throws a plain Error
+ * naming it and listing the supported providers: failing loud at startup
+ * beats silently misbinding the reviewer identity.
+ */
+export function providerExecutorFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: { readonly bin?: string; readonly timeoutMs?: number } = {},
+): ExecuteLens | undefined {
+  const raw = env[LENS_PROVIDER_ENV]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  const runtime = raw.toLowerCase();
+  if (runtime !== 'claude') {
+    throw new Error(
+      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude"; refusing to misbind the lens reviewer`,
+    );
+  }
+  const model = env[LENS_PROVIDER_MODEL_ENV]?.trim();
+  const envBin = env[LENS_PROVIDER_BIN_ENV]?.trim();
+  const bin = overrides.bin ?? (envBin !== undefined && envBin.length > 0 ? envBin : undefined);
+  return createProviderExecutor({
+    runtime,
+    ...(bin !== undefined ? { bin } : {}),
+    ...(model !== undefined && model.length > 0 ? { model } : {}),
+    ...(overrides.timeoutMs !== undefined ? { timeoutMs: overrides.timeoutMs } : {}),
+  });
+}

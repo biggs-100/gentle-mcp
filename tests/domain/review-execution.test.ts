@@ -6,6 +6,7 @@ import {
   LensExecutionRefusedError,
   composeLensPrompt,
   composeRefutationPrompt,
+  extractFindingsJson,
   validateExecutedResult,
 } from '../../src/domain/review-execution.ts';
 import { FINDING_SEVERITIES, REVIEW_LENSES } from '../../src/domain/review.ts';
@@ -318,6 +319,63 @@ describe('executed lens result validation', () => {
     assert.match(prompt, /without a shell/i, `prompt must say argv runs without a shell: ${prompt}`);
     assert.match(prompt, /fresh verified probe/i, `prompt must say replay runs in a fresh verified probe tree: ${prompt}`);
     assert.match(prompt, /relative paths/i, `prompt must prefer relative paths in command output: ${prompt}`);
+  });
+
+  test('extractFindingsJson returns the object from direct JSON text', () => {
+    const text = JSON.stringify({ findings: [{ lens: 'risk', severity: 'warning', message: 'direct' }] });
+    assert.deepEqual(extractFindingsJson(text), { findings: [{ lens: 'risk', severity: 'warning', message: 'direct' }] });
+  });
+
+  test('extractFindingsJson extracts findings JSON from a fenced code block', () => {
+    const body = JSON.stringify({ findings: [{ lens: 'risk', severity: 'suggestion', message: 'clean: fenced' }] });
+    assert.deepEqual(extractFindingsJson('```json\n' + body + '\n```'), JSON.parse(body));
+  });
+
+  test('extractFindingsJson takes the last qualifying object from prose-prefixed text', () => {
+    const first = JSON.stringify({ findings: [{ lens: 'risk', severity: 'warning', message: 'first' }] });
+    const last = JSON.stringify({ findings: [{ lens: 'risk', severity: 'blocker', message: 'last wins' }] });
+    assert.deepEqual(extractFindingsJson(`Here is my review: ${first} and also ${last}`), JSON.parse(last));
+  });
+
+  test('extractFindingsJson prefers a fenced findings block over a trailing unfenced example object', () => {
+    const real = JSON.stringify({ findings: [{ lens: 'risk', severity: 'warning', message: 'real fenced answer' }] });
+    const trailing = JSON.stringify({ findings: [{ lens: 'risk', severity: 'warning', message: 'trailing example' }] });
+    const text = '```json\n' + real + '\n```\r\nFor example, a findings object looks like: ' + trailing;
+    assert.deepEqual(extractFindingsJson(text), JSON.parse(real));
+  });
+
+  test('extractFindingsJson scan path rejects a multi-key object that merely carries a findings key', () => {
+    const multiKey = JSON.stringify({
+      findings: [{ lens: 'risk', severity: 'warning', message: 'nested under extra keys' }],
+      extra: 'not the exact {findings} key set',
+    });
+    assert.equal(extractFindingsJson('prose before ' + multiKey + ' prose after'), null);
+  });
+
+  test('extractFindingsJson returns null for brace-flood input without attempting unbalanced spans', () => {
+    // 2 MiB of open braces: no balanced span exists, so the single-pass scan
+    // collects none and attempts no parse. Completion within this runner's
+    // own timeout is the bound (the pre-fix rescan-per-brace took minutes).
+    assert.equal(extractFindingsJson('{'.repeat(2 * 1024 * 1024)), null);
+  });
+
+  test('extractFindingsJson finds findings at the top level of a deeply nested object in prose', () => {
+    let nested: unknown = { leaf: true };
+    for (let depth = 0; depth < 40; depth += 1) nested = { level: nested };
+    const body = JSON.stringify({
+      findings: [{ lens: 'risk', severity: 'suggestion', message: 'deep nesting', meta: nested }],
+    });
+    assert.deepEqual(extractFindingsJson('leading prose ' + body + ' trailing prose'), JSON.parse(body));
+  });
+
+  test('extractFindingsJson returns null when text has only non-findings objects', () => {
+    assert.equal(extractFindingsJson('{"a":1} then {"b":[2,3]} done'), null);
+    assert.equal(extractFindingsJson('[1,2,3]'), null);
+  });
+
+  test('extractFindingsJson returns null for empty text', () => {
+    assert.equal(extractFindingsJson(''), null);
+    assert.equal(extractFindingsJson('   \n\t  '), null);
   });
 
   test('the refusal set is the closed set the service can raise', () => {
