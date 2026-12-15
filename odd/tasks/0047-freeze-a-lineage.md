@@ -8,7 +8,7 @@ R1 · "Freeze a lineage generation counter into every review"
 ## Done when
 
 ## Steps
-- [ ] T1 · Freeze a lineage generation counter into every review   R1
+- [x] T1 · Freeze a lineage generation counter into every review   R1 · tree:e6a2ccd900b10c685c967ebe1060625e2d0de2f5
 
 ## History
 L1 · "Freeze a lineage generation counter into every review"
