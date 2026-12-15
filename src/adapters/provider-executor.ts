@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { LensExecutionRefusedError, MAX_PROMPT_BYTES, composeLensPrompt, extractFindingsJson } from '../domain/review-execution.js';
@@ -9,7 +11,7 @@ import { MAX_RESULT_BYTES } from './command-executor.js';
 /** Default wall clock for one provider lens execution. */
 export const PROVIDER_DEFAULT_TIMEOUT_MS = 300_000;
 
-/** The environment variable that names the provider runtime (only `claude` is supported). */
+/** The environment variable that names the provider runtime (`claude` or `codex`). */
 export const LENS_PROVIDER_ENV = 'GENTLE_MCP_LENS_PROVIDER';
 
 /** The environment variable that optionally names the provider model. */
@@ -31,13 +33,14 @@ const KILL_ESCALATION_MS = 2000;
 const ATTESTED_BY_MAX_CHARS = 200;
 
 /**
- * The provider runtimes this adapter spawns directly. Only `claude`: it is
- * the one host CLI with a verified tool-restriction flag (`--tools ""`
- * disables all tools). OpenCode capture is deferred pending a VERIFIED
- * tool-restriction mechanism (ADR 0039); until then OpenCode hosts use the
- * relay transport (`review_relay_*`), matching the reference product.
+ * The provider runtimes this adapter spawns directly. `claude` is captured
+ * tool-less by flag (`--tools ""` disables all tools, verified in ADR 0039);
+ * `codex` is captured in its read-only sandbox from an empty temp cwd (ADR
+ * 0042). OpenCode capture is deferred pending a VERIFIED tool-restriction
+ * mechanism (ADR 0039); until then OpenCode hosts use the relay transport
+ * (`review_relay_*`), matching the reference product.
  */
-export type ProviderRuntime = 'claude';
+export type ProviderRuntime = 'claude' | 'codex';
 
 export interface ProviderExecutorOptions {
   /** Which host CLI is the reviewer executor. */
@@ -89,6 +92,27 @@ function buildClaudeArgs(model: string | undefined): string[] {
     ...(model !== undefined ? ['--model', model] : []),
     '--tools',
     '',
+  ];
+}
+
+// The codex runtime, finalized against codex-cli 0.144.0's real
+// `codex exec --help` on the host this feature was built on (ADR 0042):
+// `exec` subcommand, prompt read from stdin when no PROMPT argument is given,
+// `-s/--sandbox read-only`, `--ephemeral`, `--skip-git-repo-check`, `-m/--model`,
+// and `-o/--output-last-message <FILE>` for the agent's last message. No
+// prompt positional (stdin delivery), no `--dangerously-*` flags ever.
+const CODEX_DEFAULT_BIN = 'codex';
+
+function buildCodexArgs(model: string | undefined, lastMessagePath: string): string[] {
+  return [
+    'exec',
+    '--sandbox',
+    'read-only',
+    '--ephemeral',
+    '--skip-git-repo-check',
+    '-o',
+    lastMessagePath,
+    ...(model !== undefined ? ['--model', model] : []),
   ];
 }
 
@@ -145,11 +169,17 @@ function runProvider(
   stdinText: string | null,
   timeoutMs: number,
   label: string,
+  cwd?: string,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let child;
     try {
-      child = spawn(command, [...args], { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+      child = spawn(command, [...args], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        windowsHide: true,
+        ...(cwd !== undefined ? { cwd } : {}),
+      });
     } catch (error) {
       reject(new LensExecutionRefusedError('executor_unavailable', `${label} could not be spawned: ${describeError(error)}`));
       return;
@@ -281,11 +311,13 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
 
 /**
  * The provider adapter for the lens-execution port: spawn the host CLI named
- * by `runtime` (shell-less argv, never a shell string; today only `claude`,
- * captured tool-less via `--tools ""`), feed it the composed lens prompt on
- * stdin, and admit what it prints through the same extraction and shape
- * checks as the command adapter. Every failure maps onto the closed refusal
- * set and nothing else: an over-budget prompt is refused before any spawn
+ * by `runtime` (shell-less argv, never a shell string; `claude` captured
+ * tool-less via `--tools ""`, `codex` captured in its read-only sandbox from
+ * a fresh empty temp cwd — see ADR 0042), feed it the composed lens prompt on
+ * stdin, and admit what it prints (claude) or writes to its `-o` last-message
+ * file (codex) through the same extraction and shape checks as the command
+ * adapter. Every failure maps onto the closed refusal set and nothing else:
+ * an over-budget prompt is refused before any spawn
  * (`context_budget_exceeded`), a spawn error or non-zero exit is
  * `executor_unavailable`, an over-time run is `executor_timeout`, and a
  * result with no findings JSON (or over the 8 MiB stdout cap) is
@@ -294,13 +326,14 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
  * exactly as on the command and relay transports.
  */
 export function createProviderExecutor(options: ProviderExecutorOptions): ExecuteLens {
-  if (options.runtime !== 'claude') {
-    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude)`);
+  if (options.runtime !== 'claude' && options.runtime !== 'codex') {
+    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude, codex)`);
   }
   const model = options.model?.trim();
   const effectiveModel = model !== undefined && model.length > 0 ? model : undefined;
   const timeoutMs = options.timeoutMs ?? PROVIDER_DEFAULT_TIMEOUT_MS;
-  const [command, ...binArgs] = splitBinCommandLine(options.bin?.trim() ?? CLAUDE_DEFAULT_BIN);
+  const defaultBin = options.runtime === 'codex' ? CODEX_DEFAULT_BIN : CLAUDE_DEFAULT_BIN;
+  const [command, ...binArgs] = splitBinCommandLine(options.bin?.trim() ?? defaultBin);
   if (command === undefined || command.length === 0) {
     throw new Error(`lens provider \"${options.runtime}\" names no binary: ${JSON.stringify(options.bin)}`);
   }
@@ -323,6 +356,42 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
           'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
       );
     }
+    if (options.runtime === 'codex') {
+      // A fresh empty temp dir per execution is the spawn cwd and holds the
+      // `-o` last-message file. The composed prompt already embeds patch +
+      // manifest, so the reviewer needs no live worktree; running in an empty
+      // dir blinds repo reads by USAGE (the sandbox still permits reads —
+      // ADR 0042 names that residual plainly). The dir is removed in
+      // `finally` on every outcome, after the child has settled on close.
+      let tempDir: string;
+      try {
+        tempDir = await mkdtemp(join(tmpdir(), 'gentle-mcp-codex-'));
+      } catch (error) {
+        throw new LensExecutionRefusedError(
+          'executor_unavailable',
+          `${label} could not create its temp working directory: ${describeError(error)}`,
+        );
+      }
+      const lastMessagePath = join(tempDir, 'last-message.txt');
+      try {
+        const args = [...binArgs, ...buildCodexArgs(effectiveModel, lastMessagePath)];
+        // Stdout is kept only for error tails inside the runner (non-zero
+        // exit, timeout, stdout cap); the admitted result comes from `-o`.
+        await runProvider(command, args, prompt, timeoutMs, label, tempDir);
+        let text: string;
+        try {
+          text = await readFile(lastMessagePath, 'utf8');
+        } catch {
+          throw new LensExecutionRefusedError(
+            'malformed_result',
+            `${label} result file is missing or unreadable after a successful exit`,
+          );
+        }
+        return parseProviderResult(extractFindingsJson(text), options.runtime, attestedBy);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
     const args = [...binArgs, ...buildClaudeArgs(effectiveModel)];
     const stdout = await runProvider(command, args, prompt, timeoutMs, label);
     const text = extractClaudeText(stdout);
@@ -332,7 +401,7 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
 
 /**
  * Resolve the provider lens executor from the environment. Three variables:
- * `GENTLE_MCP_LENS_PROVIDER` names the runtime (only `claude` is supported;
+ * `GENTLE_MCP_LENS_PROVIDER` names the runtime (`claude` or `codex`;
  * trimmed and case-insensitive); `GENTLE_MCP_LENS_PROVIDER_MODEL` optionally
  * names the model (trimmed); `GENTLE_MCP_LENS_PROVIDER_BIN` optionally names
  * the binary command line (trimmed, tokenized exactly like the `bin` option:
@@ -354,9 +423,9 @@ export function providerExecutorFromEnv(
   const raw = env[LENS_PROVIDER_ENV]?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
   const runtime = raw.toLowerCase();
-  if (runtime !== 'claude') {
+  if (runtime !== 'claude' && runtime !== 'codex') {
     throw new Error(
-      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude"; refusing to misbind the lens reviewer`,
+      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude", "codex"; refusing to misbind the lens reviewer`,
     );
   }
   const model = env[LENS_PROVIDER_MODEL_ENV]?.trim();

@@ -4354,6 +4354,37 @@ describe('provider review executor adapter', () => {
     ].join('\n');
   }
 
+  // Fake codex: reads the prompt from stdin, resolves the `-o` path from its
+  // own argv, records argv/cwd to a marker file, emits stdout noise, and
+  // writes the configured text to the `-o` file ONLY when the stdin prompt
+  // carries the lens-instruction marker and the patch — proving stdin
+  // delivery (a prompt passed any other way yields no findings JSON).
+  function codexFake(textToWrite: string): { file: string; marker: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-codex-'));
+    const file = join(dir, 'fake-codex.mjs');
+    const marker = join(dir, 'codex-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        "  const outIdx = process.argv.indexOf('-o');",
+        "  const outPath = outIdx >= 0 ? process.argv[outIdx + 1] : null;",
+        `  writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), outPath }));`,
+        "  process.stdout.write('codex stdout noise\\n');",
+        "  const sawPrompt = input.includes('You are executing one review lens: reliability.') && input.includes('+const x = 1;');",
+        '  if (!outPath) { process.exit(4); }',
+        `  writeFileSync(outPath, sawPrompt ? ${JSON.stringify(textToWrite)} : 'prose without findings');`,
+        '});',
+        '',
+      ].join('\n'),
+    );
+    return { file, marker };
+  }
+
   test('a claude provider fake emitting an --output-format json envelope admits its findings', async () => {
     const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
     const findings = [{ lens: 'reliability', severity: 'warning', message: 'fake claude finding' }];
@@ -4397,11 +4428,112 @@ describe('provider review executor adapter', () => {
     assert.equal(result.findings[0].message, 'model:fake-model-1');
   });
 
+  test('a codex provider fake reading stdin and writing the -o file admits its findings with attestedBy provider:codex', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file, marker } = codexFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'warning', message: 'fake codex finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:codex');
+    assert.deepEqual(result.findings, [{ lens: 'reliability', severity: 'warning', message: 'fake codex finding' }]);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { argv: string[]; cwd: string; outPath: string };
+    assert.equal(recorded.argv[0], 'exec');
+    const sandboxIdx = recorded.argv.indexOf('--sandbox');
+    assert.ok(sandboxIdx >= 0 && recorded.argv[sandboxIdx + 1] === 'read-only', `argv: ${recorded.argv.join(' ')}`);
+    assert.ok(recorded.argv.includes('--ephemeral'), `argv: ${recorded.argv.join(' ')}`);
+    assert.ok(recorded.argv.includes('--skip-git-repo-check'), `argv: ${recorded.argv.join(' ')}`);
+    assert.ok(recorded.argv.includes('-o'), `argv: ${recorded.argv.join(' ')}`);
+    assert.ok(!recorded.argv.some((arg) => arg.includes('You are executing one review lens')), 'the prompt must travel on stdin, never argv');
+    assert.ok(!recorded.argv.some((arg) => arg.startsWith('--dangerously')), `argv: ${recorded.argv.join(' ')}`);
+    assert.equal(dirname(recorded.outPath), recorded.cwd, 'the -o last-message file must live inside the per-execution temp cwd');
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after success');
+  });
+
+  test('a codex provider executor with a model option attests provider:codex:<model> and passes --model', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file, marker } = codexFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'fake codex model finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file), model: 'fake-codex-model-1' });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:codex:fake-codex-model-1');
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { argv: string[] };
+    const modelIdx = recorded.argv.indexOf('--model');
+    assert.ok(modelIdx >= 0 && recorded.argv[modelIdx + 1] === 'fake-codex-model-1', `argv: ${recorded.argv.join(' ')}`);
+  });
+
+  test('a codex provider fake exiting non-zero is refused as executor_unavailable', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript("process.stderr.write('fake codex boom');\nprocess.exit(3);\n");
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /executor_unavailable/);
+  });
+
+  test('a codex provider fake writing prose without findings JSON to the -o file is refused as malformed_result', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file } = codexFake('I reviewed it in prose and found nothing to encode.');
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('a codex provider fake that never writes the -o file but exits 0 is refused as malformed_result', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => { process.stdout.write('noise with no -o write\\n'); });",
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('a sleeping codex provider fake is refused as executor_timeout and its temp cwd is removed after the refusal', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-codex-sleep-'));
+    const file = join(dir, 'fake-codex-sleep.mjs');
+    const marker = join(dir, 'cwd-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ cwd: process.cwd() }));`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file), timeoutMs: 2000 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { cwd: string };
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after a timeout refusal');
+  });
+
+  test('an over-budget prompt is refused as context_budget_exceeded before the codex binary is spawned', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-codex-'));
+    const marker = join(dir, 'spawned.marker');
+    const file = join(dir, 'fake-codex.mjs');
+    writeFileSync(
+      file,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'spawned');\nsetInterval(() => {}, 1000);\n`,
+    );
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    await assert.rejects(
+      () => execute({ ...REQUEST, patch: 'x'.repeat(4 * 1024 * 1024 + 1) }),
+      /context_budget_exceeded/,
+    );
+    assert.equal(existsSync(marker), false, 'the fake codex binary must never be spawned over budget');
+  });
+
   test('provider env resolution: opencode throws the unknown-provider error instead of spawning a tool-capable agent', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
     assert.throws(
       () => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'opencode' }),
-      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude"/,
+      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude", "codex"/,
     );
   });
 
@@ -4502,7 +4634,26 @@ describe('provider review executor adapter', () => {
 
   test('provider env resolution: an unknown non-blank provider throws naming it and listing supported providers', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
-    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'codex' }), /"codex".*supported providers are "claude"/);
+    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'bogus' }), /"bogus".*supported providers are "claude", "codex"/);
+  });
+
+  test('provider env resolution: codex resolves case-insensitively with whitespace tolerated', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'codex' }), 'function');
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '  CoDeX  ' }), 'function');
+  });
+
+  test('provider env resolution: GENTLE_MCP_LENS_PROVIDER_BIN reaches a codex executor with no overrides', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file } = codexFake(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'env codex bin fake' }] }));
+    const execute = providerExecutorFromEnv({
+      GENTLE_MCP_LENS_PROVIDER: 'codex',
+      GENTLE_MCP_LENS_PROVIDER_BIN: `  ${fakeBin(file)}  `,
+    });
+    assert.equal(typeof execute, 'function');
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:codex');
+    assert.equal(result.findings[0].message, 'env codex bin fake');
   });
 
   test('provider env resolution: the model env reaches attestedBy through a fake provider binary', async () => {
@@ -4537,6 +4688,15 @@ describe('provider review executor adapter', () => {
     const r = spawnSync('claude', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
     if (r.error !== undefined || r.status !== 0) {
       t.skip(`claude is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
+      return;
+    }
+    assert.equal(r.status, 0);
+  });
+
+  test('provider invocability probe: codex --version exits 0 when resolvable (invocability only, NOT live capture)', (t) => {
+    const r = spawnSync('codex', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
+    if (r.error !== undefined || r.status !== 0) {
+      t.skip(`codex is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
       return;
     }
     assert.equal(r.status, 0);
