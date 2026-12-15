@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
@@ -17,6 +17,14 @@ import {
   type InstalledFileRecord,
   type KeptModifiedFile,
 } from '../domain/install-ledger.js';
+import {
+  BACKUP_RETENTION_DEFAULT,
+  planRetention,
+  sortBackupsNewestFirst,
+  type BackupFileRecord,
+  type BackupManifest,
+  type BackupRecord,
+} from '../domain/backup-policy.js';
 import {
   mergeClaudeConfig,
   mergeOpenCodeConfig,
@@ -58,6 +66,10 @@ export interface SetupOptions {
   registerContext7?: boolean;
   /** Context7 endpoint URL; defaults to https://mcp.context7.com/mcp. */
   context7Url?: string;
+  /** Root holding the per-host managed-backup directories; defaults beside the host config. */
+  backupsDir?: string;
+  /** Unpinned managed backups retained per host after this setup; defaults to BACKUP_RETENTION_DEFAULT. */
+  backupRetentionKeep?: number;
 }
 
 export interface SetupResult {
@@ -67,6 +79,12 @@ export interface SetupResult {
   changed: boolean;
   dryRun: boolean;
   backupPath?: string;
+  /** Managed backup this run created (ADR 0040); absent when nothing changed. */
+  backupId?: string;
+  /** Managed backups pruned by retention after this run, oldest first. */
+  backupsPruned?: string[];
+  /** Non-fatal problems after a successful setup (e.g. retention pruning failed). */
+  warnings?: string[];
   pluginPath?: string;
   pluginRemoved?: boolean;
   pluginKept?: boolean;
@@ -214,6 +232,537 @@ function sha256FileHex(path: string): string {
 
 function backupPathFor(configPath: string, nowIso: string): string {
   return `${configPath}.bak-${nowIso.replace(/[^0-9A-Za-z-]/g, '-')}`;
+}
+
+/* ------------------------------------------------------------------ *
+ * Managed setup backups (ADR 0040).
+ *
+ * From this feature on, a setup that is about to write snapshots every
+ * destination it will touch (the merged config when it changes, plus the
+ * wholesale plugin/skill copies when they change) into a per-host managed
+ * backups root: `<backupsRoot>/<backupId>/files/<n>` plus that backup's own
+ * `manifest.json`, and one host `manifest.json` listing every retained
+ * backup with the SHA-256 of its backed-up bytes. The manifest lives WITH
+ * the backups, never in project state, so it survives state loss. The
+ * legacy `<config>.bak-<ts>` snapshot setup has always taken beside the
+ * config is kept untouched for compatibility and is invisible here: no
+ * provable bytes, no list entry, no prune, no restore.
+ * ------------------------------------------------------------------ */
+
+export interface BackupServiceOptions {
+  projectPath?: string;
+  configPath?: string;
+  /** Plugins directory holding the copied plugin file; defaults beside the host config layout, as in setup. */
+  pluginsDir?: string;
+  /** Skills root setup copies into; defaults to `<configDir>/skills`, as in setup. */
+  skillsDir?: string;
+  /** Root holding the per-host backup directories; defaults beside the host config. */
+  backupsDir?: string;
+  store?: StateStore;
+  now?: Date;
+  /** Unpinned backups retained per host; defaults to BACKUP_RETENTION_DEFAULT. */
+  backupRetentionKeep?: number;
+}
+
+export interface BackupSummary {
+  host: SetupHost;
+  id: string;
+  createdAt: string;
+  pinned: boolean;
+  fileCount: number;
+  files: BackupFileRecord[];
+}
+
+export interface RestoreBackupOptions extends BackupServiceOptions {
+  backupId?: string;
+  dryRun?: boolean;
+}
+
+export interface RestoreResult {
+  host: SetupHost;
+  backupId: string;
+  dryRun: boolean;
+  /** Destinations written (or, on dry-run, that would be written) from backup bytes. */
+  restored: string[];
+  /** Destinations removed because they did not exist before the snapshot. */
+  removed: string[];
+  /** Ledgered destinations the user modified since setup: preserved byte-identical. */
+  keptModified: KeptModifiedFile[];
+  /** Destinations that did not exist before the snapshot and are already gone. */
+  alreadyAbsent: string[];
+  /**
+   * Whether ledger protection was actually available for this restore:
+   * `'active'` only when a setup record for this host was loaded from the
+   * named project state; otherwise `'unavailable'` and user-modified
+   * wholesale files are overwritten/removed without the preservation guard.
+   */
+  ledgerProtection: 'active' | 'unavailable';
+}
+
+const BACKUP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function assertBackupHost(host: string): SetupHost {
+  if (host === 'claude' || host === 'opencode') return host;
+  throw new Error(`unknown host ${host} (expected claude|opencode)`);
+}
+
+/** The per-host managed-backups root: beside the host config, like the legacy `.bak` snapshots. */
+function backupsRootFor(host: SetupHost, opts: BackupServiceOptions): string {
+  if (opts.backupsDir !== undefined) return join(resolve(opts.backupsDir), host);
+  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+  return join(dirname(configPath), '.gentle-mcp-backups', host);
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseBackupManifest(raw: unknown, manifestPath: string): BackupManifest {
+  const invalid = (reason: string): Error => new Error(`invalid backup manifest at ${manifestPath}: ${reason}`);
+  if (!isRecordValue(raw) || !Array.isArray(raw.backups)) throw invalid('expected an object with a backups array');
+  const seen = new Set<string>();
+  const backups: BackupRecord[] = (raw.backups as unknown[]).map((entry, index) => {
+    const at = `backups[${index}]`;
+    if (!isRecordValue(entry)) throw invalid(`${at} must be an object`);
+    if (typeof entry.id !== 'string' || !BACKUP_ID_RE.test(entry.id)) throw invalid(`${at}.id must be a safe backup id`);
+    if (seen.has(entry.id)) throw invalid(`duplicate backup id ${entry.id}`);
+    seen.add(entry.id);
+    if (typeof entry.createdAt !== 'string' || entry.createdAt.length === 0) throw invalid(`${at}.createdAt must be a string`);
+    if (typeof entry.pinned !== 'boolean') throw invalid(`${at}.pinned must be a boolean`);
+    if (typeof entry.host !== 'string' || entry.host.length === 0) throw invalid(`${at}.host must be a string`);
+    if (!Array.isArray(entry.files)) throw invalid(`${at}.files must be an array`);
+    const files: BackupFileRecord[] = (entry.files as unknown[]).map((file, fileIndex) => {
+      const fileAt = `${at}.files[${fileIndex}]`;
+      if (!isRecordValue(file)) throw invalid(`${fileAt} must be an object`);
+      if (typeof file.path !== 'string' || file.path.length === 0) throw invalid(`${fileAt}.path must be a non-empty string`);
+      if (typeof file.backupPath !== 'string') throw invalid(`${fileAt}.backupPath must be a string`);
+      if (typeof file.sha256 !== 'string' || !(file.sha256 === '' || /^[0-9a-f]{64}$/.test(file.sha256))) {
+        throw invalid(`${fileAt}.sha256 must be '' or a lowercase 64-hex digest`);
+      }
+      if (typeof file.existedBefore !== 'boolean') throw invalid(`${fileAt}.existedBefore must be a boolean`);
+      return { path: file.path, backupPath: file.backupPath, sha256: file.sha256, existedBefore: file.existedBefore };
+    });
+    return { id: entry.id, createdAt: entry.createdAt, pinned: entry.pinned, host: entry.host, files };
+  });
+  return { backups };
+}
+
+function loadManifest(root: string): BackupManifest {
+  const manifestPath = join(root, 'manifest.json');
+  if (!existsSync(manifestPath)) return { backups: [] };
+  return parseBackupManifest(JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown, manifestPath);
+}
+
+function saveManifest(root: string, manifest: BackupManifest): void {
+  atomicWrite(join(root, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+/**
+ * The one platform-aware normalization every destination comparison in
+ * restore goes through (ADR 0040): the resolved absolute path, case-folded
+ * on win32 where a case variant names the same physical file. Elsewhere
+ * case is significant — a case variant is a different file and must not
+ * fold. An exact-string comparison against a stored path would let a
+ * case-variant manifest destination slip past the ledger guard on win32
+ * even though confinement (correctly) folds.
+ */
+function normalizePathForComparison(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const r = normalizePathForComparison(root);
+  const c = normalizePathForComparison(candidate);
+  return c === r || c.startsWith(r + sep);
+}
+
+/**
+ * Restore confinement (ADR 0040): a recorded destination is legal only when
+ * it is one of the roots setup itself writes to for this host — the merged
+ * config file itself, plus (opencode only) the copied plugin path and
+ * everything under the host skills directory. A hand-edited manifest with
+ * self-consistent bytes and hash must not be able to steer restore writes
+ * or deletions to arbitrary absolute paths outside those roots.
+ */
+function isAllowedBackupDestination(host: SetupHost, opts: BackupServiceOptions, destination: string): boolean {
+  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+  const resolved = resolve(destination);
+  const samePath = (a: string, b: string): boolean =>
+    normalizePathForComparison(a) === normalizePathForComparison(b);
+  if (samePath(resolved, configPath)) return true;
+  if (host === 'opencode') {
+    const pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
+    if (samePath(resolved, pluginPath)) return true;
+    const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
+    if (isPathInside(skillsRoot, resolved) && !samePath(resolved, skillsRoot)) return true;
+  }
+  return false;
+}
+
+/**
+ * The physical location of a path: `realpath` of the file itself when it
+ * exists (resolving a symlinked final component too), else `realpath` of
+ * its nearest existing ancestor joined with the remaining segments. This
+ * is the authority lexical confinement cannot be: a directory junction
+ * planted inside an owned root resolves here to where writes and removals
+ * would actually land.
+ */
+function physicalLocation(path: string): string {
+  const resolved = resolve(path);
+  let current = resolved;
+  const remainder: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    remainder.unshift(basename(current));
+    current = parent;
+  }
+  const real = realpathSync(current);
+  return remainder.length === 0 ? real : join(real, ...remainder);
+}
+
+/**
+ * Physical confinement at restore VERIFY (ADR 0040), on top of the lexical
+ * checks: the destination's real location must stay inside the realpath of
+ * its owning root — the skills root realpath for subtree destinations, or,
+ * for the exact config/plugin files, the expected location (realpath of
+ * the containing directory plus the file name, so a symlinked final
+ * component resolving elsewhere refuses). Comparing realpath-to-realpath
+ * keeps legitimate layouts whose roots sit under symlinked directories
+ * (macOS `/var` -> `/private/var` style) passing.
+ */
+function assertBackupDestinationPhysicallyConfined(
+  host: SetupHost,
+  opts: BackupServiceOptions,
+  backupId: string,
+  destination: string,
+): void {
+  const outside = (): Error =>
+    new Error(
+      `backup verification failed: destination for backup ${backupId} is outside the owned roots for host ${host}: ${destination}`,
+    );
+  try {
+    const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+    const physicalDestination = physicalLocation(destination);
+    const samePath = (a: string, b: string): boolean =>
+      normalizePathForComparison(a) === normalizePathForComparison(b);
+    const expectedFileLocation = (filePath: string): string =>
+      join(physicalLocation(dirname(filePath)), basename(filePath));
+    if (samePath(destination, configPath)) {
+      if (!samePath(physicalDestination, expectedFileLocation(configPath))) throw outside();
+      return;
+    }
+    if (host === 'opencode') {
+      const pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
+      if (samePath(destination, pluginPath)) {
+        if (!samePath(physicalDestination, expectedFileLocation(pluginPath))) throw outside();
+        return;
+      }
+      const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
+      const realSkillsRoot = physicalLocation(skillsRoot);
+      if (isPathInside(realSkillsRoot, physicalDestination) && !samePath(physicalDestination, realSkillsRoot)) return;
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('backup verification failed:')) throw error;
+    throw outside();
+  }
+  throw outside();
+}
+
+function backupDirFor(root: string, backupId: string): string {
+  if (!BACKUP_ID_RE.test(backupId)) throw new Error(`invalid backup id ${backupId}`);
+  const dir = join(resolve(root), backupId);
+  if (dirname(dir) !== resolve(root)) throw new Error(`backup id ${backupId} escapes the backups root`);
+  return dir;
+}
+
+function storedPathFor(root: string, record: BackupRecord, file: BackupFileRecord): string {
+  const backupDir = backupDirFor(root, record.id);
+  const stored = resolve(backupDir, file.backupPath);
+  if (!isPathInside(backupDir, stored)) {
+    throw new Error(`backup verification failed: backed-up path for ${file.path} escapes its backup directory`);
+  }
+  return stored;
+}
+
+function nextBackupId(root: string, manifest: BackupManifest, nowIso: string): string {
+  const prefix = nowIso.replace(/[^0-9A-Za-z-]/g, '-');
+  let seq = 0;
+  for (const record of manifest.backups) {
+    if (!record.id.startsWith(`${prefix}-`)) continue;
+    const tail = Number.parseInt(record.id.slice(prefix.length + 1), 10);
+    if (Number.isInteger(tail) && tail >= seq) seq = tail + 1;
+  }
+  let candidate = `${prefix}-${String(seq).padStart(6, '0')}`;
+  while (existsSync(join(root, candidate)) || manifest.backups.some((b) => b.id === candidate)) {
+    seq += 1;
+    candidate = `${prefix}-${String(seq).padStart(6, '0')}`;
+  }
+  return candidate;
+}
+
+interface SnapshotDestination {
+  path: string;
+  existed: boolean;
+}
+
+/** Snapshot the given destinations (taken BEFORE any write) and record them in the host manifest. */
+function createManagedBackup(host: SetupHost, root: string, destinations: readonly SnapshotDestination[], nowIso: string): BackupRecord {
+  const manifest = loadManifest(root);
+  const id = nextBackupId(root, manifest, nowIso);
+  const dir = join(root, id);
+  mkdirSync(join(dir, 'files'), { recursive: true });
+  const files: BackupFileRecord[] = destinations.map((dest, index) => {
+    if (!dest.existed) return { path: dest.path, backupPath: '', sha256: '', existedBefore: false };
+    const backupPath = `files/${index}`;
+    copyFileSync(dest.path, join(dir, backupPath));
+    return { path: dest.path, backupPath, sha256: sha256FileHex(dest.path), existedBefore: true };
+  });
+  const record: BackupRecord = { id, createdAt: nowIso, pinned: false, host, files };
+  atomicWrite(join(dir, 'manifest.json'), `${JSON.stringify(record, null, 2)}\n`);
+  saveManifest(root, { backups: [...manifest.backups, record] });
+  return record;
+}
+
+/**
+ * Remove one backup, manifest-first (the order pruning uses): the filtered
+ * manifest is persisted BEFORE the directory is deleted, so a manifest-save
+ * failure leaves directory and entry consistent together — never a ghost
+ * entry listing a backup whose directory is gone. If the directory removal
+ * then fails, only an invisible orphan directory remains.
+ */
+function removeBackupRecord(root: string, backupId: string): void {
+  const dir = backupDirFor(root, backupId);
+  const manifest = loadManifest(root);
+  saveManifest(root, { backups: manifest.backups.filter((b) => b.id !== backupId) });
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** Best-effort removal of a backup a failed setup just created: dir plus manifest entry. */
+function discardManagedBackup(root: string, backupId: string): void {
+  try {
+    removeBackupRecord(root, backupId);
+  } catch {
+    // Never mask the setup failure that triggered the rollback. A failed
+    // manifest save leaves dir and entry consistent (removeBackupRecord
+    // deletes the directory only after that save succeeds).
+  }
+}
+
+/**
+ * Apply the retention policy to one host manifest; returns the pruned ids,
+ * oldest first. The filtered manifest is persisted BEFORE any directory is
+ * deleted: a failure in between can leave orphan directories (invisible to
+ * list/restore, which read the manifest), never ghost entries listing
+ * backups whose directories are gone.
+ */
+function pruneManagedBackups(root: string, keep: number, protectedBackupId?: string): string[] {
+  const manifest = loadManifest(root);
+  const { pruneIds } = planRetention(manifest.backups, keep, protectedBackupId);
+  if (pruneIds.length === 0) return pruneIds;
+  saveManifest(root, { backups: manifest.backups.filter((b) => !pruneIds.includes(b.id)) });
+  for (const id of pruneIds) rmSync(backupDirFor(root, id), { recursive: true, force: true });
+  return pruneIds;
+}
+
+function summaryOf(host: SetupHost, record: BackupRecord): BackupSummary {
+  return {
+    host,
+    id: record.id,
+    createdAt: record.createdAt,
+    pinned: record.pinned,
+    fileCount: record.files.length,
+    files: record.files.map((file) => ({ ...file })),
+  };
+}
+
+function findBackup(manifest: BackupManifest, host: SetupHost, backupId: string | undefined): BackupRecord {
+  if (backupId === undefined) {
+    const newest = sortBackupsNewestFirst(manifest.backups)[0];
+    if (newest === undefined) throw new Error(`no managed backups for host ${host}`);
+    return newest;
+  }
+  const found = manifest.backups.find((b) => b.id === backupId);
+  if (found === undefined) throw new Error(`unknown backup ${backupId} for host ${host}`);
+  return found;
+}
+
+/** Managed backups retained for a host, newest first. Legacy `.bak` files are never listed. */
+export async function listBackups(host: SetupHost, opts: BackupServiceOptions = {}): Promise<BackupSummary[]> {
+  const kind = assertBackupHost(host);
+  const manifest = loadManifest(backupsRootFor(kind, opts));
+  return sortBackupsNewestFirst(manifest.backups).map((record) => summaryOf(kind, record));
+}
+
+function writeBytesAtomic(path: string, bytes: Buffer) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.tmp-${process.pid}`;
+  try {
+    writeFileSync(temp, bytes);
+    renameSync(temp, path);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Temp already gone; surface the original error.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Restore a managed backup (the newest by default). Phase one verifies every
+ * backed-up file against its manifest hash and refuses before writing a
+ * single byte on any mismatch; phase two writes the snapshot back, except
+ * for ledgered destinations the user has modified since setup — those are
+ * preserved byte-identical and reported kept-modified, never overwritten.
+ */
+export async function restoreBackup(host: SetupHost, opts: RestoreBackupOptions = {}): Promise<RestoreResult> {
+  const kind = assertBackupHost(host);
+  const root = backupsRootFor(kind, opts);
+  const manifest = loadManifest(root);
+  const record = findBackup(manifest, kind, opts.backupId);
+  backupDirFor(root, record.id);
+
+  // VERIFY: every backed-up byte must hash to the manifest before anything moves.
+  const storedByDestination = new Map<string, string>();
+  for (const file of record.files) {
+    if (!isAbsolute(file.path)) {
+      throw new Error(`backup verification failed: destination for backup ${record.id} is not an absolute path: ${file.path}`);
+    }
+    if (!isAllowedBackupDestination(kind, opts, file.path)) {
+      throw new Error(
+        `backup verification failed: destination for backup ${record.id} is outside the owned roots for host ${kind}: ${file.path}`,
+      );
+    }
+    // Physical confinement is the authority (ADR 0040): lexical checks pass
+    // a destination routed through a junction planted inside an owned
+    // root, so every record — writes and existedBefore:false removals
+    // alike — must also stay inside its root's realpath, before any write.
+    assertBackupDestinationPhysicallyConfined(kind, opts, record.id, file.path);
+    if (!file.existedBefore) {
+      // A genuine removal record carries no backed-up bytes (creation writes
+      // sha256:'' and backupPath:''). Enforce it here, before any write: an
+      // entry claiming a hash would defeat the kept-modified guard below,
+      // which compares the destination's current hash against this manifest
+      // hash — a hand-edited entry could match a user-modified file's bytes
+      // and get them unlinked.
+      if (file.sha256 !== '' || file.backupPath !== '') {
+        throw new Error(
+          `backup verification failed: ${file.path} did not exist before the snapshot but records backed-up bytes (sha256 and backupPath must be empty)`,
+        );
+      }
+      continue;
+    }
+    if (file.backupPath.length === 0) {
+      throw new Error(`backup verification failed: ${file.path} existed before the snapshot but has no backed-up bytes`);
+    }
+    const stored = storedPathFor(root, record, file);
+    storedByDestination.set(file.path, stored);
+    if (!existsSync(stored)) {
+      throw new Error(`backup verification failed: missing backed-up file for ${file.path} (${stored})`);
+    }
+    const actual = sha256FileHex(stored);
+    if (actual !== file.sha256) {
+      throw new Error(`backup verification failed: hash mismatch for ${file.path} (${stored}): manifest ${file.sha256}, on disk ${actual}`);
+    }
+  }
+
+  // PLAN: classify every destination before writing any of them. The 0056
+  // ledger, when state recorded one, proves which current bytes are still
+  // setup's; a ledgered destination whose bytes differ from BOTH the ledger
+  // hash and the backup hash is the user's now and is kept untouched.
+  const store = opts.store ?? new JsonStateStore();
+  const ledger = new Map<string, string>();
+  // Ledger protection is reported honestly: it is active only when a setup
+  // record for this host was actually loaded from the named project state.
+  // With no projectPath, or a project holding no such record, the ledger is
+  // empty and wholesale files lose the preservation guard (documented
+  // pre-ledger semantics) — the result must say so instead of staying silent.
+  let ledgerProtection: RestoreResult['ledgerProtection'] = 'unavailable';
+  if (opts.projectPath !== undefined) {
+    const state = store.load(resolve(opts.projectPath));
+    const setupRecord = state?.setups[kind];
+    if (setupRecord !== undefined) ledgerProtection = 'active';
+    for (const entry of setupRecord?.installedFiles ?? []) {
+      ledger.set(normalizePathForComparison(entry.path), entry.sha256);
+    }
+  }
+  const restored: string[] = [];
+  const removed: string[] = [];
+  const keptModified: KeptModifiedFile[] = [];
+  const alreadyAbsent: string[] = [];
+  interface PlannedWrite { file: BackupFileRecord; action: 'restore' | 'remove' | 'keep' | 'absent' }
+  const planned: PlannedWrite[] = [];
+  for (const file of record.files) {
+    const destExists = existsSync(file.path);
+    if (destExists && !statSync(file.path).isFile()) {
+      throw new Error(`backup restore refused: destination is not a file: ${file.path}`);
+    }
+    const currentHash = destExists ? sha256FileHex(file.path) : null;
+    const ledgerHash = ledger.get(normalizePathForComparison(file.path));
+    if (
+      destExists &&
+      currentHash !== null &&
+      ledgerHash !== undefined &&
+      currentHash !== ledgerHash &&
+      currentHash !== file.sha256
+    ) {
+      keptModified.push({ path: file.path, expectedSha256: ledgerHash, actualSha256: currentHash });
+      planned.push({ file, action: 'keep' });
+    } else if (file.existedBefore) {
+      restored.push(file.path);
+      planned.push({ file, action: 'restore' });
+    } else if (destExists) {
+      removed.push(file.path);
+      planned.push({ file, action: 'remove' });
+    } else {
+      alreadyAbsent.push(file.path);
+      planned.push({ file, action: 'absent' });
+    }
+  }
+
+  const dryRun = opts.dryRun ?? false;
+  if (!dryRun) {
+    for (const { file, action } of planned) {
+      if (action === 'restore') writeBytesAtomic(file.path, readFileSync(storedByDestination.get(file.path)!));
+      else if (action === 'remove' && existsSync(file.path)) unlinkSync(file.path);
+    }
+  }
+  return { host: kind, backupId: record.id, dryRun, restored, removed, keptModified, alreadyAbsent, ledgerProtection };
+}
+
+/** Delete one managed backup: directory plus manifest entry. Pinned backups refuse. */
+export async function deleteBackup(
+  host: SetupHost,
+  opts: BackupServiceOptions & { backupId: string },
+): Promise<{ host: SetupHost; backupId: string; deleted: true }> {
+  const kind = assertBackupHost(host);
+  if (!opts.backupId) throw new Error('deleteBackup requires a backupId');
+  const root = backupsRootFor(kind, opts);
+  const manifest = loadManifest(root);
+  const record = findBackup(manifest, kind, opts.backupId);
+  if (record.pinned) throw new Error(`backup ${record.id} is pinned; unpin it before deleting`);
+  removeBackupRecord(root, record.id);
+  return { host: kind, backupId: record.id, deleted: true };
+}
+
+/** Pin or unpin one managed backup; pinned backups are exempt from retention pruning. */
+export async function setBackupPinned(
+  host: SetupHost,
+  opts: BackupServiceOptions & { backupId: string; pinned: boolean },
+): Promise<BackupSummary> {
+  const kind = assertBackupHost(host);
+  if (!opts.backupId) throw new Error('setBackupPinned requires a backupId');
+  const root = backupsRootFor(kind, opts);
+  const manifest = loadManifest(root);
+  const record = findBackup(manifest, kind, opts.backupId);
+  const updated: BackupRecord = { ...record, pinned: opts.pinned };
+  saveManifest(root, { backups: manifest.backups.map((b) => (b.id === record.id ? updated : b)) });
+  const dir = backupDirFor(root, record.id);
+  if (existsSync(dir)) atomicWrite(join(dir, 'manifest.json'), `${JSON.stringify(updated, null, 2)}\n`);
+  return summaryOf(kind, updated);
 }
 
 function serialize(config: ConfigObject): string {
@@ -450,6 +999,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   }
 
   let backupPath: string | undefined;
+  let managedBackup: BackupRecord | undefined;
+  const managedBackupsRoot = backupsRootFor(host, { configPath, backupsDir: opts.backupsDir });
   // Writes, verification and the state save share one try: a failure in any
   // phase (including the writes themselves) rolls every byte back, so a
   // failed setup never leaves live entries without an ownership record.
@@ -490,6 +1041,18 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     store.save(projectRoot, next);
   };
   try {
+    // Managed snapshot (ADR 0040) BEFORE any write: the exact prior state of
+    // every destination this run is about to change — the merged config when
+    // it changes, the copied plugin and skill files when they change. The
+    // legacy `<config>.bak-<ts>` copy below is kept untouched alongside it.
+    const snapshotDestinations: SnapshotDestination[] = [
+      ...(configChanged ? [{ path: configPath, existed: existing.exists }] : []),
+      ...(plugin?.changed ? [{ path: plugin.pluginPath, existed: plugin.previous !== undefined }] : []),
+      ...skillPlan.filter((file) => file.changed).map((file) => ({ path: file.destPath, existed: file.previous !== undefined })),
+    ];
+    if (snapshotDestinations.length > 0) {
+      managedBackup = createManagedBackup(host, managedBackupsRoot, snapshotDestinations, nowIso);
+    }
     if (configChanged) {
       if (existing.exists) {
         backupPath = backupPathFor(configPath, nowIso);
@@ -513,6 +1076,9 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     if (store.withLock) store.withLock(projectRoot, saveRecord);
     else saveRecord();
   } catch (error) {
+    // A failed setup rolls its managed snapshot back too: no manifest entry
+    // may point at bytes this run never finished installing.
+    if (managedBackup !== undefined) discardManagedBackup(managedBackupsRoot, managedBackup.id);
     // Roll back every byte this call touched, then fail loud.
     if (configChanged) {
       if (existing.exists && existing.raw !== undefined) atomicWrite(configPath, existing.raw);
@@ -530,6 +1096,22 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     throw error;
   }
 
+  // Retention runs only after the setup itself succeeded; a pruning failure
+  // is reported as a warning and never fails an already-successful setup.
+  let backupsPruned: string[] | undefined;
+  const warnings: string[] = [];
+  if (managedBackup !== undefined) {
+    try {
+      backupsPruned = pruneManagedBackups(
+        managedBackupsRoot,
+        opts.backupRetentionKeep ?? BACKUP_RETENTION_DEFAULT,
+        managedBackup.id,
+      );
+    } catch (error) {
+      warnings.push(`backup retention pruning failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   return {
     host,
     configPath,
@@ -537,6 +1119,9 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     changed,
     dryRun: false,
     backupPath,
+    ...(managedBackup !== undefined ? { backupId: managedBackup.id } : {}),
+    ...(backupsPruned !== undefined && backupsPruned.length > 0 ? { backupsPruned } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     pluginPath: plugin?.pluginPath,
     ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
@@ -592,7 +1177,15 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     ledger !== undefined
       ? planUninstall(ledger, (path) => (existsSync(path) ? sha256FileHex(path) : null))
       : undefined;
-  const ledgerKeepModified = new Set(ledgerPlan?.keepModified.map((file) => file.path) ?? []);
+  // Audit (feature 0058 correction): planUninstall itself hashes each
+  // record's own path, so it never joins an external destination against
+  // ledger keys; but these veto/report sets DO join stored record paths
+  // against locally derived plugin/skill paths, which on win32 may be
+  // case variants (e.g. an upper-cased --plugins-dir). Normalize both
+  // sides with the same helper restore uses, or the veto misses.
+  const ledgerKeepModified = new Set(
+    ledgerPlan?.keepModified.map((file) => normalizePathForComparison(file.path)) ?? [],
+  );
 
   let pluginPath: string | undefined;
   let pluginRemoved = false;
@@ -609,7 +1202,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       pluginContent = content;
       const escaped = entrypoint.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
       const embedded = content.includes(entrypoint) || content.includes(escaped);
-      pluginRemoved = embedded && !ledgerKeepModified.has(pluginPath);
+      pluginRemoved = embedded && !ledgerKeepModified.has(normalizePathForComparison(pluginPath));
       pluginKept = !pluginRemoved;
     }
   }
@@ -642,7 +1235,9 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
         // The ledger vetoes individual files inside an otherwise removable
         // skill; a skill with any surviving file is reported kept, never
         // half-removed-and-reported-removed.
-        const removable = existingFiles.filter((file) => !ledgerKeepModified.has(file.destPath));
+        const removable = existingFiles.filter(
+          (file) => !ledgerKeepModified.has(normalizePathForComparison(file.destPath)),
+        );
         skillRemovals.push(...removable.map((file) => file.destPath));
         if (removable.length === existingFiles.length) skillsRemoved.push(skill);
         else skillsKept.push(skill);
@@ -659,11 +1254,21 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   // ledger order. A hash-matching file the legacy checks keep (an untouched
   // sibling inside a skill kept whole) is reported through skillsKept, not
   // as removed.
-  const plannedRemovals = new Set([...skillRemovals, ...(pluginRemoved && pluginPath ? [pluginPath] : [])]);
-  const ledgerRemoveSet = new Set(ledgerPlan?.remove ?? []);
+  const plannedRemovals = new Set(
+    [...skillRemovals, ...(pluginRemoved && pluginPath ? [pluginPath] : [])].map((path) =>
+      normalizePathForComparison(path),
+    ),
+  );
+  const ledgerRemoveSet = new Set((ledgerPlan?.remove ?? []).map((path) => normalizePathForComparison(path)));
   const ledgerRemoved =
     ledgerPlan !== undefined && ledger !== undefined
-      ? ledger.filter((record) => ledgerRemoveSet.has(record.path) && plannedRemovals.has(record.path)).map((record) => record.path)
+      ? ledger
+          .filter(
+            (record) =>
+              ledgerRemoveSet.has(normalizePathForComparison(record.path)) &&
+              plannedRemovals.has(normalizePathForComparison(record.path)),
+          )
+          .map((record) => record.path)
       : undefined;
   const ledgerGroups = (removed: string[]) =>
     ledgerPlan !== undefined

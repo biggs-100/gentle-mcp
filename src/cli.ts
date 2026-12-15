@@ -8,8 +8,13 @@ import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
+  deleteBackup,
+  listBackups,
+  restoreBackup,
+  setBackupPinned,
   setupHost,
   uninstallHost,
+  type BackupServiceOptions,
   type SetupHost,
   type SetupOptions,
 } from './server/setup.js';
@@ -37,6 +42,9 @@ interface Flags {
   base?: string;
   gate?: GateName;
   scope?: string;
+  hostFlag?: string;
+  backupId?: string;
+  backupsDir?: string;
   json: boolean;
   dryRun: boolean;
 }
@@ -105,7 +113,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode> [claude|opencode|status|enable|disable] [--project DIR] [--config FILE] [--plugins-dir DIR] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -178,6 +186,15 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
       case '--scope':
         flags.scope = value();
         break;
+      case '--host':
+        flags.hostFlag = value();
+        break;
+      case '--id':
+        flags.backupId = value();
+        break;
+      case '--backups-dir':
+        flags.backupsDir = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
@@ -213,6 +230,7 @@ async function main(): Promise<void> {
     pluginsDir: flags.pluginsDir,
     entrypoint,
     dryRun: flags.dryRun,
+    ...(flags.backupsDir !== undefined ? { backupsDir: flags.backupsDir } : {}),
   };
 
   if (command === 'setup' || command === 'uninstall') {
@@ -334,7 +352,87 @@ async function main(): Promise<void> {
     process.exitCode = coverage.covered ? 0 : 1;
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode)`);
+  if (command === 'backup') {
+    // `backup <list|restore|delete|pin|unpin> --host <claude|opencode> [--id ID]`.
+    // The host is a flag here, never the second positional (that slot names the
+    // subcommand), and it is required: backups are per-host roots.
+    const action = host;
+    if (action !== 'list' && action !== 'restore' && action !== 'delete' && action !== 'pin' && action !== 'unpin') {
+      throw new Error(`expected backup action list|restore|delete|pin|unpin, got ${action ?? '(none)'}`);
+    }
+    if (flags.hostFlag === undefined) {
+      throw new Error('backup requires --host <claude|opencode>');
+    }
+    const kind = requireHost(flags.hostFlag);
+    const backupOpts: BackupServiceOptions = {
+      projectPath,
+      ...(flags.config !== undefined ? { configPath: flags.config } : {}),
+      ...(flags.pluginsDir !== undefined ? { pluginsDir: flags.pluginsDir } : {}),
+      ...(flags.backupsDir !== undefined ? { backupsDir: flags.backupsDir } : {}),
+    };
+    if (action === 'list') {
+      const backups = await listBackups(kind, backupOpts);
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(backups, null, 2)}\n`);
+      } else if (backups.length === 0) {
+        process.stdout.write(`no managed backups for host ${kind}\n`);
+      } else {
+        for (const backup of backups) {
+          process.stdout.write(
+            `${backup.id}  ${backup.createdAt}  ${backup.pinned ? 'pinned' : 'unpinned'}  ${backup.fileCount} file(s)\n`,
+          );
+        }
+      }
+      return;
+    }
+    if (flags.backupId === undefined && action !== 'restore') {
+      throw new Error(`backup ${action} requires --id <backupId>`);
+    }
+    if (action === 'restore') {
+      const result = await restoreBackup(kind, {
+        ...backupOpts,
+        ...(flags.backupId !== undefined ? { backupId: flags.backupId } : {}),
+        dryRun: flags.dryRun,
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `${result.dryRun ? 'would restore' : 'restored'} backup ${result.backupId} for host ${kind}: ` +
+            `${result.restored.length} restored, ${result.removed.length} removed, ` +
+            `${result.keptModified.length} kept-modified, ${result.alreadyAbsent.length} already-absent\n`,
+        );
+        if (result.ledgerProtection === 'unavailable') {
+          process.stdout.write(
+            `warning: ledger protection unavailable for host ${kind} (no setup record loaded from ${projectPath}); ` +
+              'user-modified files cannot be preserved by this restore\n',
+          );
+        }
+        for (const kept of result.keptModified) {
+          process.stdout.write(`kept-modified (user bytes preserved): ${kept.path}\n`);
+        }
+      }
+      return;
+    }
+    if (action === 'delete') {
+      const result = await deleteBackup(kind, { ...backupOpts, backupId: flags.backupId! });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(`deleted backup ${result.backupId} for host ${kind}\n`);
+      }
+      return;
+    }
+    const pinned = action === 'pin';
+    const result = await setBackupPinned(kind, { ...backupOpts, backupId: flags.backupId!, pinned });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${pinned ? 'pinned' : 'unpinned'} backup ${result.id} for host ${kind}\n`);
+    }
+    return;
+  }
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup)`);
 }
 
 main().catch((error: unknown) => {

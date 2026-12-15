@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
-import { setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
+import { deleteBackup, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
 import { captureDiff } from '../../src/adapters/git-diff.ts';
@@ -687,6 +687,34 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     assert.equal(out.pluginKept, true);
     assert.deepEqual(out.ledgerKeptModified.map((r: any) => r.path), [pluginPath]);
     assert.equal(readJson(config).mcp['gentle-mcp'], undefined, 'config entry removal is unaffected by the kept plugin');
+  });
+
+  test('ledger: uninstall with a case-variant plugins dir still keeps a user-modified plugin', {
+    skip: process.platform !== 'win32'
+      ? 'win32 only: case-folded paths are significant on other platforms (a case variant is a different file there)'
+      : false,
+  }, () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
+    const edited = `${readFileSync(pluginPath, 'utf8')}// user-added tweak (entrypoint still embedded)\n`;
+    writeFileSync(pluginPath, edited);
+
+    // Uninstall invoked with an upper-cased --plugins-dir: on win32 this is
+    // the same physical directory, so the ledger veto (keyed by the stored
+    // record paths) must still hit — an exact-string join would miss it
+    // and delete the user-modified plugin via the legacy embedded check.
+    const res = runCli(['uninstall', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir.toUpperCase()]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(readFileSync(pluginPath, 'utf8'), edited, 'a hash-differing plugin must survive uninstall even when invoked with a case-variant plugins dir');
+    assert.equal(out.pluginRemoved, false);
+    assert.equal(out.pluginKept, true);
+    assert.deepEqual(out.ledgerKeptModified.map((r: any) => r.path), [pluginPath]);
   });
 
   test('ledger: clean uninstall removes every ledgered file and reports the full removed set', () => {
@@ -2046,5 +2074,635 @@ describe('CLI tui command', () => {
     const res = runCli(['tui']);
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /^gentle-mcp: the TUI needs an interactive terminal/m);
+  });
+});
+
+describe('managed setup backups: retention and restore', () => {
+  const entrypointPath = join(root, 'dist', 'index.js');
+  const sha256Of = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
+  const sha256OfText = (text: string) => createHash('sha256').update(text).digest('hex');
+
+  function backupsRootFor(config: string, host: string): string {
+    return join(dirname(config), '.gentle-mcp-backups', host);
+  }
+
+  async function setupClaude(project: string, config: string, nowIso: string, extra: Record<string, unknown> = {}) {
+    return setupHost('claude', {
+      projectPath: project,
+      configPath: config,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date(nowIso),
+      ...(extra as object),
+    });
+  }
+
+  /** Rewrite the config as setup found it before a run: no gentle entry, fresh theme. */
+  function resetConfig(config: string, theme: string): string {
+    const parsed = readJson(config);
+    delete parsed.mcpServers['gentle-mcp'];
+    parsed.theme = theme;
+    const text = `${JSON.stringify(parsed, null, 2)}\n`;
+    writeFileSync(config, text);
+    return text;
+  }
+
+  test('backup: two setups list both managed backups with hashes matching the backed-up bytes on disk', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const v0 = `${JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'other', args: [] } } }, null, 2)}\n`;
+    writeFileSync(config, v0);
+
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+    assert.ok(first.backupId, 'a setup that changes the config must create a managed backup');
+    const v1 = resetConfig(config, 'light');
+    const second = await setupClaude(project, config, '2026-02-02T00:00:00.000Z');
+    assert.ok(second.backupId);
+    assert.notEqual(first.backupId, second.backupId);
+
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.deepEqual(
+      listed.map((b: any) => b.id),
+      [second.backupId, first.backupId],
+      'listBackups must be newest first',
+    );
+    const [newest, oldest] = listed as any[];
+    assert.equal(newest.fileCount, 1);
+    assert.equal(newest.pinned, false);
+    const configFileOf = (b: any) => b.files.find((f: any) => f.path === config);
+    assert.equal(configFileOf(oldest).sha256, sha256OfText(v0));
+    assert.equal(configFileOf(newest).sha256, sha256OfText(v1));
+    assert.equal(configFileOf(oldest).existedBefore, true);
+    // The backed-up bytes on disk hash to the manifest values.
+    const rootDir = backupsRootFor(config, 'claude');
+    const onDisk = join(rootDir, oldest.id, configFileOf(oldest).backupPath);
+    assert.equal(readFileSync(onDisk, 'utf8'), v0);
+    assert.equal(sha256Of(onDisk), configFileOf(oldest).sha256);
+    // The host manifest persists with the backups.
+    const manifest = readJson(join(rootDir, 'manifest.json'));
+    assert.deepEqual(manifest.backups.map((b: any) => b.id).sort(), [first.backupId, second.backupId].sort());
+  });
+
+  test('restore: restoring the first backup returns the destination to the first snapshot bytes', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const v0 = `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`;
+    writeFileSync(config, v0);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+    resetConfig(config, 'light');
+    await setupClaude(project, config, '2026-02-02T00:00:00.000Z');
+    const installed = readFileSync(config, 'utf8');
+    assert.notEqual(installed, v0);
+
+    const dry = await restoreBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId, dryRun: true });
+    assert.equal(dry.dryRun, true);
+    assert.deepEqual(dry.restored, [config]);
+    assert.equal(readFileSync(config, 'utf8'), installed, 'dry-run restore must write nothing');
+
+    const done = await restoreBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId });
+    assert.deepEqual(done.restored, [config]);
+    assert.equal(readFileSync(config, 'utf8'), v0, 'restore must write the exact first-snapshot bytes');
+  });
+
+  test('retention: exceeding the keep count prunes the oldest unpinned backup dir and manifest entry', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 't0', mcpServers: {} }, null, 2)}\n`);
+    const t = (day: number) => `2026-02-0${day}T00:00:00.000Z`;
+    const keep2 = { backupRetentionKeep: 2 };
+
+    const b1 = (await setupClaude(project, config, t(1), keep2)).backupId!;
+    resetConfig(config, 't1');
+    const b2 = (await setupClaude(project, config, t(2), keep2)).backupId!;
+    // Pin the oldest before it falls out of the keep window.
+    await setBackupPinned('claude', { projectPath: project, configPath: config, backupId: b1, pinned: true });
+    resetConfig(config, 't2');
+    const b3 = (await setupClaude(project, config, t(3), keep2)).backupId!;
+    resetConfig(config, 't3');
+    const b4 = (await setupClaude(project, config, t(4), keep2)).backupId!;
+
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.deepEqual(
+      listed.map((b: any) => b.id),
+      [b4, b3, b1],
+      'newest two unpinned plus the pinned oldest must survive retention',
+    );
+    assert.equal((listed as any[]).find((b) => b.id === b1).pinned, true, 'the pin must survive pruning');
+    const rootDir = backupsRootFor(config, 'claude');
+    assert.equal(existsSync(join(rootDir, b2)), false, 'pruned backup dir must be gone');
+    assert.equal(existsSync(join(rootDir, b1)), true, 'pinned backup dir must survive');
+    const manifest = readJson(join(rootDir, 'manifest.json'));
+    assert.deepEqual(manifest.backups.map((b: any) => b.id).sort(), [b1, b3, b4].sort(), 'pruned entry must leave the manifest');
+  });
+
+  test('restore preserves a user-modified ledgered file and reports it kept-modified', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const originalConfig = '{"mcp":{}}\n';
+    writeFileSync(config, originalConfig);
+    const installed = await setupHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    writeFileSync(testingSkill, 'user-edited testing skill\n');
+    const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
+    assert.ok(existsSync(pluginPath));
+
+    const result = await restoreBackup('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      backupId: installed.backupId,
+    });
+    assert.deepEqual(
+      result.keptModified.map((f: any) => f.path),
+      [testingSkill],
+      'the user-modified ledgered file must be reported kept-modified',
+    );
+    assert.equal(readFileSync(testingSkill, 'utf8'), 'user-edited testing skill\n', 'user bytes must survive restore byte-identical');
+    assert.deepEqual(result.restored, [config], 'the merged config is restored to the snapshot bytes');
+    assert.equal(readFileSync(config, 'utf8'), originalConfig);
+    assert.equal(existsSync(pluginPath), false, 'an untouched ledgered plugin (did not exist before the snapshot) is removed');
+    assert.ok(result.removed.includes(pluginPath), 'the removal must be reported');
+  });
+
+  test('restore refuses a hand-edited existedBefore:false entry carrying a hash and backupPath, writing nothing', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const installed = await setupHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    const userBytes = 'user-edited testing skill\n';
+    writeFileSync(testingSkill, userBytes);
+    const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
+    const pluginBefore = readFileSync(pluginPath);
+
+    // Hand-edit the removal entry for the skill: a genuine existedBefore:false
+    // record carries sha256:'' and backupPath:'', but this tampered one claims
+    // the user-modified file's current hash as its backup hash — which would
+    // defeat the kept-modified guard (current hash equals the manifest hash)
+    // and unlink the user's bytes if verify trusted it.
+    const rootDir = backupsRootFor(config, 'opencode');
+    const manifestPath = join(rootDir, 'manifest.json');
+    const manifest = readJson(manifestPath);
+    const record = manifest.backups.find((b: any) => b.id === installed.backupId);
+    const file = record.files.find((f: any) => f.path === testingSkill);
+    assert.equal(file.existedBefore, false, 'the skill did not exist before the snapshot');
+    file.sha256 = sha256OfText(userBytes);
+    file.backupPath = 'files/0';
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const configBefore = readFileSync(config);
+    await assert.rejects(
+      restoreBackup('opencode', { projectPath: project, configPath: config, pluginsDir, backupId: installed.backupId }),
+      (error: any) => {
+        assert.ok(error.message.includes(testingSkill), `refusal must name the offending file: ${error.message}`);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(testingSkill, 'utf8'), userBytes, 'user bytes must survive byte-identical');
+    assert.ok(readFileSync(config).equals(configBefore), 'a refused restore must write no destination at all');
+    assert.ok(readFileSync(pluginPath).equals(pluginBefore), 'a refused restore must write no destination at all');
+  });
+
+  test('backup restore: a tampered backed-up file refuses the restore and writes no destination', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+    resetConfig(config, 'light');
+    await setupClaude(project, config, '2026-02-02T00:00:00.000Z');
+
+    const listed = (await listBackups('claude', { projectPath: project, configPath: config })) as any[];
+    const record = listed.find((b) => b.id === first.backupId);
+    const backedUp = join(backupsRootFor(config, 'claude'), record.id, record.files[0].backupPath);
+    const tampered = readFileSync(backedUp, 'utf8').replace('dark', 'evil');
+    writeFileSync(backedUp, tampered);
+
+    const destinationBefore = readFileSync(config);
+    await assert.rejects(
+      restoreBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId }),
+      (error: any) => {
+        assert.match(error.message, /backup verification failed|hash mismatch/i);
+        assert.ok(error.message.includes(config) || error.message.includes(backedUp), `error must name the file: ${error.message}`);
+        return true;
+      },
+    );
+    assert.ok(readFileSync(config).equals(destinationBefore), 'a refused restore must not write a single destination byte');
+  });
+
+  test('backup delete: pinned refuses, unpinned deletes dir and manifest entry, unknown ids error', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+    resetConfig(config, 'light');
+    const second = await setupClaude(project, config, '2026-02-02T00:00:00.000Z');
+    const opts = { projectPath: project, configPath: config };
+
+    await assert.rejects(deleteBackup('claude', { ...opts, backupId: 'no-such-backup' }), /unknown backup/);
+    await assert.rejects(setBackupPinned('claude', { ...opts, backupId: 'no-such-backup', pinned: true }), /unknown backup/);
+
+    await setBackupPinned('claude', { ...opts, backupId: second.backupId, pinned: true });
+    await assert.rejects(deleteBackup('claude', { ...opts, backupId: second.backupId }), /pinned/);
+    assert.equal(existsSync(join(backupsRootFor(config, 'claude'), second.backupId!)), true, 'a refused delete must remove nothing');
+
+    await setBackupPinned('claude', { ...opts, backupId: second.backupId, pinned: false });
+    const deleted = await deleteBackup('claude', { ...opts, backupId: second.backupId });
+    assert.equal(deleted.deleted, true);
+    assert.equal(existsSync(join(backupsRootFor(config, 'claude'), second.backupId!)), false);
+    const listed = await listBackups('claude', opts);
+    assert.deepEqual(listed.map((b: any) => b.id), [first.backupId]);
+  });
+
+  test('backup delete: a manifest-save failure leaves both the directory and the manifest entry (no ghost)', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+    assert.ok(first.backupId);
+
+    const rootDir = backupsRootFor(config, 'claude');
+    const manifestPath = join(rootDir, 'manifest.json');
+    // Make the manifest save fail (same mechanism as the pruning test):
+    // deleteBackup must persist the filtered manifest BEFORE removing the
+    // directory, so a failed save can never strand a ghost entry listing a
+    // backup whose directory is already gone.
+    chmodSync(manifestPath, 0o444);
+    try {
+      await assert.rejects(deleteBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId! }));
+    } finally {
+      chmodSync(manifestPath, 0o666);
+    }
+    assert.equal(existsSync(join(rootDir, first.backupId)), true, 'a failed manifest save must not delete the backup directory');
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.deepEqual(listed.map((b: any) => b.id), [first.backupId], 'a failed manifest save must leave the manifest entry intact');
+  });
+
+  test('backup: a hand-placed legacy .bak file is invisible to list, prune and restore', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const legacy = `${config}.bak-2099-01-01T00-00-00-000Z`;
+    writeFileSync(legacy, 'legacy snapshot bytes\n');
+    const keep1 = { backupRetentionKeep: 1 };
+
+    await setupClaude(project, config, '2026-02-01T00:00:00.000Z', keep1);
+    resetConfig(config, 'light');
+    await setupClaude(project, config, '2026-02-02T00:00:00.000Z', keep1);
+    resetConfig(config, 'blue');
+    const third = await setupClaude(project, config, '2026-02-03T00:00:00.000Z', keep1);
+
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.deepEqual(listed.map((b: any) => b.id), [third.backupId], 'only the newest managed backup survives keep 1');
+    assert.equal(readFileSync(legacy, 'utf8'), 'legacy snapshot bytes\n', 'pruning must never delete a legacy .bak file');
+
+    const restored = await restoreBackup('claude', { projectPath: project, configPath: config, backupId: third.backupId });
+    assert.deepEqual(restored.restored, [config]);
+    assert.equal(readFileSync(legacy, 'utf8'), 'legacy snapshot bytes\n', 'restore must never touch a legacy .bak file');
+  });
+
+  test('backup CLI: list/restore/delete/pin verbs work with --host and --id, human and --json', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const v0 = `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`;
+    writeFileSync(config, v0);
+    const setup = runCli(['setup', 'claude', '--project', project, '--config', config]);
+    assert.equal(setup.status, 0, setup.stderr);
+    const backupId = JSON.parse(setup.stdout).backupId;
+    assert.ok(backupId, 'setup JSON result must carry the managed backup id');
+
+    const missingHost = runCli(['backup', 'list', '--project', project, '--config', config]);
+    assert.notEqual(missingHost.status, 0);
+    assert.match(missingHost.stderr, /--host/);
+
+    const human = runCli(['backup', 'list', '--host', 'claude', '--project', project, '--config', config]);
+    assert.equal(human.status, 0, human.stderr);
+    assert.ok(human.stdout.includes(backupId), human.stdout);
+
+    const json = runCli(['backup', 'list', '--host', 'claude', '--project', project, '--config', config, '--json']);
+    assert.equal(json.status, 0, json.stderr);
+    const listed = JSON.parse(json.stdout);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].id, backupId);
+
+    const dry = runCli(['backup', 'restore', '--host', 'claude', '--project', project, '--config', config, '--id', backupId, '--dry-run', '--json']);
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.equal(JSON.parse(dry.stdout).dryRun, true);
+    assert.notEqual(readFileSync(config, 'utf8'), v0, 'dry-run restore must write nothing');
+
+    const live = runCli(['backup', 'restore', '--host', 'claude', '--project', project, '--config', config, '--id', backupId, '--json']);
+    assert.equal(live.status, 0, live.stderr);
+    assert.equal(readFileSync(config, 'utf8'), v0);
+
+    const pin = runCli(['backup', 'pin', '--host', 'claude', '--project', project, '--config', config, '--id', backupId]);
+    assert.equal(pin.status, 0, pin.stderr);
+    const refused = runCli(['backup', 'delete', '--host', 'claude', '--project', project, '--config', config, '--id', backupId]);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /pinned/);
+    const unpin = runCli(['backup', 'unpin', '--host', 'claude', '--project', project, '--config', config, '--id', backupId]);
+    assert.equal(unpin.status, 0, unpin.stderr);
+    const del = runCli(['backup', 'delete', '--host', 'claude', '--project', project, '--config', config, '--id', backupId, '--json']);
+    assert.equal(del.status, 0, del.stderr);
+    assert.equal(JSON.parse(del.stdout).deleted, true);
+    const after = runCli(['backup', 'list', '--host', 'claude', '--project', project, '--config', config, '--json']);
+    assert.deepEqual(JSON.parse(after.stdout), []);
+  });
+
+  test('restore refuses a tampered manifest destination outside the owned roots and writes nothing', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+
+    // Hand-edit the manifest: plant self-consistent bytes + hash under files/0
+    // but point the destination at an absolute path outside every owned root.
+    const rootDir = backupsRootFor(config, 'claude');
+    const manifestPath = join(rootDir, 'manifest.json');
+    const victim = join(base, 'outside-roots', 'victim.txt');
+    mkdirSync(dirname(victim), { recursive: true });
+    writeFileSync(victim, 'victim original bytes\n');
+    const planted = 'planted attacker bytes\n';
+    writeFileSync(join(rootDir, first.backupId!, 'files', '0'), planted);
+    const manifest = readJson(manifestPath);
+    const record = manifest.backups.find((b: any) => b.id === first.backupId);
+    record.files[0] = { path: victim, backupPath: 'files/0', sha256: sha256OfText(planted), existedBefore: true };
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const configBefore = readFileSync(config);
+    await assert.rejects(
+      restoreBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId }),
+      (error: any) => {
+        assert.ok(error.message.includes(victim), `refusal must name the offending destination: ${error.message}`);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(victim, 'utf8'), 'victim original bytes\n', 'restore must not write outside the owned roots');
+    assert.ok(readFileSync(config).equals(configBefore), 'a refused restore must write no destination at all');
+  });
+
+  test('restore: a case-variant manifest destination for a user-modified ledgered skill is kept-modified', {
+    skip: process.platform !== 'win32'
+      ? 'win32 only: case-folded paths are significant on other platforms (a case variant is a different file there)'
+      : false,
+  }, async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const installed = await setupHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    const installedHash = sha256Of(testingSkill);
+    const userBytes = 'user-edited testing skill\n';
+    writeFileSync(testingSkill, userBytes);
+
+    // Hand-edit the manifest: upper-case the destination path. On win32 this
+    // is the same physical file and confinement's case-folded inside-check
+    // lets it pass, so the ledger guard must compare case-folded paths too —
+    // an exact-string ledger lookup would miss and delete the user's bytes.
+    const rootDir = backupsRootFor(config, 'opencode');
+    const manifestPath = join(rootDir, 'manifest.json');
+    const manifest = readJson(manifestPath);
+    const record = manifest.backups.find((b: any) => b.id === installed.backupId);
+    const file = record.files.find((f: any) => f.path === testingSkill);
+    assert.ok(file, 'the manifest must record the testing skill destination');
+    file.path = file.path.toUpperCase();
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const result = await restoreBackup('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      backupId: installed.backupId,
+    });
+    assert.equal(result.ledgerProtection, 'active');
+    assert.deepEqual(
+      result.keptModified.map((f: any) => f.path),
+      [testingSkill.toUpperCase()],
+      'the case-variant destination must still hit the ledger guard and be reported kept-modified',
+    );
+    assert.equal(result.keptModified[0].expectedSha256, installedHash);
+    assert.equal(result.keptModified[0].actualSha256, sha256OfText(userBytes));
+    assert.equal(readFileSync(testingSkill, 'utf8'), userBytes, 'user bytes must survive restore byte-identical');
+  });
+
+  test('restore refuses a destination escaping the skills root through a junction and writes nothing', async (t) => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const installed = await setupHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId);
+    const skillsRoot = join(base, 'skills');
+    const victimDir = join(base, 'outside-victim');
+    mkdirSync(victimDir, { recursive: true });
+    const victim = join(victimDir, 'victim.txt');
+    writeFileSync(victim, 'victim original bytes\n');
+    const link = join(skillsRoot, 'link');
+    try {
+      symlinkSync(victimDir, link, 'junction');
+    } catch (error) {
+      t.skip(`junction creation unavailable on this host (probed symlinkSync(target, link, 'junction') failed: ${error instanceof Error ? error.message : String(error)})`);
+      return;
+    }
+    const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
+    const configBefore = readFileSync(config);
+    const pluginBefore = readFileSync(pluginPath);
+
+    // Hand-edit the manifest: point a self-consistent backed-up entry (bytes
+    // + hash planted under files/) through the junction planted inside the
+    // skills root. Lexically the destination sits under skills/; physically
+    // it lands in the victim directory outside every owned root.
+    const throughJunction = join(link, 'victim.txt');
+    const planted = 'planted attacker bytes\n';
+    const rootDir = backupsRootFor(config, 'opencode');
+    writeFileSync(join(rootDir, installed.backupId!, 'files', 'planted'), planted);
+    const manifestPath = join(rootDir, 'manifest.json');
+    const manifest = readJson(manifestPath);
+    const record = manifest.backups.find((b: any) => b.id === installed.backupId);
+    const testingSkill = join(skillsRoot, 'testing', 'SKILL.md');
+    const file = record.files.find((f: any) => f.path === testingSkill);
+    assert.ok(file, 'the manifest must record the testing skill destination');
+    file.path = throughJunction;
+    file.backupPath = 'files/planted';
+    file.sha256 = sha256OfText(planted);
+    file.existedBefore = true;
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+    await assert.rejects(
+      restoreBackup('opencode', { projectPath: project, configPath: config, pluginsDir, backupId: installed.backupId }),
+      (error: any) => {
+        assert.ok(error.message.includes(throughJunction), `refusal must name the offending destination: ${error.message}`);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(victim, 'utf8'), 'victim original bytes\n', 'restore must not write through a junction to outside the owned roots');
+    assert.ok(readFileSync(config).equals(configBefore), 'a refused restore must write no destination at all');
+    assert.ok(readFileSync(pluginPath).equals(pluginBefore), 'a refused restore must write no destination at all');
+  });
+
+  test('retention: a manifest-save failure during pruning strands no ghost entries', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 't0', mcpServers: {} }, null, 2)}\n`);
+    const t = (day: number) => `2026-02-0${day}T00:00:00.000Z`;
+    const keep1 = { backupRetentionKeep: 1 };
+
+    const b1 = (await setupClaude(project, config, t(1), keep1)).backupId!;
+    resetConfig(config, 't1');
+    const b2 = (await setupClaude(project, config, t(2), keep1)).backupId!;
+
+    // Third setup: as soon as the new backup lands in the host manifest
+    // (during the entrypoint-verify window, before pruning runs), make the
+    // manifest read-only so the prune's manifest save fails. With
+    // manifest-first pruning no directory is deleted before that save, so
+    // the manifest can never list a backup whose directory is gone.
+    const rootDir = backupsRootFor(config, 'claude');
+    const manifestPath = join(rootDir, 'manifest.json');
+    let tripped = false;
+    const watcher = setInterval(() => {
+      try {
+        const m = readJson(manifestPath);
+        if (m.backups.some((b: any) => String(b.id).startsWith('2026-02-03'))) {
+          chmodSync(manifestPath, 0o444);
+          tripped = true;
+          clearInterval(watcher);
+        }
+      } catch {
+        // Manifest momentarily unreadable mid-rename; poll again.
+      }
+    }, 1);
+    let third: Awaited<ReturnType<typeof setupClaude>>;
+    try {
+      resetConfig(config, 't2');
+      third = await setupClaude(project, config, t(3), keep1);
+    } finally {
+      clearInterval(watcher);
+    }
+    assert.ok(tripped, 'test setup failed: the manifest never became read-only before pruning');
+    assert.ok(
+      (third.warnings ?? []).some((w: string) => /pruning failed/.test(w)),
+      `setup must succeed with a pruning warning, got: ${JSON.stringify(third.warnings)}`,
+    );
+    const b3 = third.backupId!;
+    assert.ok(b3);
+
+    const manifestAfterFailure = readJson(manifestPath);
+    const idsAfterFailure = manifestAfterFailure.backups.map((b: any) => b.id);
+    for (const id of idsAfterFailure) {
+      assert.equal(existsSync(join(rootDir, id)), true, `ghost manifest entry ${id}: listed but its directory is gone`);
+    }
+    assert.deepEqual([...idsAfterFailure].sort(), [b2, b3].sort(), 'the failed save must leave the pre-prune manifest intact');
+
+    // Once writable again, the next prune-triggering setup completes the
+    // prune: pruned ids leave the manifest and their directories are gone.
+    chmodSync(manifestPath, 0o666);
+    resetConfig(config, 't3');
+    const b4 = (await setupClaude(project, config, t(4), keep1)).backupId!;
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.deepEqual(listed.map((b: any) => b.id), [b4], 'only the newest backup survives a completed keep-1 prune');
+    const manifestAfterPrune = readJson(manifestPath);
+    assert.deepEqual(manifestAfterPrune.backups.map((b: any) => b.id), [b4], 'pruned ids must be absent from the manifest');
+    assert.equal(existsSync(join(rootDir, b2)), false, 'pruned backup dir must be gone after a completed prune');
+    assert.equal(existsSync(join(rootDir, b3)), false, 'pruned backup dir must be gone after a completed prune');
+  });
+
+  test('retention: a just-created backup survives pruning under clock skew (future-dated existing backup)', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 't0', mcpServers: {} }, null, 2)}\n`);
+    const keep1 = { backupRetentionKeep: 1 };
+
+    // A future-dated backup already in the manifest (clock skew ahead).
+    const future = (await setupClaude(project, config, '2027-01-01T00:00:00.000Z', keep1)).backupId!;
+    resetConfig(config, 't1');
+    // The just-finished setup runs on a clock behind the future entry, so its
+    // new backup sorts oldest and would be pruned in the same run.
+    const now = await setupClaude(project, config, '2026-02-01T00:00:00.000Z', keep1);
+    assert.ok(now.backupId, 'the second setup must create a managed backup');
+    assert.notEqual(now.backupId, future);
+
+    const listed = await listBackups('claude', { projectPath: project, configPath: config });
+    assert.ok(
+      listed.map((b: any) => b.id).includes(now.backupId),
+      `the just-created backup ${now.backupId} must still be listed after its own setup; listed: ${listed.map((b: any) => b.id).join(', ')}`,
+    );
+    assert.ok(
+      listed.map((b: any) => b.id).includes(future),
+      'the future-dated backup keeps the single retention slot',
+    );
+  });
+
+  test('restore reports ledgerProtection unavailable without a setup record and active with the owning project', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const first = await setupClaude(project, config, '2026-02-01T00:00:00.000Z');
+
+    const noProject = await restoreBackup('claude', { configPath: config, backupId: first.backupId, dryRun: true });
+    assert.equal(noProject.ledgerProtection, 'unavailable', 'no projectPath means no ledger could be loaded');
+
+    const wrongProject = join(base, 'wrong-project');
+    mkdirSync(wrongProject);
+    const wrong = await restoreBackup('claude', { projectPath: wrongProject, configPath: config, backupId: first.backupId, dryRun: true });
+    assert.equal(wrong.ledgerProtection, 'unavailable', 'a project without this host setup record has no ledger protection');
+
+    const owned = await restoreBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId, dryRun: true });
+    assert.equal(owned.ledgerProtection, 'active', 'the owning project state carries the host setup record');
+  });
+
+  test('backup CLI: restore warns when ledger protection is unavailable', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, `${JSON.stringify({ theme: 'dark', mcpServers: {} }, null, 2)}\n`);
+    const setup = runCli(['setup', 'claude', '--project', project, '--config', config]);
+    assert.equal(setup.status, 0, setup.stderr);
+    const backupId = JSON.parse(setup.stdout).backupId;
+    assert.ok(backupId);
+
+    const wrongProject = join(base, 'wrong-project');
+    mkdirSync(wrongProject);
+    const unprotectedRun = runCli(['backup', 'restore', '--host', 'claude', '--project', wrongProject, '--config', config, '--id', backupId, '--dry-run']);
+    assert.equal(unprotectedRun.status, 0, unprotectedRun.stderr);
+    assert.match(
+      unprotectedRun.stdout,
+      /ledger protection unavailable/i,
+      `CLI must warn explicitly when ledger protection was unavailable:\n${unprotectedRun.stdout}`,
+    );
+
+    const protectedRun = runCli(['backup', 'restore', '--host', 'claude', '--project', project, '--config', config, '--id', backupId, '--dry-run']);
+    assert.equal(protectedRun.status, 0, protectedRun.stderr);
+    assert.doesNotMatch(protectedRun.stdout, /ledger protection unavailable/i, 'the owning project must not trigger the warning');
   });
 });

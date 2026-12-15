@@ -4419,7 +4419,10 @@ describe('provider review executor adapter', () => {
         '',
       ].join('\n'),
     );
-    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file), timeoutMs: 200 });
+    // Generous timeout: under full-suite parallel load the fake's own Node
+    // startup alone can exceed a few hundred ms before it writes its pid
+    // marker; 200 ms raced that startup and killed the fake pre-marker.
+    const execute = createProviderExecutor({ runtime: 'claude', bin: fakeBin(file), timeoutMs: 5000 });
     await assert.rejects(() => execute(REQUEST), /executor_timeout/);
     // The refusal is delivered on the child's close, so by the time it is
     // observed the process must be dead (SIGTERM suffices on Windows, where
