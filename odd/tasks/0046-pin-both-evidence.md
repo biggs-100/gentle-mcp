@@ -8,7 +8,7 @@ R1 · "Pin both evidence verifiers to one shared corpus so they cannot drift"
 ## Done when
 
 ## Steps
-- [ ] T1 · Pin both evidence verifiers to one shared corpus so they cannot drift   R1
+- [x] T1 · Pin both evidence verifiers to one shared corpus so they cannot drift   R1 · tree:79ef5b1276b81084fc51efaae62034d6e054348b
 
 ## History
 L1 · "Pin both evidence verifiers to one shared corpus so they cannot drift"
