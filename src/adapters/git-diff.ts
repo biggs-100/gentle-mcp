@@ -15,6 +15,13 @@ export interface DiffCapture {
   readonly frozenFiles: FrozenFile[];
   readonly baseRef: string;
   readonly originalChangedLines: number;
+  /**
+   * The tracked diff text the fingerprint was taken from (the same captured
+   * bytes, decoded once, never a second git run). A lens execution reads it
+   * as the patch it reviews; untracked new files are pinned by the manifest
+   * but their content is not part of this text.
+   */
+  readonly patch: string;
 }
 
 export type CaptureDiff = (projectRoot: string, baseRef?: string) => Promise<DiffCapture>;
@@ -336,7 +343,14 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
     originalChangedLines = trackedLines + untrackedLines;
   }
 
-  return { diffSha256: hash.digest('hex'), filesChanged, frozenFiles, baseRef: label, originalChangedLines };
+  return {
+    diffSha256: hash.digest('hex'),
+    filesChanged,
+    frozenFiles,
+    baseRef: label,
+    originalChangedLines,
+    patch: diffBytes.toString('utf8'),
+  };
 }
 
 /**

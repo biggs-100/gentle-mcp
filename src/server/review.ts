@@ -17,6 +17,7 @@ import {
   type ReviewModeStatus,
 } from '../domain/review-mode.js';
 import { reviewStatusFor, type ReviewStatusView } from '../domain/status.js';
+import { LensExecutionRefusedError, validateExecutedResult } from '../domain/review-execution.js';
 import {
   assessRisk,
   correctionBudgetFor,
@@ -66,6 +67,7 @@ import {
   type ReviewStatus,
 } from '../domain/review.js';
 import type { ReviewModeStore } from '../ports/review-mode-store.js';
+import type { ExecuteLens } from '../ports/review-executor.js';
 import type { StateStore } from '../ports/state-store.js';
 
 export type { ReviewCoverage, ReviewModePreference, ReviewModeScope, ReviewModeStatus };
@@ -74,6 +76,13 @@ export interface ReviewServiceDeps {
   newId?: () => string;
   now?: () => string;
   captureDiff?: CaptureDiff;
+  /**
+   * The lens-execution port (ADR 0031). Absent by default: a service without
+   * one refuses every execution as `executor_unavailable` instead of
+   * crashing, so the MCP tool stays honest on a host that configured no
+   * executor.
+   */
+  executeLens?: ExecuteLens;
   /** Global review-mode store; defaults to the JSON store under the user's home. */
   globalModeStore?: ReviewModeStore;
 }
@@ -691,6 +700,94 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         };
         const updated = captureFindingInDomain(review, finding, timestamp);
         store.save(projectRoot, replaceReview(state, updated));
+        return cloneReview(updated);
+      });
+    },
+
+    /**
+     * Execute one planned lens over the frozen candidate and admit what it
+     * returns (ADR 0031). The candidate hash is re-checked before and after
+     * the execution, the whole result is validated before anything is
+     * admitted, and admission runs inside the store lock: a moved candidate,
+     * a malformed result, a lens outside the frozen plan or a revision that
+     * changed meanwhile stores nothing.
+     */
+    async executeLens(
+      projectRoot: string,
+      reviewId: string,
+      input: { lens: ReviewLens; expectedRevision: number },
+    ): Promise<Review> {
+      const assertExecutable = (candidate: Review): void => {
+        if (candidate.status !== 'capturing') {
+          throw new Error(`cannot execute a lens on a ${candidate.status} review`);
+        }
+        const plan = lensPlanFor(candidate);
+        if (!plan.includes(input.lens)) {
+          throw new LensExecutionRefusedError(
+            'lens_not_planned',
+            `lens "${input.lens}" is not in this review's selected lens plan (${plan.join(', ')})`,
+          );
+        }
+      };
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertRevision(before, input.expectedRevision);
+      assertExecutable(before);
+      const capturedBefore = await captureDiff(projectRoot, before.baseRef);
+      if (capturedBefore.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
+        );
+      }
+      const executor = deps.executeLens;
+      if (executor === undefined) {
+        throw new LensExecutionRefusedError('executor_unavailable', 'no lens executor is configured for this server');
+      }
+      const executed = await executor({
+        reviewId: before.id,
+        lens: input.lens,
+        baseRef: before.baseRef,
+        diffSha256: before.diffSha256,
+        patch: capturedBefore.patch,
+        frozenFiles: before.frozenFiles ?? [],
+      });
+      const validated = validateExecutedResult(executed, input.lens);
+      if (!validated.ok) {
+        throw new LensExecutionRefusedError(validated.code, validated.reason);
+      }
+      const { attestedBy, findings } = validated;
+      const capturedAfter = await captureDiff(projectRoot, before.baseRef);
+      if (capturedAfter.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed while the lens executed; its result is refused and nothing was stored',
+        );
+      }
+      return locked(store, projectRoot, () => {
+        const state = loadExisting(projectRoot, reviewId);
+        const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
+        assertExecutable(review);
+        // One clock for every finding of this execution, and one save at the
+        // end: a finding that fails admission refuses the whole result.
+        const timestamp = now();
+        let updated = review;
+        for (const finding of findings) {
+          updated = captureFindingInDomain(
+            updated,
+            {
+              lens: finding.lens,
+              severity: finding.severity,
+              ...(finding.path !== undefined ? { path: finding.path } : {}),
+              ...(finding.line !== undefined ? { line: finding.line } : {}),
+              message: finding.message,
+              attestedBy,
+              recordedAt: timestamp,
+            },
+            timestamp,
+          );
+        }
+        if (findings.length > 0) store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
       });
     },

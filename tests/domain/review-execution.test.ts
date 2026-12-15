@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  EXECUTION_REFUSALS,
+  LensExecutionRefusedError,
+  validateExecutedResult,
+} from '../../src/domain/review-execution.ts';
+import { FINDING_SEVERITIES, REVIEW_LENSES } from '../../src/domain/review.ts';
+
+const ATTESTED = 'command:fake-lens';
+
+function result(findings: readonly unknown[], attestedBy: unknown = ATTESTED): unknown {
+  return { attestedBy, findings };
+}
+
+function refusalOf(validated: ReturnType<typeof validateExecutedResult>): string {
+  assert.equal(validated.ok, false, `expected a refusal, got: ${JSON.stringify(validated)}`);
+  assert.equal(validated.code, 'malformed_result');
+  return validated.reason;
+}
+
+describe('executed lens result validation', () => {
+  test('a well-formed result is admitted with its message trimmed', () => {
+    const validated = validateExecutedResult(
+      result([{ lens: 'reliability', severity: 'warning', path: 'src/app.ts', line: 3, message: '  clean pass  ' }]),
+      'reliability',
+    );
+    assert.equal(validated.ok, true);
+    assert.equal(validated.attestedBy, ATTESTED);
+    assert.deepEqual(validated.findings, [
+      { lens: 'reliability', severity: 'warning', path: 'src/app.ts', line: 3, message: 'clean pass' },
+    ]);
+  });
+
+  test('an empty findings list is refused: a clean lens must report one finding saying so', () => {
+    const validated = validateExecutedResult(result([]), 'reliability');
+    assert.equal(validated.ok, false);
+    assert.equal(validated.ok === false ? validated.code : '', 'malformed_result');
+  });
+
+  test('every canonical lens and severity the domain knows is accepted', () => {
+    for (const lens of REVIEW_LENSES) {
+      for (const severity of FINDING_SEVERITIES) {
+        const validated = validateExecutedResult(result([{ lens, severity, message: 'pass' }]), lens);
+        assert.equal(validated.ok, true, `${lens}/${severity} must be accepted`);
+      }
+    }
+  });
+
+  test('a finding for another lens is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(result([{ lens: 'risk', severity: 'warning', message: 'pass' }]), 'reliability'),
+    );
+    assert.match(reason, /lens/);
+  });
+
+  test('an unknown severity is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(result([{ lens: 'reliability', severity: 'critical', message: 'pass' }]), 'reliability'),
+    );
+    assert.match(reason, /severity/);
+  });
+
+  test('a blank message is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(result([{ lens: 'reliability', severity: 'warning', message: '   ' }]), 'reliability'),
+    );
+    assert.match(reason, /message/);
+  });
+
+  test('a message over 2000 characters is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(result([{ lens: 'reliability', severity: 'warning', message: 'a'.repeat(2001) }]), 'reliability'),
+    );
+    assert.match(reason, /message/);
+  });
+
+  test('an absolute finding path is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(
+        result([{ lens: 'reliability', severity: 'warning', path: '/etc/passwd', message: 'pass' }]),
+        'reliability',
+      ),
+    );
+    assert.match(reason, /path/);
+  });
+
+  test('a backslash finding path is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(
+        result([{ lens: 'reliability', severity: 'warning', path: 'src\\app.ts', message: 'pass' }]),
+        'reliability',
+      ),
+    );
+    assert.match(reason, /path/);
+  });
+
+  test('a parent traversal path is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(
+        result([{ lens: 'reliability', severity: 'warning', path: 'src/../secret.ts', message: 'pass' }]),
+        'reliability',
+      ),
+    );
+    assert.match(reason, /path/);
+  });
+
+  test('line 0 is refused as malformed_result', () => {
+    const reason = refusalOf(
+      validateExecutedResult(
+        result([{ lens: 'reliability', severity: 'warning', path: 'src/app.ts', line: 0, message: 'pass' }]),
+        'reliability',
+      ),
+    );
+    assert.match(reason, /line/);
+  });
+
+  test('a result that is not an object is refused as malformed_result', () => {
+    const reason = refusalOf(validateExecutedResult('not a result', 'reliability'));
+    assert.match(reason, /object/);
+  });
+
+  test('a findings field that is not an array is refused as malformed_result', () => {
+    const reason = refusalOf(validateExecutedResult({ attestedBy: ATTESTED, findings: 'none' }, 'reliability'));
+    assert.match(reason, /findings/);
+  });
+
+  test('a finding that is not an object is refused as malformed_result', () => {
+    const reason = refusalOf(validateExecutedResult(result(['pass']), 'reliability'));
+    assert.match(reason, /findings\[0\]/);
+  });
+
+  test('a blank attestedBy is refused as malformed_result', () => {
+    const reason = refusalOf(validateExecutedResult(result([], '   '), 'reliability'));
+    assert.match(reason, /attestedBy/);
+  });
+
+  test('the refusal set is the closed set the service can raise', () => {
+    assert.deepEqual([...EXECUTION_REFUSALS], [
+      'executor_unavailable',
+      'executor_timeout',
+      'context_budget_exceeded',
+      'malformed_result',
+      'candidate_moved',
+      'lens_not_planned',
+    ]);
+    const error = new LensExecutionRefusedError('candidate_moved', 'the candidate moved');
+    assert.equal(error.code, 'candidate_moved');
+    assert.match(error.message, /^candidate_moved: the candidate moved$/);
+  });
+});

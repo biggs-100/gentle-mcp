@@ -10,6 +10,7 @@ import { GENTLE_MCP_NOTICE } from '../domain/notice.js';
 import { initialState, type ProjectState } from '../domain/project-state.js';
 import { VERSION } from '../version.js';
 import type { StateStore } from '../ports/state-store.js';
+import type { ExecuteLens } from '../ports/review-executor.js';
 import {
   buildContext,
   createSkillService,
@@ -468,9 +469,10 @@ function failure(error: unknown) {
 export function createServer(
   store: StateStore = new JsonStateStore(),
   catalogLoader: CatalogLoader = defaultCatalogLoader,
+  lensExecutor?: ExecuteLens,
 ): McpServer {
   const tasks = createTaskService(store);
-  const reviews = createReviewService(store);
+  const reviews = createReviewService(store, lensExecutor === undefined ? {} : { executeLens: lensExecutor });
   const skills = createSkillService(catalogLoader);
   const server = new McpServer(
     { name: 'gentle-mcp', version: VERSION },
@@ -880,6 +882,32 @@ export function createServer(
             attestedBy,
             expectedRevision,
           })),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_execute',
+    {
+      description: 'Execute one planned review lens over the frozen candidate and admit the result: the configured executor receives the lens instruction, the frozen manifest and the patch, and every finding it returns is validated before anything is stored. The candidate hash is re-checked before and after the execution, so a moved candidate is refused as candidate_moved and a malformed result as malformed_result — either way nothing is stored. Only valid while the review is capturing and only for a lens in its frozen plan (lens_not_planned otherwise); with no executor configured it reports executor_unavailable.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        lens: reviewLensSchema,
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewOutputSchema,
+    },
+    async ({ projectPath, reviewId, lens, expectedRevision }) => {
+      try {
+        return success({
+          review: withRevision(
+            await reviews.executeLens(resolve(projectPath ?? process.cwd()), reviewId, { lens, expectedRevision }),
+          ),
         });
       } catch (error) {
         return failure(error);

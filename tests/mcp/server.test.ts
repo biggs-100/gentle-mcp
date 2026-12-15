@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -2584,7 +2584,7 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     });
     const startPromise = reviews.start(project, {});
     tasks.create(project, { title: 'Concurrent task' });
-    gate.resolve({ diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD' });
+    gate.resolve({ diffSha256: SHA, filesChanged: ['app.txt'], baseRef: 'HEAD', patch: '' });
     const summary = await startPromise;
     assert.equal(summary.id, 'review-race-1');
     const reloaded = store.load(project);
@@ -2609,6 +2609,7 @@ describe('review service races and unborn HEAD (built dist services)', () => {
             diffSha256: SHA,
             filesChanged: ['app.ts'],
             baseRef: 'HEAD',
+            patch: '',
             frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 1, lineCount: 1 }],
           };
         }
@@ -2632,6 +2633,7 @@ describe('review service races and unborn HEAD (built dist services)', () => {
       diffSha256: SHA,
       filesChanged: ['app.ts'],
       baseRef: 'HEAD',
+      patch: '',
       frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 1, lineCount: 1 }],
     });
     const sealed = await sealPromise;
@@ -2714,6 +2716,278 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     assert.equal(context.openReviewsTotal, 12);
     assert.equal(context.openReviewsTruncated, true);
     assert.ok(String(text).includes('open reviews (12):'), `text: ${text}`);
+  });
+});
+
+describe('review lens execution over the built service', () => {
+  const NOW = '2026-01-01T00:00:00.000Z';
+  const SHA = 'a'.repeat(64);
+  const MOVED = 'b'.repeat(64);
+  const PATCH = 'diff --git a/app.ts b/app.ts\n+const x = 1;\n';
+
+  // One medium candidate whose only planned lens is reliability. `hashes`
+  // sequences the diff fingerprint per capture: start consumes the first,
+  // the pre-execution re-check the second, the post-execution one the third
+  // (a shorter list repeats its last value).
+  async function startedReview(options: { hashes?: string[]; executeLens?: any } = {}) {
+    const { createReviewService } = (await import('../../dist/server/review.js')) as any;
+    const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
+    const project = tempProject();
+    const store = new JsonStateStore();
+    const hashes = options.hashes ?? [SHA];
+    let captureCalls = 0;
+    const reviews = createReviewService(store, {
+      newId: () => 'review-exec-1',
+      now: () => NOW,
+      captureDiff: async () => {
+        const hash = hashes[Math.min(captureCalls, hashes.length - 1)];
+        captureCalls += 1;
+        return {
+          diffSha256: hash,
+          filesChanged: ['app.ts'],
+          baseRef: 'HEAD',
+          patch: PATCH,
+          frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+          originalChangedLines: 1,
+        };
+      },
+      ...(options.executeLens !== undefined ? { executeLens: options.executeLens } : {}),
+    });
+    const started = await reviews.start(project, {
+      lenses: ['reliability'],
+      lensesReason: 'one lens executes over the frozen candidate',
+      consent: { diffSha256: SHA },
+    });
+    return { project, store, reviews, started };
+  }
+
+  test('executeLens admits the validated findings and the verdict machinery sees the lens', async () => {
+    const requests: any[] = [];
+    const { project, reviews, started } = await startedReview({
+      executeLens: async (request: any) => {
+        requests.push(request);
+        return {
+          attestedBy: 'fake-lens',
+          findings: [
+            { lens: 'reliability', severity: 'warning', path: 'app.ts', line: 2, message: '  error path is covered  ' },
+          ],
+        };
+      },
+    });
+    const executed = await reviews.executeLens(project, started.id, {
+      lens: 'reliability',
+      expectedRevision: started.revision,
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].reviewId, started.id);
+    assert.equal(requests[0].lens, 'reliability');
+    assert.equal(requests[0].diffSha256, SHA);
+    assert.equal(requests[0].patch, PATCH, 'the executor receives the frozen patch text');
+    assert.deepEqual(requests[0].frozenFiles, [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }]);
+    assert.equal(executed.findings.length, 1);
+    assert.equal(executed.findings[0].message, 'error path is covered');
+    assert.equal(executed.findings[0].attestedBy, 'fake-lens');
+    assert.equal(executed.findings[0].recordedAt, NOW);
+    assert.equal(executed.evidence.length, started.revision + 1);
+    const sealed = await reviews.seal(project, started.id, started.revision + 1);
+    assert.equal(sealed.verdict, 'approved');
+    assert.deepEqual(sealed.findings.map((finding: any) => finding.lens), ['reliability']);
+  });
+
+  test('a candidate that moved before execution is refused as candidate_moved and stores nothing', async () => {
+    let executed = 0;
+    const { project, store, reviews, started } = await startedReview({
+      hashes: [SHA, MOVED],
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /candidate_moved/,
+    );
+    assert.equal(executed, 0, 'the executor never runs against a moved candidate');
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+  });
+
+  test('a lens outside the frozen plan is refused as lens_not_planned before any capture', async () => {
+    let executed = 0;
+    const { project, reviews, started } = await startedReview({
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'risk', expectedRevision: started.revision }),
+      /lens_not_planned/,
+    );
+    assert.equal(executed, 0);
+  });
+
+  test('a stale expectedRevision is refused before the executor runs', async () => {
+    let executed = 0;
+    const { project, reviews, started } = await startedReview({
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: 0 }),
+      /revision conflict/,
+    );
+    assert.equal(executed, 0);
+  });
+
+  test('a malformed result stores nothing even when an earlier finding in it is valid', async () => {
+    const { project, store, reviews, started } = await startedReview({
+      executeLens: async () => ({
+        attestedBy: 'fake-lens',
+        findings: [
+          { lens: 'reliability', severity: 'warning', message: 'valid first finding' },
+          { lens: 'reliability', severity: 'critical', message: 'unknown severity' },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /malformed_result/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0, 'validation happens before any admission');
+  });
+
+  test('a clean execution that reports no finding is refused and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview({
+      executeLens: async () => ({ attestedBy: 'fake-lens', findings: [] }),
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /malformed_result/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0, 'a silent lens leaves no misleading success');
+  });
+
+  test('a service without an executor refuses as executor_unavailable instead of crashing', async () => {
+    const { project, reviews, started } = await startedReview();
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /executor_unavailable/,
+    );
+  });
+
+  test('a candidate that moves during execution is refused as candidate_moved and stores nothing', async () => {
+    let executed = 0;
+    const { project, store, reviews, started } = await startedReview({
+      hashes: [SHA, SHA, MOVED],
+      executeLens: async () => {
+        executed += 1;
+        return {
+          attestedBy: 'fake-lens',
+          findings: [{ lens: 'reliability', severity: 'warning', message: 'looks fine' }],
+        };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executeLens(project, started.id, { lens: 'reliability', expectedRevision: started.revision }),
+      /candidate_moved/,
+    );
+    assert.equal(executed, 1, 'the second drift check runs after the executor');
+    assert.equal(store.load(project).reviews[0].findings.length, 0, 'a late drift stores nothing');
+  });
+});
+
+describe('command review executor adapter', () => {
+  const SHA = 'a'.repeat(64);
+  const REQUEST = {
+    reviewId: 'review-exec-1',
+    lens: 'reliability',
+    baseRef: 'HEAD',
+    diffSha256: SHA,
+    patch: 'diff --git a/app.ts b/app.ts\n+const x = 1;\n',
+    frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+  };
+
+  function executorScript(source: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-executor-'));
+    const file = join(dir, 'executor.mjs');
+    writeFileSync(file, source);
+    return file;
+  }
+
+  test('a command executor reads the composed prompt from stdin and returns its JSON result', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const file = executorScript(
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        "  const sawLens = input.includes('reliability');",
+        "  const sawPatch = input.includes('+const x = 1;');",
+        "  process.stdout.write(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: `lens:${sawLens} patch:${sawPatch}` }] }));",
+        '});',
+      ].join('\n'),
+    );
+    const execute = createCommandExecutor({ command: process.execPath, args: [file] });
+    const result = await execute(REQUEST);
+    assert.match(result.attestedBy, /^command:/);
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].message, 'lens:true patch:true');
+  });
+
+  test('an executor that outlives the timeout is refused as executor_timeout', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const file = executorScript('setInterval(() => {}, 1000);\n');
+    const execute = createCommandExecutor({ command: process.execPath, args: [file], timeoutMs: 150 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+  });
+
+  test('an executor that prints non-JSON is refused as malformed_result', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const file = executorScript("process.stdout.write('not json');\n");
+    const execute = createCommandExecutor({ command: process.execPath, args: [file] });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('an executor result with the wrong shape is refused as malformed_result', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const file = executorScript("process.stdout.write(JSON.stringify({ findings: 'none' }));\n");
+    const execute = createCommandExecutor({ command: process.execPath, args: [file] });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('a command that cannot be spawned is refused as executor_unavailable', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const execute = createCommandExecutor({ command: 'gentle-mcp-no-such-executor-xyz' });
+    await assert.rejects(() => execute(REQUEST), /executor_unavailable/);
+  });
+
+  test('a prompt over the 4 MiB budget is refused before the command is spawned', async () => {
+    const { createCommandExecutor } = (await import('../../dist/adapters/command-executor.js')) as any;
+    // The command does not exist: context_budget_exceeded can only win when
+    // the budget check runs before the spawn.
+    const execute = createCommandExecutor({ command: 'gentle-mcp-no-such-executor-xyz' });
+    await assert.rejects(
+      () => execute({ ...REQUEST, patch: 'x'.repeat(4 * 1024 * 1024 + 1) }),
+      /context_budget_exceeded/,
+    );
+  });
+
+  test('an unset or blank GENTLE_MCP_LENS_EXECUTOR configures no executor', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    assert.equal(commandExecutorFromEnv({}), undefined);
+    assert.equal(commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: '' }), undefined);
+    assert.equal(commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: '   ' }), undefined);
+  });
+
+  test('a named GENTLE_MCP_LENS_EXECUTOR resolves to an executor that spawns it', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    // The env form names the executable only and passes no extra arguments,
+    // so this pins the resolution (set, padded, blank) without spawning.
+    assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: process.execPath }), 'function');
+    assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: `  ${process.execPath}  ` }), 'function');
   });
 });
 

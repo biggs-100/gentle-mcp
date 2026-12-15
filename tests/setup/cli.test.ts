@@ -164,8 +164,8 @@ describe('JSON state store adapter', () => {
     const storeA = new JsonStateStore();
     const storeB = new JsonStateStore();
     const fixedNow = () => '2026-01-01T00:00:00.000Z';
-    let releaseCapture!: (value: { diffSha256: string; filesChanged: string[]; baseRef: string }) => void;
-    const pending = new Promise<{ diffSha256: string; filesChanged: string[]; baseRef: string }>((resolvePromise) => {
+    let releaseCapture!: (value: { diffSha256: string; filesChanged: string[]; baseRef: string; patch: string }) => void;
+    const pending = new Promise<{ diffSha256: string; filesChanged: string[]; baseRef: string; patch: string }>((resolvePromise) => {
       releaseCapture = resolvePromise;
     });
     const reviewsA = createReviewService(storeA, {
@@ -177,7 +177,7 @@ describe('JSON state store adapter', () => {
     // While A is parked in git capture, B (another instance = another
     // process) completes a full task mutation against the same state file.
     tasksB.create(project, { title: 'written by second process' });
-    releaseCapture({ diffSha256: '0'.repeat(64), filesChanged: [], baseRef: 'HEAD' });
+    releaseCapture({ diffSha256: '0'.repeat(64), filesChanged: [], baseRef: 'HEAD', patch: '' });
     const summary = await startPromise;
     const reloaded = new JsonStateStore().load(project);
     assert.ok(reloaded);
