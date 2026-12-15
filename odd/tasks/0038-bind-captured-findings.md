@@ -8,7 +8,7 @@ R1 · "Bind captured findings to frozen artifact subjects re-verified at admissi
 ## Done when
 
 ## Steps
-- [ ] T1 · Bind captured findings to frozen artifact subjects re-verified at admission   R1
+- [x] T1 · Bind captured findings to frozen artifact subjects re-verified at admission   R1 · tree:9a275a0ca6fe2b404e7affd9aa5403aec75b153f
 
 ## History
 L1 · "Bind captured findings to frozen artifact subjects re-verified at admission"
