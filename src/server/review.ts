@@ -252,6 +252,37 @@ export interface RelayLensRequest {
 }
 
 /**
+ * One per-lens outcome of a whole-plan execution (ADR 0036): admitted with
+ * its finding count, or refused with the refusal message (which carries its
+ * code as a prefix, like every `LensExecutionRefusedError` message).
+ */
+export type PlanLensExecutionOutcome =
+  | { lens: ReviewLens; ok: true; findings: number }
+  | { lens: ReviewLens; ok: false; error: string };
+
+/** The result of executing the whole frozen lens plan in one call (ADR 0036). */
+export interface PlanExecutionResult {
+  review: Review;
+  lenses: PlanLensExecutionOutcome[];
+}
+
+/** One per-lens entry of a batched relay plan request (ADR 0036). */
+export type RelayPlanLensEntry =
+  | { lens: ReviewLens; ok: true; prompt: string }
+  | { lens: ReviewLens; ok: false; error: string };
+
+/**
+ * A batched relay plan request (ADR 0036): one prompt per planned lens, or a
+ * per-lens refusal (for example an over-budget prompt). Stateless like the
+ * single-lens relay: issuing it stores nothing and bumps no revision.
+ */
+export interface RelayPlanRequestResult {
+  reviewId: string;
+  expectedRevision: number;
+  lenses: RelayPlanLensEntry[];
+}
+
+/**
  * One relayed refutation request (ADR 0033): the composed refutation prompt
  * the host agent runs with its own subagent mechanism, plus the revision it
  * was composed against. Stateless by design, like the lens relay: issuing it
@@ -419,11 +450,16 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     return resolveReviewMode({ global: globalPreference, clone: clonePreference });
   }
 
-  /** A lens may only execute (in-process or relayed) while capturing and in the frozen plan. */
-  function assertExecutable(candidate: Review, lens: ReviewLens): void {
+  /** A lens may only execute (in-process or relayed) while the review is capturing. */
+  function assertCapturing(candidate: Review): void {
     if (candidate.status !== 'capturing') {
       throw new Error(`cannot execute a lens on a ${candidate.status} review`);
     }
+  }
+
+  /** A lens may only execute (in-process or relayed) while capturing and in the frozen plan. */
+  function assertExecutable(candidate: Review, lens: ReviewLens): void {
+    assertCapturing(candidate);
     const plan = lensPlanFor(candidate);
     if (!plan.includes(lens)) {
       throw new LensExecutionRefusedError(
@@ -910,6 +946,93 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     },
 
     /**
+     * Execute the whole frozen lens plan in one call (ADR 0036), mirroring
+     * gentle-ai's plan execution: the pre-checks run once (revision CAS,
+     * capturing status, candidate-hash re-check), every planned lens launches
+     * concurrently, and admission is then serialized strictly in canonical
+     * plan order through the same shared tail as `executeLens` - completion
+     * order is not authority. Each lens is an independent slot: an executor
+     * refusal or an admission refusal records that lens's outcome and never
+     * poisons the rest of the plan, so partial success is a successful call
+     * (stored findings exist exactly for the ok lenses, and sealing still
+     * requires every planned lens). The executor requests take their
+     * `frozenFiles` from the hash-matched capture, so a legacy review
+     * without a stored manifest still names the frozen bytes; a passive
+     * (empty) plan succeeds with no outcomes and needs no executor.
+     */
+    async executePlan(
+      projectRoot: string,
+      reviewId: string,
+      input: { expectedRevision: number },
+    ): Promise<PlanExecutionResult> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertRevision(before, input.expectedRevision);
+      assertCapturing(before);
+      const capturedBefore = await captureDiff(projectRoot, before.baseRef);
+      if (capturedBefore.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
+        );
+      }
+      const plan = lensPlanFor(before);
+      if (plan.length === 0) {
+        return { review: cloneReview(before), lenses: [] };
+      }
+      const executor = deps.executeLens;
+      if (executor === undefined) {
+        throw new LensExecutionRefusedError('executor_unavailable', 'no lens executor is configured for this server');
+      }
+      // Launch every planned lens concurrently; a per-lens executor refusal
+      // settles as that lens's rejected slot, never as a batch failure.
+      const settled = await Promise.allSettled(
+        plan.map(async (lens) =>
+          executor({
+            reviewId: before.id,
+            lens,
+            baseRef: before.baseRef,
+            diffSha256: before.diffSha256,
+            patch: capturedBefore.patch,
+            frozenFiles: capturedBefore.frozenFiles ?? [],
+          }),
+        ),
+      );
+      // Admit strictly in plan order, threading the evolving revision: each
+      // admitted review supplies the next expectedRevision, and a refused
+      // lens leaves `current` untouched for the lenses after it.
+      let current = before;
+      const lenses: PlanLensExecutionOutcome[] = [];
+      for (let index = 0; index < plan.length; index += 1) {
+        const lens = plan[index];
+        const outcome = settled[index];
+        if (outcome.status === 'rejected') {
+          lenses.push({
+            lens,
+            ok: false,
+            error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+          });
+          continue;
+        }
+        try {
+          const admitted = await admitExecutedResult({
+            projectRoot,
+            reviewId,
+            lens,
+            expectedRevision: revisionFor(current),
+            before: current,
+            result: outcome.value,
+          });
+          const findings = admitted.findings.length - current.findings.length;
+          current = admitted;
+          lenses.push({ lens, ok: true, findings });
+        } catch (error) {
+          lenses.push({ lens, ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return { review: cloneReview(current), lenses };
+    },
+
+    /**
      * Compose one relayed lens execution for the host agent (ADR 0032): the
      * same pre-execution checks as `executeLens`, then the domain-composed
      * prompt over the fresh capture. Stateless by design: nothing is stored,
@@ -949,6 +1072,57 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         );
       }
       return { reviewId: before.id, lens: input.lens, expectedRevision: revisionFor(before), prompt };
+    },
+
+    /**
+     * Compose relayed lens executions for every planned lens in one call
+     * (ADR 0036): the same once-only pre-checks as `relayRequest` (revision
+     * CAS, capturing status, candidate-hash comparison), then one budgeted
+     * domain-composed prompt per planned lens over the hash-matched capture.
+     * A lens whose prompt busts the budget records its own `ok:false` entry
+     * and never blocks the others' prompts. Stateless by design, exactly like
+     * `relayRequest`: nothing is stored, no revision is bumped and no
+     * evidence is recorded; submission stays per-lens via `relaySubmit`.
+     */
+    async relayPlanRequest(
+      projectRoot: string,
+      reviewId: string,
+      input: { expectedRevision: number },
+    ): Promise<RelayPlanRequestResult> {
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      assertRevision(before, input.expectedRevision);
+      assertCapturing(before);
+      const captured = await captureDiff(projectRoot, before.baseRef);
+      if (captured.diffSha256 !== before.diffSha256) {
+        throw new LensExecutionRefusedError(
+          'candidate_moved',
+          'the candidate diff changed since this review was started; start a new review for the moved candidate',
+        );
+      }
+      const lenses: RelayPlanLensEntry[] = lensPlanFor(before).map((lens) => {
+        try {
+          const prompt = composeLensPrompt({
+            reviewId: before.id,
+            lens,
+            baseRef: before.baseRef,
+            diffSha256: before.diffSha256,
+            patch: captured.patch,
+            frozenFiles: captured.frozenFiles ?? [],
+          });
+          const promptBytes = Buffer.byteLength(prompt, 'utf8');
+          if (promptBytes > MAX_PROMPT_BYTES) {
+            throw new LensExecutionRefusedError(
+              'context_budget_exceeded',
+              `composed lens prompt is ${promptBytes} bytes (limit ${MAX_PROMPT_BYTES}); ` +
+                'the evidence is never truncated, so this candidate cannot be reviewed by one execution',
+            );
+          }
+          return { lens, ok: true, prompt };
+        } catch (error) {
+          return { lens, ok: false, error: error instanceof Error ? error.message : String(error) };
+        }
+      });
+      return { reviewId: before.id, expectedRevision: revisionFor(before), lenses };
     },
 
     /**

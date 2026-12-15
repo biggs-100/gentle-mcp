@@ -343,6 +343,29 @@ const reviewRelayRequestOutputSchema = z.union([
   }),
   toolErrorSchema,
 ]);
+const planLensOutcomeSchema = z.union([
+  z.object({ lens: reviewLensSchema, ok: z.literal(true), findings: z.number().int() }),
+  z.object({ lens: reviewLensSchema, ok: z.literal(false), error: z.string() }),
+]);
+const reviewExecutePlanOutputSchema = z.union([
+  z.object({ ok: z.literal(true), review: reviewSchema, lenses: z.array(planLensOutcomeSchema) }),
+  toolErrorSchema,
+]);
+const relayPlanLensEntrySchema = z.union([
+  z.object({ lens: reviewLensSchema, ok: z.literal(true), prompt: z.string() }),
+  z.object({ lens: reviewLensSchema, ok: z.literal(false), error: z.string() }),
+]);
+const reviewRelayPlanRequestOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    request: z.object({
+      reviewId: z.string(),
+      expectedRevision: z.number().int(),
+      lenses: z.array(relayPlanLensEntrySchema),
+    }),
+  }),
+  toolErrorSchema,
+]);
 const reviewRelayRefuteRequestOutputSchema = z.union([
   z.object({
     ok: z.literal(true),
@@ -941,6 +964,28 @@ export function createServer(
   );
 
   server.registerTool(
+    'review_execute_plan',
+    {
+      description: 'Execute the whole frozen lens plan over the frozen candidate in one call: every planned lens launches concurrently on the configured executor, then results are admitted serially in canonical plan order (completion order is not authority), each through the same validation, candidate-hash re-check and locked admission as review_execute. Returns one outcome per planned lens in plan order — { lens, ok: true, findings } or { lens, ok: false, error } — so partial success is possible: stored findings exist exactly for the ok lenses, and sealing still requires every planned lens captured. A moved candidate refuses the whole call as candidate_moved before any lens executes, and with no executor configured it reports executor_unavailable. Only valid while the review is capturing.',
+      annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewExecutePlanOutputSchema,
+    },
+    async ({ projectPath, reviewId, expectedRevision }) => {
+      try {
+        const result = await reviews.executePlan(resolve(projectPath ?? process.cwd()), reviewId, { expectedRevision });
+        return success({ review: withRevision(result.review), lenses: result.lenses });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
     'review_relay_request',
     {
       description: 'Compose one relayed lens execution for the host agent: run the returned prompt with a host subagent, then submit its JSON result with review_relay_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for a lens in its frozen plan; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded.',
@@ -957,6 +1002,29 @@ export function createServer(
       try {
         return success({
           request: await reviews.relayRequest(resolve(projectPath ?? process.cwd()), reviewId, { lens, expectedRevision }),
+        });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'review_relay_plan_request',
+    {
+      description: 'Compose one relayed lens prompt per planned lens for the host agent in a single call: run each returned prompt with a host subagent (parallelizable host-side), then submit each result separately with review_relay_submit. Each entry is { lens, ok: true, prompt } or { lens, ok: false, error } — one lens over budget never blocks the remaining lenses. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing; a moved candidate refuses the whole call as candidate_moved.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string(),
+        expectedRevision: expectedRevisionField,
+      }),
+      outputSchema: reviewRelayPlanRequestOutputSchema,
+    },
+    async ({ projectPath, reviewId, expectedRevision }) => {
+      try {
+        return success({
+          request: await reviews.relayPlanRequest(resolve(projectPath ?? process.cwd()), reviewId, { expectedRevision }),
         });
       } catch (error) {
         return failure(error);

@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_relay_request', 'review_relay_submit', 'review_relay_refute_request', 'review_relay_refute_submit', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_execute', 'review_execute_plan', 'review_relay_request', 'review_relay_plan_request', 'review_relay_submit', 'review_relay_refute_request', 'review_relay_refute_submit', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -2740,12 +2740,14 @@ describe('review lens execution over the built service', () => {
   // sequences the diff fingerprint per capture: start consumes the first,
   // the pre-execution re-check the second, the post-execution one the third
   // (a shorter list repeats its last value).
-  async function startedReview(options: { hashes?: string[]; executeLens?: any; materializeProbe?: any; runProbeCommand?: any } = {}) {
+  async function startedReview(options: { hashes?: string[]; executeLens?: any; materializeProbe?: any; runProbeCommand?: any; lenses?: string[]; patch?: string; frozenFiles?: any[] } = {}) {
     const { createReviewService } = (await import('../../dist/server/review.js')) as any;
     const { JsonStateStore } = (await import('../../dist/adapters/json-state-store.js')) as any;
     const project = tempProject();
     const store = new JsonStateStore();
     const hashes = options.hashes ?? [SHA];
+    const patch = options.patch ?? PATCH;
+    const frozenFiles = options.frozenFiles ?? [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }];
     let captureCalls = 0;
     const reviews = createReviewService(store, {
       newId: () => 'review-exec-1',
@@ -2755,10 +2757,10 @@ describe('review lens execution over the built service', () => {
         captureCalls += 1;
         return {
           diffSha256: hash,
-          filesChanged: ['app.ts'],
+          filesChanged: frozenFiles.map((file: any) => file.path),
           baseRef: 'HEAD',
-          patch: PATCH,
-          frozenFiles: [{ path: 'app.ts', sha256: SHA, size: 12, lineCount: 3 }],
+          patch,
+          frozenFiles,
           originalChangedLines: 1,
         };
       },
@@ -2768,11 +2770,17 @@ describe('review lens execution over the built service', () => {
         options.materializeProbe ??
         (async () => ({ probeDir: join(project, 'probe-fixture'), verifiedFiles: 1, dispose: async () => undefined })),
     });
-    const started = await reviews.start(project, {
-      lenses: ['reliability'],
-      lensesReason: 'one lens executes over the frozen candidate',
-      consent: { diffSha256: SHA },
-    });
+    const lenses = options.lenses ?? ['reliability'];
+    const started = await reviews.start(
+      project,
+      lenses.length > 0
+        ? {
+            lenses,
+            lensesReason: 'one lens executes over the frozen candidate',
+            consent: { diffSha256: SHA },
+          }
+        : {},
+    );
     return { project, store, reviews, started };
   }
 
@@ -3034,6 +3042,236 @@ describe('review lens execution over the built service', () => {
       /revision conflict/,
     );
     assert.equal(store.load(project).reviews[0].findings.length, 0);
+  });
+
+  const delay = (ms: number) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+
+  test('plan execution admits every lens in canonical plan order even when the executor resolves in reverse', async () => {
+    const plan = ['risk', 'readability', 'reliability'];
+    const delays: Record<string, number> = { risk: 60, readability: 40, reliability: 20 };
+    const { project, store, reviews, started } = await startedReview({
+      lenses: plan,
+      executeLens: async (request: any) => {
+        await delay(delays[request.lens] ?? 0);
+        return {
+          attestedBy: 'fake-lens',
+          findings: [{ lens: request.lens, severity: 'warning', message: `${request.lens} finding` }],
+        };
+      },
+    });
+    const result = await reviews.executePlan(project, started.id, { expectedRevision: started.revision });
+    assert.deepEqual(
+      result.lenses,
+      plan.map((lens) => ({ lens, ok: true, findings: 1 })),
+    );
+    assert.deepEqual(
+      result.review.findings.map((finding: any) => finding.lens),
+      plan,
+      'stored finding order is plan order, not completion order',
+    );
+    assert.deepEqual(
+      store.load(project).reviews[0].findings.map((finding: any) => finding.lens),
+      plan,
+    );
+    assert.deepEqual(result.review.findings.map((finding: any) => finding.message), plan.map((lens) => `${lens} finding`));
+    const sealed = await reviews.seal(project, started.id, result.review.evidence.length);
+    assert.equal(sealed.verdict, 'approved');
+  });
+
+  test('plan execution launches lenses concurrently with at least two in flight', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { project, reviews, started } = await startedReview({
+      lenses: ['risk', 'reliability'],
+      executeLens: async (request: any) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await delay(40);
+          return {
+            attestedBy: 'fake-lens',
+            findings: [{ lens: request.lens, severity: 'warning', message: `${request.lens} finding` }],
+          };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    const result = await reviews.executePlan(project, started.id, { expectedRevision: started.revision });
+    assert.ok(result.lenses.every((entry: any) => entry.ok === true), `outcomes: ${JSON.stringify(result.lenses)}`);
+    assert.ok(maxInFlight >= 2, `expected at least 2 concurrent executions, saw max ${maxInFlight}`);
+  });
+
+  test('plan execution with one malformed lens records ok:false malformed_result, admits the others, and seal refuses incomplete', async () => {
+    const { project, store, reviews, started } = await startedReview({
+      lenses: ['risk', 'readability', 'reliability'],
+      executeLens: async (request: any) => {
+        if (request.lens === 'readability') {
+          return {
+            attestedBy: 'fake-lens',
+            findings: [{ lens: 'readability', severity: 'critical', message: 'unknown severity' }],
+          };
+        }
+        return {
+          attestedBy: 'fake-lens',
+          findings: [{ lens: request.lens, severity: 'warning', message: `${request.lens} finding` }],
+        };
+      },
+    });
+    const result = await reviews.executePlan(project, started.id, { expectedRevision: started.revision });
+    assert.equal(result.lenses.length, 3);
+    assert.deepEqual(result.lenses[0], { lens: 'risk', ok: true, findings: 1 });
+    assert.equal(result.lenses[1].lens, 'readability');
+    assert.equal(result.lenses[1].ok, false);
+    assert.match(result.lenses[1].error, /malformed_result/);
+    assert.deepEqual(result.lenses[2], { lens: 'reliability', ok: true, findings: 1 });
+    assert.deepEqual(
+      store.load(project).reviews[0].findings.map((finding: any) => finding.lens),
+      ['risk', 'reliability'],
+      'stored findings exist exactly for ok lenses',
+    );
+    await assert.rejects(
+      () => reviews.seal(project, started.id, result.review.evidence.length),
+      /missing lenses: readability/,
+    );
+  });
+
+  test('plan execution with one executor timeout records executor_timeout and admits the other lenses', async () => {
+    const { LensExecutionRefusedError } = (await import('../../dist/domain/review-execution.js')) as any;
+    const { project, store, reviews, started } = await startedReview({
+      lenses: ['risk', 'reliability', 'resilience'],
+      executeLens: async (request: any) => {
+        if (request.lens === 'reliability') {
+          throw new LensExecutionRefusedError('executor_timeout', 'fake executor timed out');
+        }
+        return {
+          attestedBy: 'fake-lens',
+          findings: [{ lens: request.lens, severity: 'warning', message: `${request.lens} finding` }],
+        };
+      },
+    });
+    const result = await reviews.executePlan(project, started.id, { expectedRevision: started.revision });
+    assert.deepEqual(result.lenses[0], { lens: 'risk', ok: true, findings: 1 });
+    assert.equal(result.lenses[1].lens, 'reliability');
+    assert.equal(result.lenses[1].ok, false);
+    assert.match(result.lenses[1].error, /executor_timeout/);
+    assert.deepEqual(result.lenses[2], { lens: 'resilience', ok: true, findings: 1 });
+    assert.deepEqual(
+      store.load(project).reviews[0].findings.map((finding: any) => finding.lens),
+      ['risk', 'resilience'],
+    );
+  });
+
+  test('plan execution on a moved candidate refuses candidate_moved and never calls the executor', async () => {
+    let executed = 0;
+    const { project, store, reviews, started } = await startedReview({
+      hashes: [SHA, MOVED],
+      lenses: ['risk', 'reliability'],
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executePlan(project, started.id, { expectedRevision: started.revision }),
+      /candidate_moved/,
+    );
+    assert.equal(executed, 0, 'the executor never runs against a moved candidate');
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+  });
+
+  test('plan execution with a stale revision is refused before execution', async () => {
+    let executed = 0;
+    const { project, reviews, started } = await startedReview({
+      lenses: ['risk', 'reliability'],
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    await assert.rejects(
+      () => reviews.executePlan(project, started.id, { expectedRevision: 0 }),
+      /revision conflict/,
+    );
+    assert.equal(executed, 0);
+  });
+
+  test('plan execution without an executor refuses executor_unavailable for the whole call', async () => {
+    const { project, reviews, started } = await startedReview({ lenses: ['risk', 'reliability'] });
+    await assert.rejects(
+      () => reviews.executePlan(project, started.id, { expectedRevision: started.revision }),
+      /executor_unavailable/,
+    );
+  });
+
+  test('plan execution on a passive empty plan succeeds with zero outcomes and leaves the review unchanged', async () => {
+    let executed = 0;
+    const { project, store, reviews, started } = await startedReview({
+      lenses: [],
+      frozenFiles: [{ path: 'README.md', sha256: SHA, size: 12, lineCount: 3 }],
+      executeLens: async () => {
+        executed += 1;
+        return { attestedBy: 'fake-lens', findings: [] };
+      },
+    });
+    const result = await reviews.executePlan(project, started.id, { expectedRevision: started.revision });
+    assert.deepEqual(result.lenses, []);
+    assert.equal(executed, 0, 'an empty plan executes nothing');
+    assert.equal(result.review.id, started.id);
+    assert.equal(result.review.findings.length, 0);
+    assert.equal(result.review.evidence.length, started.revision);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
+  });
+
+  test('relay plan request returns a prompt per planned lens with its own instruction and stores nothing', async () => {
+    const plan = ['risk', 'readability', 'reliability'];
+    const { project, store, reviews, started } = await startedReview({ lenses: plan });
+    const before = store.load(project).reviews[0];
+    const result = await reviews.relayPlanRequest(project, started.id, { expectedRevision: started.revision });
+    assert.equal(result.reviewId, started.id);
+    assert.equal(result.expectedRevision, started.revision);
+    assert.deepEqual(result.lenses.map((entry: any) => entry.lens), plan);
+    const instructions: Record<string, string> = {
+      risk: 'What can break if this ships as-is',
+      readability: 'Can the next reader tell what changed and why',
+      reliability: 'Error paths: what happens on failure',
+    };
+    for (const entry of result.lenses) {
+      assert.equal(entry.ok, true, `entry for ${entry.lens}: ${JSON.stringify(entry)}`);
+      assert.ok(entry.prompt.includes(`You are executing one review lens: ${entry.lens}.`), `prompt names its lens: ${entry.prompt}`);
+      assert.ok(entry.prompt.includes(instructions[entry.lens]), `prompt carries the ${entry.lens} instruction: ${entry.prompt}`);
+      assert.ok(entry.prompt.includes(PATCH), `prompt carries the patch: ${entry.prompt}`);
+    }
+    const after = store.load(project).reviews[0];
+    assert.equal(after.findings.length, 0, 'relay plan request stores no findings');
+    assert.equal(after.evidence.length, before.evidence.length, 'relay plan request records no evidence');
+    assert.equal(after.evidence.length, started.revision, 'relay plan request bumps no revision');
+  });
+
+  test('relay plan request on a moved candidate refuses candidate_moved for the whole call', async () => {
+    const { project, store, reviews, started } = await startedReview({ hashes: [SHA, MOVED], lenses: ['risk', 'reliability'] });
+    await assert.rejects(
+      () => reviews.relayPlanRequest(project, started.id, { expectedRevision: started.revision }),
+      /candidate_moved/,
+    );
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
+  });
+
+  test('relay plan request with an over-budget patch marks every lens ok:false context_budget_exceeded and stores nothing', async () => {
+    const { project, store, reviews, started } = await startedReview({
+      lenses: ['risk', 'reliability'],
+      patch: `diff --git a/app.ts b/app.ts\n+${'x'.repeat(4 * 1024 * 1024)}\n`,
+    });
+    const result = await reviews.relayPlanRequest(project, started.id, { expectedRevision: started.revision });
+    assert.deepEqual(result.lenses.map((entry: any) => entry.lens), ['risk', 'reliability']);
+    for (const entry of result.lenses) {
+      assert.equal(entry.ok, false, `entry for ${entry.lens} must refuse over budget`);
+      assert.match(entry.error, /context_budget_exceeded/);
+      assert.equal(entry.prompt, undefined, 'a refused entry carries no prompt');
+    }
+    assert.equal(store.load(project).reviews[0].findings.length, 0);
+    assert.equal(store.load(project).reviews[0].evidence.length, started.revision);
   });
 
   // Relayed refutation (feature 0051): a blocker is captured by capturer-x,
