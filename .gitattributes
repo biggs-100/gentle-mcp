@@ -1,1 +1,2 @@
 plugins/claude-code/server-bundle.mjs text eol=lf
+contracts/** text eol=lf

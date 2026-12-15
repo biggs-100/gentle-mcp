@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "by": {
+      "type": "string"
+    },
+    "expectedRevision": {
+      "description": "Required compare-and-swap guard (ADR 0026): the review revision from the review_status binding (or the last summary revision); a missing or stale value refuses the mutation storing nothing",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "findingIndex": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    },
+    "reviewId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "reviewId",
+    "findingIndex",
+    "by",
+    "expectedRevision"
+  ],
+  "type": "object"
+}

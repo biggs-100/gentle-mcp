@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "attestedBy": {
+      "description": "Identity of the isolated lens session that produced this finding",
+      "maxLength": 200,
+      "type": "string"
+    },
+    "expectedRevision": {
+      "description": "Required compare-and-swap guard (ADR 0026): the review revision from the review_status binding (or the last summary revision); a missing or stale value refuses the mutation storing nothing",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "lens": {
+      "enum": [
+        "risk",
+        "readability",
+        "reliability",
+        "resilience"
+      ],
+      "type": "string"
+    },
+    "line": {
+      "maximum": 9007199254740991,
+      "minimum": -9007199254740991,
+      "type": "integer"
+    },
+    "message": {
+      "type": "string"
+    },
+    "path": {
+      "type": "string"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    },
+    "reviewId": {
+      "type": "string"
+    },
+    "severity": {
+      "enum": [
+        "blocker",
+        "warning",
+        "suggestion"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "reviewId",
+    "lens",
+    "severity",
+    "message",
+    "expectedRevision"
+  ],
+  "type": "object"
+}

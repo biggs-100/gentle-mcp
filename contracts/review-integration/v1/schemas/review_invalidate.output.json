@@ -1,0 +1,669 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        },
+        "review": {
+          "additionalProperties": false,
+          "properties": {
+            "abandonReason": {
+              "type": "string"
+            },
+            "abandonedAt": {
+              "type": "string"
+            },
+            "abandonedBy": {
+              "type": "string"
+            },
+            "ackBy": {
+              "type": "string"
+            },
+            "acknowledgedAt": {
+              "type": "string"
+            },
+            "agentEscalation": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "type": "number"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item",
+                "reason"
+              ],
+              "type": "object"
+            },
+            "baseRef": {
+              "type": "string"
+            },
+            "correctionActualLines": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "correctionBudget": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "correctionBudgetPolicy": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "diffSha256": {
+              "type": "string"
+            },
+            "evidence": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "abandonBy": {
+                    "type": "string"
+                  },
+                  "abandonReason": {
+                    "type": "string"
+                  },
+                  "ackBy": {
+                    "type": "string"
+                  },
+                  "addressedCount": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "agentEscalation": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "item": {
+                        "type": "number"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "item",
+                      "reason"
+                    ],
+                    "type": "object"
+                  },
+                  "artifactDigest": {
+                    "type": "string"
+                  },
+                  "at": {
+                    "type": "string"
+                  },
+                  "attestedBy": {
+                    "type": "string"
+                  },
+                  "correctionBudget": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "correctionBudgetPolicy": {
+                    "type": "string"
+                  },
+                  "diffSha256": {
+                    "type": "string"
+                  },
+                  "findingIndex": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "findingsCount": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "frozenPolicyContent": {
+                    "type": "string"
+                  },
+                  "generation": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "hash": {
+                    "type": "string"
+                  },
+                  "invalidateBy": {
+                    "type": "string"
+                  },
+                  "invalidateReason": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "started",
+                      "finding_captured",
+                      "finding_refuted",
+                      "sealed",
+                      "correction_started",
+                      "finding_addressed",
+                      "correction_validated",
+                      "acknowledged",
+                      "abandoned",
+                      "invalidated"
+                    ],
+                    "type": "string"
+                  },
+                  "lens": {
+                    "enum": [
+                      "risk",
+                      "readability",
+                      "reliability",
+                      "resilience"
+                    ],
+                    "type": "string"
+                  },
+                  "lensSelectionReason": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "originalChangedLines": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "policyHash": {
+                    "type": "string"
+                  },
+                  "prevHash": {
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "actor": {
+                        "type": "string"
+                      },
+                      "consumedCorrectionAttempts": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "consumedCorrectionLines": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "disposition": {
+                        "enum": [
+                          "scope_changed",
+                          "invalidated",
+                          "escalated"
+                        ],
+                        "type": "string"
+                      },
+                      "evidenceRefs": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "maintainerAuthorization": {
+                        "type": "string"
+                      },
+                      "predecessorLineageId": {
+                        "type": "string"
+                      },
+                      "predecessorRevision": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "predecessorLineageId",
+                      "predecessorRevision",
+                      "disposition",
+                      "reason",
+                      "actor",
+                      "consumedCorrectionAttempts",
+                      "consumedCorrectionLines"
+                    ],
+                    "type": "object"
+                  },
+                  "refutationDigest": {
+                    "type": "string"
+                  },
+                  "riskTier": {
+                    "enum": [
+                      "passive",
+                      "medium",
+                      "high"
+                    ],
+                    "type": "string"
+                  },
+                  "selectedLenses": {
+                    "items": {
+                      "enum": [
+                        "risk",
+                        "readability",
+                        "reliability",
+                        "resilience"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "seq": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "severity": {
+                    "enum": [
+                      "blocker",
+                      "warning",
+                      "suggestion"
+                    ],
+                    "type": "string"
+                  },
+                  "verdict": {
+                    "enum": [
+                      "approved",
+                      "changes_requested"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "seq",
+                  "kind",
+                  "at",
+                  "prevHash",
+                  "hash"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "filesChanged": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "findings": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "addressedAt": {
+                    "type": "string"
+                  },
+                  "addressedBy": {
+                    "type": "string"
+                  },
+                  "artifactDigest": {
+                    "type": "string"
+                  },
+                  "attestedBy": {
+                    "type": "string"
+                  },
+                  "lens": {
+                    "enum": [
+                      "risk",
+                      "readability",
+                      "reliability",
+                      "resilience"
+                    ],
+                    "type": "string"
+                  },
+                  "line": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "recordedAt": {
+                    "type": "string"
+                  },
+                  "refutationDigest": {
+                    "type": "string"
+                  },
+                  "refutedAt": {
+                    "type": "string"
+                  },
+                  "refutedBy": {
+                    "type": "string"
+                  },
+                  "refutedLine": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "refutedPath": {
+                    "type": "string"
+                  },
+                  "refutedReason": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "blocker",
+                      "warning",
+                      "suggestion"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "lens",
+                  "severity",
+                  "message",
+                  "recordedAt"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "frozenFiles": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "binary": {
+                    "type": "boolean"
+                  },
+                  "deleted": {
+                    "type": "boolean"
+                  },
+                  "lineCount": {
+                    "type": "number"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "path",
+                  "sha256",
+                  "size",
+                  "lineCount"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "frozenPolicyContent": {
+              "type": "string"
+            },
+            "generation": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "invalidateReason": {
+              "type": "string"
+            },
+            "invalidatedAt": {
+              "type": "string"
+            },
+            "invalidatedBy": {
+              "type": "string"
+            },
+            "lensSelectionReason": {
+              "type": "string"
+            },
+            "lineageId": {
+              "type": "string"
+            },
+            "originalChangedLines": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "policyHash": {
+              "type": "string"
+            },
+            "receipt": {
+              "additionalProperties": false,
+              "properties": {
+                "acknowledgedAt": {
+                  "type": "string"
+                },
+                "diffSha256": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "lineageId": {
+                  "type": "string"
+                },
+                "verdict": {
+                  "enum": [
+                    "approved",
+                    "changes_requested"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "verdict",
+                "acknowledgedAt",
+                "diffSha256",
+                "lineageId"
+              ],
+              "type": "object"
+            },
+            "recovery": {
+              "additionalProperties": false,
+              "properties": {
+                "actor": {
+                  "type": "string"
+                },
+                "consumedCorrectionAttempts": {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
+                "consumedCorrectionLines": {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
+                "disposition": {
+                  "enum": [
+                    "scope_changed",
+                    "invalidated",
+                    "escalated"
+                  ],
+                  "type": "string"
+                },
+                "evidenceRefs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "maintainerAuthorization": {
+                  "type": "string"
+                },
+                "predecessorLineageId": {
+                  "type": "string"
+                },
+                "predecessorRevision": {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "predecessorLineageId",
+                "predecessorRevision",
+                "disposition",
+                "reason",
+                "actor",
+                "consumedCorrectionAttempts",
+                "consumedCorrectionLines"
+              ],
+              "type": "object"
+            },
+            "revision": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "risk": {
+              "additionalProperties": false,
+              "properties": {
+                "reasons": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "requiredLenses": {
+                  "items": {
+                    "enum": [
+                      "risk",
+                      "readability",
+                      "reliability",
+                      "resilience"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "tier": {
+                  "enum": [
+                    "passive",
+                    "medium",
+                    "high"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tier",
+                "reasons",
+                "requiredLenses"
+              ],
+              "type": "object"
+            },
+            "selectedLenses": {
+              "items": {
+                "enum": [
+                  "risk",
+                  "readability",
+                  "reliability",
+                  "resilience"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "status": {
+              "enum": [
+                "capturing",
+                "verdict_ready",
+                "correcting",
+                "acknowledged",
+                "abandoned",
+                "invalidated"
+              ],
+              "type": "string"
+            },
+            "supersedes": {
+              "type": "string"
+            },
+            "taskId": {
+              "type": "string"
+            },
+            "updatedAt": {
+              "type": "string"
+            },
+            "verdict": {
+              "enum": [
+                "approved",
+                "changes_requested"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "baseRef",
+            "diffSha256",
+            "filesChanged",
+            "frozenFiles",
+            "findings",
+            "evidence",
+            "revision",
+            "status",
+            "createdAt",
+            "updatedAt"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "ok",
+        "review"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}

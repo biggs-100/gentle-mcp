@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "baseRef": {
+      "type": "string"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    }
+  },
+  "type": "object"
+}

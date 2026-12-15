@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        },
+        "request": {
+          "additionalProperties": false,
+          "properties": {
+            "expectedRevision": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "findingIndex": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "probeDir": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "reviewId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reviewId",
+            "findingIndex",
+            "expectedRevision",
+            "prompt",
+            "probeDir"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "ok",
+        "request"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}

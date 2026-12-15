@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "attestedBy": {
+      "type": "string"
+    },
+    "expectedRevision": {
+      "description": "Required compare-and-swap guard (ADR 0026): the review revision from the review_status binding (or the last summary revision); a missing or stale value refuses the mutation storing nothing",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "findings": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "lens": {
+            "enum": [
+              "risk",
+              "readability",
+              "reliability",
+              "resilience"
+            ],
+            "type": "string"
+          },
+          "line": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "blocker",
+              "warning",
+              "suggestion"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "lens",
+          "severity",
+          "message"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "lens": {
+      "enum": [
+        "risk",
+        "readability",
+        "reliability",
+        "resilience"
+      ],
+      "type": "string"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    },
+    "reviewId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "reviewId",
+    "lens",
+    "expectedRevision",
+    "attestedBy",
+    "findings"
+  ],
+  "type": "object"
+}

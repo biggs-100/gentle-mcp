@@ -91,6 +91,32 @@ describe('MCP server over stdio', () => {
   });
 });
 
+describe('published JSON contracts', () => {
+  test('contract drift check passes and the manifest lists exactly the tools/list names', async () => {
+    // Spawn the npm script (which builds dist/ first), never the bare
+    // generator: a stale dist/ would silently check outdated schemas.
+    // Resolve npm-cli.js the same way the npm pack test below does, so
+    // this works on Windows without a .cmd shim.
+    const npmCli = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const res = spawnSync(process.execPath, [npmCli, 'run', 'contracts:check'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 180_000,
+    });
+    assert.equal(res.status, 0, `contract drift check failed (status ${res.status}):\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+    const manifestPath = join(root, 'contracts/review-integration/v1/manifest.json');
+    assert.ok(existsSync(manifestPath), `published contract manifest missing: ${manifestPath}`);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { tools: { name: string }[] };
+    const { list } = await callOverStdio();
+    const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
+    assert.deepEqual(
+      manifest.tools.map((tool) => tool.name),
+      names,
+      `manifest tool names must equal tools/list names in registration order: manifest=${JSON.stringify(manifest.tools.map((t) => t.name))} tools/list=${JSON.stringify(names)}`,
+    );
+  });
+});
+
 describe('Claude Code plugin envelope', () => {
   test('plugin.json is valid and names gentle-mcp', () => {
     const plugin = readJson('plugins/claude-code/.claude-plugin/plugin.json');

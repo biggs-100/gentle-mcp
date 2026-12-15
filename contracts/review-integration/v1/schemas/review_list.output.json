@@ -1,0 +1,353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        },
+        "reviews": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "abandonReason": {
+                "type": "string"
+              },
+              "abandonedAt": {
+                "type": "string"
+              },
+              "abandonedBy": {
+                "type": "string"
+              },
+              "ackBy": {
+                "type": "string"
+              },
+              "acknowledgedAt": {
+                "type": "string"
+              },
+              "agentEscalation": {
+                "additionalProperties": false,
+                "properties": {
+                  "item": {
+                    "type": "number"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "item",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              "artifactSubjects": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "capture": {
+                      "type": "string"
+                    },
+                    "lens": {
+                      "enum": [
+                        "risk",
+                        "readability",
+                        "reliability",
+                        "resilience"
+                      ],
+                      "type": "string"
+                    },
+                    "refute": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "lens",
+                    "capture",
+                    "refute"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "baseRef": {
+                "type": "string"
+              },
+              "burned": {
+                "type": "boolean"
+              },
+              "capturedLenses": {
+                "items": {
+                  "enum": [
+                    "risk",
+                    "readability",
+                    "reliability",
+                    "resilience"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "correctionActualLines": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "correctionBudget": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "correctionBudgetPolicy": {
+                "type": "string"
+              },
+              "correctionValidated": {
+                "type": "boolean"
+              },
+              "createdAt": {
+                "type": "string"
+              },
+              "diffSha256": {
+                "type": "string"
+              },
+              "evidenceCount": {
+                "type": "number"
+              },
+              "evidenceTipHash": {
+                "type": "string"
+              },
+              "evidenceVerified": {
+                "type": "boolean"
+              },
+              "filesChanged": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "filesChangedCount": {
+                "type": "number"
+              },
+              "findingsCount": {
+                "type": "number"
+              },
+              "frozenFileCount": {
+                "type": "number"
+              },
+              "generation": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "inCorrection": {
+                "type": "boolean"
+              },
+              "invalidateReason": {
+                "type": "string"
+              },
+              "invalidatedAt": {
+                "type": "string"
+              },
+              "invalidatedBy": {
+                "type": "string"
+              },
+              "lensSelectionReason": {
+                "type": "string"
+              },
+              "lineageId": {
+                "type": "string"
+              },
+              "originalChangedLines": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "policyHash": {
+                "type": "string"
+              },
+              "receiptId": {
+                "type": "string"
+              },
+              "recovery": {
+                "additionalProperties": false,
+                "properties": {
+                  "actor": {
+                    "type": "string"
+                  },
+                  "consumedCorrectionAttempts": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "consumedCorrectionLines": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "disposition": {
+                    "enum": [
+                      "scope_changed",
+                      "invalidated",
+                      "escalated"
+                    ],
+                    "type": "string"
+                  },
+                  "evidenceRefs": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "maintainerAuthorization": {
+                    "type": "string"
+                  },
+                  "predecessorLineageId": {
+                    "type": "string"
+                  },
+                  "predecessorRevision": {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "predecessorLineageId",
+                  "predecessorRevision",
+                  "disposition",
+                  "reason",
+                  "actor",
+                  "consumedCorrectionAttempts",
+                  "consumedCorrectionLines"
+                ],
+                "type": "object"
+              },
+              "requiredLenses": {
+                "items": {
+                  "enum": [
+                    "risk",
+                    "readability",
+                    "reliability",
+                    "resilience"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "revision": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "riskReasons": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "riskTier": {
+                "enum": [
+                  "passive",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              "selectedLenses": {
+                "items": {
+                  "enum": [
+                    "risk",
+                    "readability",
+                    "reliability",
+                    "resilience"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "status": {
+                "enum": [
+                  "capturing",
+                  "verdict_ready",
+                  "correcting",
+                  "acknowledged",
+                  "abandoned",
+                  "invalidated"
+                ],
+                "type": "string"
+              },
+              "supersedes": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "updatedAt": {
+                "type": "string"
+              },
+              "verdict": {
+                "enum": [
+                  "approved",
+                  "changes_requested"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "status",
+              "baseRef",
+              "diffSha256",
+              "filesChanged",
+              "filesChangedCount",
+              "frozenFileCount",
+              "findingsCount",
+              "evidenceCount",
+              "revision",
+              "evidenceVerified",
+              "burned",
+              "inCorrection",
+              "correctionValidated",
+              "capturedLenses",
+              "requiredLenses",
+              "artifactSubjects",
+              "createdAt",
+              "updatedAt"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "reviews"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}

@@ -514,6 +514,371 @@ function failure(error: unknown) {
   };
 }
 
+const healthInputSchema = z.object({});
+
+const healthOutputSchema = z.object({
+  status: z.literal('ok'),
+  service: z.literal('gentle-mcp'),
+});
+
+const setupStatusOutputSchema = z.object({
+  initialized: z.boolean(),
+  projectPath: z.string(),
+  name: z.string().optional(),
+  createdAt: z.string().optional(),
+  setups: setupsSchema.optional(),
+});
+
+const taskCreateInputSchema = z.object({
+  projectPath: projectPathField,
+  title: z.string(),
+  requirement: z.string().optional(),
+});
+
+const taskListInputSchema = z.object({
+  projectPath: projectPathField,
+  status: taskStatusSchema.optional(),
+});
+
+const taskGetInputSchema = z.object({
+  projectPath: projectPathField,
+  taskId: z.string(),
+});
+
+const taskTransitionInputSchema = z.object({
+  projectPath: projectPathField,
+  taskId: z.string(),
+  to: taskStatusSchema,
+  reason: z.string().optional(),
+});
+
+const taskAttachEvidenceInputSchema = z.object({
+  projectPath: projectPathField,
+  taskId: z.string(),
+  kind: z.enum(['file', 'command', 'note']),
+  ref: z.string(),
+  summary: z.string().optional(),
+  output: z.string().max(OUTPUT_MAX_CHARS).optional(),
+});
+
+const reviewStartInputSchema = z.object({
+  projectPath: projectPathField,
+  taskId: z.string().optional(),
+  baseRef: z.string().optional(),
+  consent: z
+    .object({ diffSha256: z.string().regex(/^[0-9a-f]{64}$/) })
+    .optional()
+    .describe(
+      'Required for medium/high risk candidates: it must name the exact diffSha256 from review_assess (or from the refusal envelope), accepting the tier and its required lenses for that candidate. A bare boolean is not accepted.',
+    ),
+  supersedes: z
+    .string()
+    .optional()
+    .describe('Id of an unacknowledged review this one replaces: the new review inherits its lineage id'),
+  disposition: recoveryDispositionSchema
+    .optional()
+    .describe(
+      'Recovery disposition for the superseded predecessor (required with supersedes, refused without it): scope_changed when the candidate scope moved, invalidated when the predecessor was invalidated, or escalated when the maintainer raised it.',
+    ),
+  dispositionReason: z
+    .string()
+    .max(500)
+    .optional()
+    .describe('Why this recovery disposition was declared (required with supersedes, at most 500 characters); frozen trimmed with the review.'),
+  actor: z
+    .string()
+    .max(200)
+    .optional()
+    .describe('Identity declaring the recovery disposition (required with supersedes, at most 200 characters); frozen trimmed with the review.'),
+  maintainerAuthorization: z
+    .string()
+    .max(500)
+    .optional()
+    .describe('Maintainer authorization text required by the escalated disposition (at most 500 characters); stored as attested text only, with no cryptographic binding in this transport.'),
+  lenses: z
+    .array(z.enum(['risk', 'readability', 'reliability', 'resilience']))
+    .optional()
+    .describe(
+      'Agent-selected lens plan (1-4 lenses, frozen with lensesReason): requires lensesReason, is refused on passive candidates, and cannot be combined with focus.',
+    ),
+  lensesReason: z
+    .string()
+    .max(500)
+    .optional()
+    .describe('Why this lens selection was made (required with lenses, at most 500 characters); frozen with the selection.'),
+  focus: z
+    .enum(['risk', 'readability', 'reliability', 'resilience'])
+    .optional()
+    .describe('The single lens a medium candidate runs; defaults to reliability. Ignored on passive and high candidates.'),
+  escalateItem: z
+    .number()
+    .int()
+    .min(1)
+    .max(6)
+    .optional()
+    .describe(
+      'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, so an escalated candidate requires consent and runs all four lenses.',
+    ),
+  escalateReason: z
+    .string()
+    .max(500)
+    .optional()
+    .describe(
+      'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem and is frozen trimmed with the review.',
+    ),
+});
+
+const reviewAssessInputSchema = z.object({
+  projectPath: projectPathField,
+  baseRef: z.string().optional(),
+  escalateItem: z
+    .number()
+    .int()
+    .min(1)
+    .max(6)
+    .optional()
+    .describe(
+      'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, exactly as review_start would assess it.',
+    ),
+  escalateReason: z
+    .string()
+    .max(500)
+    .optional()
+    .describe(
+      'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem.',
+    ),
+});
+
+const reviewCoverageInputSchema = z.object({
+  projectPath: projectPathField,
+  baseRef: z.string().optional(),
+});
+
+const reviewModeInputSchema = z.object({
+  projectPath: projectPathField,
+});
+
+const reviewStatusInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string().optional(),
+  baseRef: z.string().optional(),
+});
+
+const reviewCaptureInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  lens: reviewLensSchema,
+  severity: findingSeveritySchema,
+  path: z.string().optional(),
+  line: z.number().int().optional(),
+  message: z.string(),
+  attestedBy: z.string().max(200).optional().describe('Identity of the isolated lens session that produced this finding'),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewExecuteInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  lens: reviewLensSchema,
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewExecutePlanInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewRelayRequestInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  lens: reviewLensSchema,
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewRelayPlanRequestInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewRelaySubmitInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  lens: reviewLensSchema,
+  expectedRevision: expectedRevisionField,
+  attestedBy: z.string(),
+  findings: z.array(
+    z.object({
+      lens: reviewLensSchema,
+      severity: findingSeveritySchema,
+      path: z.string().optional(),
+      line: z.number().int().optional(),
+      message: z.string(),
+    }),
+  ),
+});
+
+const reviewRelayRefuteRequestInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  findingIndex: z.number().int().min(0),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewRelayRefuteSubmitInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  findingIndex: z.number().int().min(0),
+  by: z.string(),
+  reason: z.string(),
+  path: z.string().optional(),
+  line: z.number().int().min(1).optional(),
+  reproduction: z
+    .object({
+      argv: z.array(z.string()).min(1),
+      exitCode: z.number().int(),
+      stdout: z.string(),
+    })
+    .optional(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewRefuteInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  findingIndex: z.number().int().min(0),
+  by: z.string(),
+  reason: z.string(),
+  path: z.string().optional(),
+  line: z.number().int().min(1).optional(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewSealInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewCorrectionStartInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewFindingAddressedInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  findingIndex: z.number().int().min(0),
+  by: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewCorrectionValidateInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewAckInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  by: z.string().optional(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewAbandonInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  reason: z.string().min(1),
+  by: z.string().optional(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewInvalidateInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+  reason: z.string().min(1),
+  by: z.string().optional(),
+  expectedRevision: expectedRevisionField,
+});
+
+const reviewGetInputSchema = z.object({
+  projectPath: projectPathField,
+  reviewId: z.string(),
+});
+
+const reviewListInputSchema = z.object({
+  projectPath: projectPathField,
+  status: reviewStatusSchema.optional(),
+  taskId: z.string().optional(),
+});
+
+const skillsGetInputSchema = z.object({ projectPath: projectPathField, name: z.string() });
+
+const contextGetInputSchema = z.object({
+  projectPath: projectPathField,
+  maxTasks: z.number().int().min(0).optional().describe('Max open tasks to include (default 10)'),
+  budgetChars: z.number().int().min(0).optional().describe('Max characters of rendered text (default 6000, hard cap 20000)'),
+});
+
+/**
+ * Published review-integration contract version (ADR 0037). The contracts
+ * generator reads this single const into the manifest; schema changes that
+ * are additive and optional are a minor bump, breaking input/output changes
+ * are a major bump with a new v<N> contracts directory (old versions kept).
+ */
+export const REVIEW_INTEGRATION_CONTRACT_VERSION = '1.0.0';
+
+export interface ToolContractSchema {
+  name: string;
+  input: z.ZodType;
+  output: z.ZodType;
+}
+
+/**
+ * Single source of truth for published JSON contracts: every tool input and
+ * output schema, in registration order. `contracts:generate` converts these
+ * with zod v4 `z.toJSONSchema`; hand-written JSON beside them would drift.
+ */
+export const TOOL_CONTRACT_SCHEMAS: readonly ToolContractSchema[] = [
+  { name: 'health', input: healthInputSchema, output: healthOutputSchema },
+  { name: 'project_init', input: projectPathInput, output: initializedSummarySchema },
+  { name: 'setup_status', input: projectPathInput, output: setupStatusOutputSchema },
+  { name: 'task_create', input: taskCreateInputSchema, output: taskOutputSchema },
+  { name: 'task_list', input: taskListInputSchema, output: taskListOutputSchema },
+  { name: 'task_get', input: taskGetInputSchema, output: taskOutputSchema },
+  { name: 'task_transition', input: taskTransitionInputSchema, output: taskOutputSchema },
+  { name: 'task_attach_evidence', input: taskAttachEvidenceInputSchema, output: taskOutputSchema },
+  { name: 'review_start', input: reviewStartInputSchema, output: reviewStartOutputSchema },
+  { name: 'review_assess', input: reviewAssessInputSchema, output: reviewAssessOutputSchema },
+  { name: 'review_coverage', input: reviewCoverageInputSchema, output: reviewCoverageOutputSchema },
+  { name: 'review_mode', input: reviewModeInputSchema, output: reviewModeOutputSchema },
+  { name: 'review_status', input: reviewStatusInputSchema, output: reviewStatusOutputSchema },
+  { name: 'review_capture', input: reviewCaptureInputSchema, output: reviewOutputSchema },
+  { name: 'review_execute', input: reviewExecuteInputSchema, output: reviewOutputSchema },
+  { name: 'review_execute_plan', input: reviewExecutePlanInputSchema, output: reviewExecutePlanOutputSchema },
+  { name: 'review_relay_request', input: reviewRelayRequestInputSchema, output: reviewRelayRequestOutputSchema },
+  { name: 'review_relay_plan_request', input: reviewRelayPlanRequestInputSchema, output: reviewRelayPlanRequestOutputSchema },
+  { name: 'review_relay_submit', input: reviewRelaySubmitInputSchema, output: reviewOutputSchema },
+  { name: 'review_relay_refute_request', input: reviewRelayRefuteRequestInputSchema, output: reviewRelayRefuteRequestOutputSchema },
+  { name: 'review_relay_refute_submit', input: reviewRelayRefuteSubmitInputSchema, output: reviewOutputSchema },
+  { name: 'review_refute', input: reviewRefuteInputSchema, output: reviewOutputSchema },
+  { name: 'review_seal', input: reviewSealInputSchema, output: reviewOutputSchema },
+  { name: 'review_correction_start', input: reviewCorrectionStartInputSchema, output: reviewOutputSchema },
+  { name: 'review_finding_addressed', input: reviewFindingAddressedInputSchema, output: reviewOutputSchema },
+  { name: 'review_correction_validate', input: reviewCorrectionValidateInputSchema, output: reviewOutputSchema },
+  { name: 'review_ack', input: reviewAckInputSchema, output: reviewOutputSchema },
+  { name: 'review_abandon', input: reviewAbandonInputSchema, output: reviewOutputSchema },
+  { name: 'review_invalidate', input: reviewInvalidateInputSchema, output: reviewOutputSchema },
+  { name: 'review_get', input: reviewGetInputSchema, output: reviewOutputSchema },
+  { name: 'review_list', input: reviewListInputSchema, output: reviewListOutputSchema },
+  { name: 'skills_list', input: projectPathInput, output: skillsListOutputSchema },
+  { name: 'skills_get', input: skillsGetInputSchema, output: skillGetOutputSchema },
+  { name: 'context_get', input: contextGetInputSchema, output: contextOutputSchema },
+];
+
 export function createServer(
   store: StateStore = new JsonStateStore(),
   catalogLoader: CatalogLoader = defaultCatalogLoader,
@@ -532,10 +897,8 @@ export function createServer(
     {
       description: 'Report whether the gentle-mcp server is up. Takes no arguments.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      outputSchema: z.object({
-        status: z.literal('ok'),
-        service: z.literal('gentle-mcp'),
-      }),
+      inputSchema: healthInputSchema,
+      outputSchema: healthOutputSchema,
     },
     async () => {
       const health = getHealth();
@@ -573,13 +936,7 @@ export function createServer(
       description: 'Report gentle-mcp initialization and host registrations for a project. Read-only; creates nothing.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
       inputSchema: projectPathInput,
-      outputSchema: z.object({
-        initialized: z.boolean(),
-        projectPath: z.string(),
-        name: z.string().optional(),
-        createdAt: z.string().optional(),
-        setups: setupsSchema.optional(),
-      }),
+      outputSchema: setupStatusOutputSchema,
     },
     async ({ projectPath }) => {
       const root = resolve(projectPath ?? process.cwd());
@@ -594,11 +951,7 @@ export function createServer(
     {
       description: 'Create a workflow task (auto-initializes project state on first use). Title is trimmed and must be 1..200 characters.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        title: z.string(),
-        requirement: z.string().optional(),
-      }),
+      inputSchema: taskCreateInputSchema,
       outputSchema: taskOutputSchema,
     },
     async ({ projectPath, title, requirement }) => {
@@ -615,10 +968,7 @@ export function createServer(
     {
       description: 'List workflow task summaries (id, title, status, evidenceCount, updatedAt), optionally filtered by status. Read-only.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        status: taskStatusSchema.optional(),
-      }),
+      inputSchema: taskListInputSchema,
       outputSchema: taskListOutputSchema,
     },
     async ({ projectPath, status }) => {
@@ -635,10 +985,7 @@ export function createServer(
     {
       description: 'Fetch one workflow task in full, including its evidence. Read-only.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        taskId: z.string(),
-      }),
+      inputSchema: taskGetInputSchema,
       outputSchema: taskOutputSchema,
     },
     async ({ projectPath, taskId }) => {
@@ -655,12 +1002,7 @@ export function createServer(
     {
       description: 'Move a task along the workflow state machine. done requires at least one file evidence item. An optional reason (max 500 chars) is stored as lastReason.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        taskId: z.string(),
-        to: taskStatusSchema,
-        reason: z.string().optional(),
-      }),
+      inputSchema: taskTransitionInputSchema,
       outputSchema: taskOutputSchema,
     },
     async ({ projectPath, taskId, to, reason }) => {
@@ -677,14 +1019,7 @@ export function createServer(
     {
       description: 'Attach append-only evidence to a non-terminal task. file refs are hashed from disk (confined to the project); command/note refs are hashed from their text. For command evidence, pass output to also store its sha256. A task can reach done only with at least one file evidence item.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        taskId: z.string(),
-        kind: z.enum(['file', 'command', 'note']),
-        ref: z.string(),
-        summary: z.string().optional(),
-        output: z.string().max(OUTPUT_MAX_CHARS).optional(),
-      }),
+      inputSchema: taskAttachEvidenceInputSchema,
       outputSchema: taskOutputSchema,
     },
     async ({ projectPath, taskId, kind, ref, summary, output }) => {
@@ -703,72 +1038,7 @@ export function createServer(
     {
       description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time. The correction budget is frozen at start from the original changed lines (floor_two: half rounded up, capped at 200, at least 2 for a positive candidate; ADR 0024). Supersession freezes generation as the predecessor generation plus one, and a predecessor that already has a successor is refused as a lineage fork.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        taskId: z.string().optional(),
-        baseRef: z.string().optional(),
-        consent: z
-          .object({ diffSha256: z.string().regex(/^[0-9a-f]{64}$/) })
-          .optional()
-          .describe(
-            'Required for medium/high risk candidates: it must name the exact diffSha256 from review_assess (or from the refusal envelope), accepting the tier and its required lenses for that candidate. A bare boolean is not accepted.',
-          ),
-        supersedes: z
-          .string()
-          .optional()
-          .describe('Id of an unacknowledged review this one replaces: the new review inherits its lineage id'),
-        disposition: recoveryDispositionSchema
-          .optional()
-          .describe(
-            'Recovery disposition for the superseded predecessor (required with supersedes, refused without it): scope_changed when the candidate scope moved, invalidated when the predecessor was invalidated, or escalated when the maintainer raised it.',
-          ),
-        dispositionReason: z
-          .string()
-          .max(500)
-          .optional()
-          .describe('Why this recovery disposition was declared (required with supersedes, at most 500 characters); frozen trimmed with the review.'),
-        actor: z
-          .string()
-          .max(200)
-          .optional()
-          .describe('Identity declaring the recovery disposition (required with supersedes, at most 200 characters); frozen trimmed with the review.'),
-        maintainerAuthorization: z
-          .string()
-          .max(500)
-          .optional()
-          .describe('Maintainer authorization text required by the escalated disposition (at most 500 characters); stored as attested text only, with no cryptographic binding in this transport.'),
-        lenses: z
-          .array(z.enum(['risk', 'readability', 'reliability', 'resilience']))
-          .optional()
-          .describe(
-            'Agent-selected lens plan (1-4 lenses, frozen with lensesReason): requires lensesReason, is refused on passive candidates, and cannot be combined with focus.',
-          ),
-        lensesReason: z
-          .string()
-          .max(500)
-          .optional()
-          .describe('Why this lens selection was made (required with lenses, at most 500 characters); frozen with the selection.'),
-        focus: z
-          .enum(['risk', 'readability', 'reliability', 'resilience'])
-          .optional()
-          .describe('The single lens a medium candidate runs; defaults to reliability. Ignored on passive and high candidates.'),
-        escalateItem: z
-          .number()
-          .int()
-          .min(1)
-          .max(6)
-          .optional()
-          .describe(
-            'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, so an escalated candidate requires consent and runs all four lenses.',
-          ),
-        escalateReason: z
-          .string()
-          .max(500)
-          .optional()
-          .describe(
-            'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem and is frozen trimmed with the review.',
-          ),
-      }),
+      inputSchema: reviewStartInputSchema,
       outputSchema: reviewStartOutputSchema,
     },
     async ({ projectPath, taskId, baseRef, consent, supersedes, disposition, dispositionReason, actor, maintainerAuthorization, lenses, lensesReason, focus, escalateItem, escalateReason }) => {
@@ -809,26 +1079,7 @@ export function createServer(
     {
       description: 'Assess the risk of the current review candidate without writing anything: returns the tier (passive/medium/high), the reasons that drove it, the required review lenses, the changed-file count and the diff fingerprint. Read-only preview for review_start consent.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        baseRef: z.string().optional(),
-        escalateItem: z
-          .number()
-          .int()
-          .min(1)
-          .max(6)
-          .optional()
-          .describe(
-            'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, exactly as review_start would assess it.',
-          ),
-        escalateReason: z
-          .string()
-          .max(500)
-          .optional()
-          .describe(
-            'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem.',
-          ),
-      }),
+      inputSchema: reviewAssessInputSchema,
       outputSchema: reviewAssessOutputSchema,
     },
     async ({ projectPath, baseRef, escalateItem, escalateReason }) => {
@@ -845,10 +1096,7 @@ export function createServer(
     {
       description: 'Ask whether the current diff is already approved: captures the working-tree diff against baseRef (default HEAD) and reports whether an acknowledged, approved review covers the same diff hash and frozen manifest. Read-only: returns { covered, reviewId?, receiptId?, lineageId?, diffSha256 }. Exact-diff coverage: any edit requires a new review.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        baseRef: z.string().optional(),
-      }),
+      inputSchema: reviewCoverageInputSchema,
       outputSchema: reviewCoverageOutputSchema,
     },
     async ({ projectPath, baseRef }) => {
@@ -865,9 +1113,7 @@ export function createServer(
     {
       description: 'Report the user-owned receipt-driven review mode for a project: the effective on/off, which scope decided it (default/global/clone), and each scope value (on/off/unset). Any off wins and failures fail closed. Read-only status only: writes (enable/disable) are CLI-only via `gentle-mcp review-mode enable|disable --scope global|clone`; this tool never changes the mode.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-      }),
+      inputSchema: reviewModeInputSchema,
       outputSchema: reviewModeOutputSchema,
     },
     async ({ projectPath }) => {
@@ -884,11 +1130,7 @@ export function createServer(
     {
       description: 'Derive the sole next review transition and current revision (STATUS negotiation, ADR 0025): execute names the complete next operation bound to the revision, collect names the lens inputs still missing, and stop names why no command is derived. Without reviewId it derives the fresh-candidate transition (start, empty-scope stop, or mode-off stop). Read-only: every mutation must pass the returned revision as expectedRevision.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string().optional(),
-        baseRef: z.string().optional(),
-      }),
+      inputSchema: reviewStatusInputSchema,
       outputSchema: reviewStatusOutputSchema,
     },
     async ({ projectPath, reviewId, baseRef }) => {
@@ -905,17 +1147,7 @@ export function createServer(
     {
       description: 'Capture one review finding for a lens (risk, readability, reliability, resilience), in a separate pass per lens. Only valid while the review is capturing; findings are append-only. Admission binds the finding to the review frozen subject, so the server recomputes its artifact digest and a mismatched supplied digest is refused storing nothing.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        lens: reviewLensSchema,
-        severity: findingSeveritySchema,
-        path: z.string().optional(),
-        line: z.number().int().optional(),
-        message: z.string(),
-        attestedBy: z.string().max(200).optional().describe('Identity of the isolated lens session that produced this finding'),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewCaptureInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, lens, severity, path, line, message, attestedBy, expectedRevision }) => {
@@ -942,12 +1174,7 @@ export function createServer(
     {
       description: 'Execute one planned review lens over the frozen candidate and admit the result: the configured executor receives the lens instruction, the frozen manifest and the patch, and every finding it returns is validated before anything is stored. The candidate hash is re-checked before and after the execution, so a moved candidate is refused as candidate_moved and a malformed result as malformed_result — either way nothing is stored. Only valid while the review is capturing and only for a lens in its frozen plan (lens_not_planned otherwise); with no executor configured it reports executor_unavailable.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        lens: reviewLensSchema,
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewExecuteInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, lens, expectedRevision }) => {
@@ -968,11 +1195,7 @@ export function createServer(
     {
       description: 'Execute the whole frozen lens plan over the frozen candidate in one call: every planned lens launches concurrently on the configured executor, then results are admitted serially in canonical plan order (completion order is not authority), each through the same validation, candidate-hash re-check and locked admission as review_execute. Returns one outcome per planned lens in plan order — { lens, ok: true, findings } or { lens, ok: false, error } — so partial success is possible: stored findings exist exactly for the ok lenses, and sealing still requires every planned lens captured. A moved candidate refuses the whole call as candidate_moved before any lens executes, and with no executor configured it reports executor_unavailable. Only valid while the review is capturing.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewExecutePlanInputSchema,
       outputSchema: reviewExecutePlanOutputSchema,
     },
     async ({ projectPath, reviewId, expectedRevision }) => {
@@ -990,12 +1213,7 @@ export function createServer(
     {
       description: 'Compose one relayed lens execution for the host agent: run the returned prompt with a host subagent, then submit its JSON result with review_relay_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for a lens in its frozen plan; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        lens: reviewLensSchema,
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewRelayRequestInputSchema,
       outputSchema: reviewRelayRequestOutputSchema,
     },
     async ({ projectPath, reviewId, lens, expectedRevision }) => {
@@ -1014,11 +1232,7 @@ export function createServer(
     {
       description: 'Compose one relayed lens prompt per planned lens for the host agent in a single call: run each returned prompt with a host subagent (parallelizable host-side), then submit each result separately with review_relay_submit. Each entry is { lens, ok: true, prompt } or { lens, ok: false, error } — one lens over budget never blocks the remaining lenses. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing; a moved candidate refuses the whole call as candidate_moved.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewRelayPlanRequestInputSchema,
       outputSchema: reviewRelayPlanRequestOutputSchema,
     },
     async ({ projectPath, reviewId, expectedRevision }) => {
@@ -1037,22 +1251,7 @@ export function createServer(
     {
       description: 'Submit one relayed lens result the host agent produced from a review_relay_request prompt and admit it like review_execute: the whole result is validated first, the candidate hash is re-checked, and admission runs inside the lock with the submitted attestedBy. A malformed result is refused as malformed_result and a moved candidate as candidate_moved — either way nothing is stored. Only valid while the review is capturing and only for a lens in its frozen plan.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        lens: reviewLensSchema,
-        expectedRevision: expectedRevisionField,
-        attestedBy: z.string(),
-        findings: z.array(
-          z.object({
-            lens: reviewLensSchema,
-            severity: findingSeveritySchema,
-            path: z.string().optional(),
-            line: z.number().int().optional(),
-            message: z.string(),
-          }),
-        ),
-      }),
+      inputSchema: reviewRelaySubmitInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, lens, expectedRevision, attestedBy, findings }) => {
@@ -1078,12 +1277,7 @@ export function createServer(
     {
       description: 'Compose the refutation prompt for one blocker finding for a host subagent, run the returned prompt with a host subagent (the refuter identity must differ from the capturer), then submit its result with review_relay_refute_submit. This call stores nothing, bumps no revision and records no evidence. Only valid while the review is capturing and only for an unrefuted blocker; a moved candidate is refused as candidate_moved and an over-budget prompt as context_budget_exceeded. The frozen candidate is materialized into a hash-verified probe tree; the prompt names its absolute path. If the subagent upholds the blocker, simply do not submit.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        findingIndex: z.number().int().min(0),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewRelayRefuteRequestInputSchema,
       outputSchema: reviewRelayRefuteRequestOutputSchema,
     },
     async ({ projectPath, reviewId, findingIndex, expectedRevision }) => {
@@ -1105,23 +1299,7 @@ export function createServer(
     {
       description: 'Submit one relayed refutation the host agent produced from a review_relay_refute_request prompt and admit it like review_refute: the candidate hash is re-checked, and admission runs inside the lock through the domain refutation rules (blocker-only, once, refuter differs from the capturer, frozen citation when claimed). A moved candidate is refused as candidate_moved — either way a refusal stores nothing. Only valid while the review is capturing. An optional reproduction claim (argv, exitCode, stdout) is replayed server-side in a fresh probe tree and admitted only on exit+stdout match; argv runs without a shell.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        findingIndex: z.number().int().min(0),
-        by: z.string(),
-        reason: z.string(),
-        path: z.string().optional(),
-        line: z.number().int().min(1).optional(),
-        reproduction: z
-          .object({
-            argv: z.array(z.string()).min(1),
-            exitCode: z.number().int(),
-            stdout: z.string(),
-          })
-          .optional(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewRelayRefuteSubmitInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, findingIndex, by, reason, path, line, reproduction, expectedRevision }) => {
@@ -1150,16 +1328,7 @@ export function createServer(
     {
       description: 'Refute one blocker finding while the review is capturing, with a frozen-snapshot citation (path/line) when claimed. Refuted blockers are excluded from the verdict. Only blocker findings can be refuted, at most once. The refuter must differ from the identity that captured the finding, because self-refutation is refused at admission.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        findingIndex: z.number().int().min(0),
-        by: z.string(),
-        reason: z.string(),
-        path: z.string().optional(),
-        line: z.number().int().min(1).optional(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewRefuteInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, findingIndex, by, reason, path, line, expectedRevision }) => {
@@ -1185,11 +1354,7 @@ export function createServer(
     {
       description: 'Seal a review: requires one finding per lens in the frozen plan (none for passive, one focus lens for medium defaulting to reliability, all four for high, or the agent-selected subset) and re-checks the diff fingerprint. Fails naming the missing lenses when incomplete, or as stale when the diff changed since capture. Any unrefuted blocker makes the verdict changes_requested, otherwise approved.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewSealInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, expectedRevision }) => {
@@ -1206,11 +1371,7 @@ export function createServer(
     {
       description: 'Start the single bounded correction round on a sealed changes_requested review. There is one correction round only: a second round is rejected. Only blocker-cited frozen paths may change during the correction; other files must stay untouched.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewCorrectionStartInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, expectedRevision }) => {
@@ -1227,13 +1388,7 @@ export function createServer(
     {
       description: 'Mark one blocker finding as addressed during the correction round, attesting who fixed it (by). Only blocker findings can be addressed, each at most once. Only blocker-cited frozen paths may change during the correction.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        findingIndex: z.number().int().min(0),
-        by: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewFindingAddressedInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, findingIndex, by, expectedRevision }) => {
@@ -1252,11 +1407,7 @@ export function createServer(
     {
       description: 'Validate the correction against the frozen manifest: every blocker must be addressed, only blocker-cited frozen paths may change, and every blocker-cited file must have changed. On success the review is re-verdicted (approved when all blockers are addressed) over the recaptured manifest. One correction round only.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewCorrectionValidateInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, expectedRevision }) => {
@@ -1273,12 +1424,7 @@ export function createServer(
     {
       description: 'Acknowledge a sealed approved review (optional ackBy), burning its authority terminally: only an approved verdict can be acknowledged, and acknowledgement appends the final acknowledged evidence event. A changes_requested review cannot be acknowledged. This records the review outcome only; it does not fix code and does not transition any linked task.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        by: z.string().optional(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewAckInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, by, expectedRevision }) => {
@@ -1295,13 +1441,7 @@ export function createServer(
     {
       description: 'Abandon a stuck review (capturing, verdict_ready or correcting) with a required reason and optional by, releasing it terminally: the captured findings stay as history, but the review can no longer be sealed, corrected or acknowledged, and it never covers a diff. An acknowledged approved review can never be abandoned — its receipt is never touched.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        reason: z.string().min(1),
-        by: z.string().optional(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewAbandonInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, reason, by, expectedRevision }) => {
@@ -1318,13 +1458,7 @@ export function createServer(
     {
       description: 'Invalidate a pristine review with a required reason and optional by: pristine means still capturing, no findings captured and only the started evidence event, so nothing admitted is destroyed. Once a finding was captured the review is no longer pristine — use review_abandon instead. An acknowledged approved review can never be invalidated — its receipt is never touched.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-        reason: z.string().min(1),
-        by: z.string().optional(),
-        expectedRevision: expectedRevisionField,
-      }),
+      inputSchema: reviewInvalidateInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId, reason, by, expectedRevision }) => {
@@ -1341,10 +1475,7 @@ export function createServer(
     {
       description: 'Fetch one review in full, including its findings. Read-only.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        reviewId: z.string(),
-      }),
+      inputSchema: reviewGetInputSchema,
       outputSchema: reviewOutputSchema,
     },
     async ({ projectPath, reviewId }) => {
@@ -1361,11 +1492,7 @@ export function createServer(
     {
       description: 'List review summaries, optionally filtered by status and/or taskId. Read-only.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        status: reviewStatusSchema.optional(),
-        taskId: z.string().optional(),
-      }),
+      inputSchema: reviewListInputSchema,
       outputSchema: reviewListOutputSchema,
     },
     async ({ projectPath, status, taskId }) => {
@@ -1405,7 +1532,7 @@ export function createServer(
     {
       description: 'Fetch one served skill catalog entry by name, including its file resources. Read-only.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({ projectPath: projectPathField, name: z.string() }),
+      inputSchema: skillsGetInputSchema,
       outputSchema: skillGetOutputSchema,
     },
     async ({ projectPath, name }) => {
@@ -1422,11 +1549,7 @@ export function createServer(
     {
       description: 'Report compact project context: initialization, open tasks, host setups, and served skills, plus a deterministic text rendering bounded by budgetChars (default 6000, hard cap 20000). Read-only; creates nothing.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
-      inputSchema: z.object({
-        projectPath: projectPathField,
-        maxTasks: z.number().int().min(0).optional().describe('Max open tasks to include (default 10)'),
-        budgetChars: z.number().int().min(0).optional().describe('Max characters of rendered text (default 6000, hard cap 20000)'),
-      }),
+      inputSchema: contextGetInputSchema,
       outputSchema: contextOutputSchema,
     },
     async ({ projectPath, maxTasks, budgetChars }) => {

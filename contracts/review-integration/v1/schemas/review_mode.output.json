@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "additionalProperties": false,
+          "properties": {
+            "clone": {
+              "enum": [
+                "on",
+                "off",
+                "unset"
+              ],
+              "type": "string"
+            },
+            "effective": {
+              "enum": [
+                "on",
+                "off"
+              ],
+              "type": "string"
+            },
+            "global": {
+              "enum": [
+                "on",
+                "off",
+                "unset"
+              ],
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "default",
+                "global",
+                "clone"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "effective",
+            "source",
+            "global",
+            "clone"
+          ],
+          "type": "object"
+        },
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "mode"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}

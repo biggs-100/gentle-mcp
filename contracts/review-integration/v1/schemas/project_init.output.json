@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "createdAt": {
+      "type": "string"
+    },
+    "initialized": {
+      "const": true,
+      "type": "boolean"
+    },
+    "name": {
+      "type": "string"
+    },
+    "projectPath": {
+      "type": "string"
+    },
+    "setups": {
+      "additionalProperties": false,
+      "properties": {
+        "claude": {
+          "additionalProperties": false,
+          "properties": {
+            "configPath": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "registeredAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "configPath",
+            "entrypoint",
+            "registeredAt"
+          ],
+          "type": "object"
+        },
+        "opencode": {
+          "additionalProperties": false,
+          "properties": {
+            "configPath": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "registeredAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "configPath",
+            "entrypoint",
+            "registeredAt"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "initialized",
+    "projectPath",
+    "name",
+    "createdAt",
+    "setups"
+  ],
+  "type": "object"
+}

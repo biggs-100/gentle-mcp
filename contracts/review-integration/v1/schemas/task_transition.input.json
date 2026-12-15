@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "taskId": {
+      "type": "string"
+    },
+    "to": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "blocked",
+        "done",
+        "cancelled"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "taskId",
+    "to"
+  ],
+  "type": "object"
+}

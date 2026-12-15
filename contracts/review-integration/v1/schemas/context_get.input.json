@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "budgetChars": {
+      "description": "Max characters of rendered text (default 6000, hard cap 20000)",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "maxTasks": {
+      "description": "Max open tasks to include (default 10)",
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    }
+  },
+  "type": "object"
+}

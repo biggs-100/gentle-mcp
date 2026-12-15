@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "baseRef": {
+      "type": "string"
+    },
+    "escalateItem": {
+      "description": "Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, exactly as review_start would assess it.",
+      "maximum": 6,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "escalateReason": {
+      "description": "Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem.",
+      "maxLength": 500,
+      "type": "string"
+    },
+    "projectPath": {
+      "description": "Project root; defaults to the server process working directory",
+      "type": "string"
+    }
+  },
+  "type": "object"
+}

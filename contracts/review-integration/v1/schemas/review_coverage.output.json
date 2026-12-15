@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "additionalProperties": false,
+          "properties": {
+            "covered": {
+              "type": "boolean"
+            },
+            "diffSha256": {
+              "type": "string"
+            },
+            "disabled": {
+              "const": true,
+              "type": "boolean"
+            },
+            "lineageId": {
+              "type": "string"
+            },
+            "receiptId": {
+              "type": "string"
+            },
+            "reviewId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "covered",
+            "diffSha256"
+          ],
+          "type": "object"
+        },
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "coverage"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}

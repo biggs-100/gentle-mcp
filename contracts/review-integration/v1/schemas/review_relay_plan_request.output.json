@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "const": true,
+          "type": "boolean"
+        },
+        "request": {
+          "additionalProperties": false,
+          "properties": {
+            "expectedRevision": {
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
+              "type": "integer"
+            },
+            "lenses": {
+              "items": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "lens": {
+                        "enum": [
+                          "risk",
+                          "readability",
+                          "reliability",
+                          "resilience"
+                        ],
+                        "type": "string"
+                      },
+                      "ok": {
+                        "const": true,
+                        "type": "boolean"
+                      },
+                      "prompt": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "lens",
+                      "ok",
+                      "prompt"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "error": {
+                        "type": "string"
+                      },
+                      "lens": {
+                        "enum": [
+                          "risk",
+                          "readability",
+                          "reliability",
+                          "resilience"
+                        ],
+                        "type": "string"
+                      },
+                      "ok": {
+                        "const": false,
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "lens",
+                      "ok",
+                      "error"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "reviewId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reviewId",
+            "expectedRevision",
+            "lenses"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "ok",
+        "request"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  ]
+}
