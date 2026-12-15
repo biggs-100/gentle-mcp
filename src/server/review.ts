@@ -21,6 +21,7 @@ import {
   assessRisk,
   correctionBudgetFor,
   CORRECTION_BUDGET_POLICY,
+  reviewPolicyContent,
   escalateAssessment,
   selectAgentReviewLenses,
   selectReviewLenses,
@@ -110,6 +111,7 @@ export interface ReviewSummary {
   correctionBudgetPolicy?: string;
   correctionActualLines?: number;
   recovery?: RecoveryProvenance;
+  policyHash?: string;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -161,6 +163,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
     ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
     ...(review.correctionActualLines !== undefined ? { correctionActualLines: review.correctionActualLines } : {}),
+    ...(review.policyHash !== undefined ? { policyHash: review.policyHash } : {}),
     ...(review.recovery !== undefined
       ? {
           recovery: {
@@ -526,6 +529,9 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           correctionBudget: correctionBudgetFor(originalLinesOf(captured)),
           correctionBudgetPolicy: CORRECTION_BUDGET_POLICY,
           ...(recovery !== undefined ? { recovery } : {}),
+          // Freeze the canonical policy content at start (ADR 0028): the
+          // domain derives and stores its sha256 beside it.
+          policyContent: reviewPolicyContent(),
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));

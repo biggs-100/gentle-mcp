@@ -128,6 +128,10 @@ export interface ReviewEvidenceEvent {
   readonly correctionBudgetPolicy?: string;
   /** Frozen recovery provenance; present only on the started event (ADR 0027). */
   readonly recovery?: RecoveryProvenance;
+  /** Frozen review policy hash; present only on the started event (ADR 0028). */
+  readonly policyHash?: string;
+  /** Frozen review policy content; present only on the started event (ADR 0028). */
+  readonly frozenPolicyContent?: string;
 }
 
 export interface ReviewReceipt {
@@ -162,6 +166,10 @@ export interface Review {
   readonly correctionActualLines?: number;
   /** Declared recovery provenance when this review superseded another (ADR 0027). */
   readonly recovery?: RecoveryProvenance;
+  /** Frozen review policy hash, derived from `frozenPolicyContent` at start (ADR 0028). */
+  readonly policyHash?: string;
+  /** The exact frozen policy text this review was judged under (ADR 0028). */
+  readonly frozenPolicyContent?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -256,6 +264,40 @@ export class CorrectionContextExceededError extends Error {
  * refuses any other policy.
  */
 const CORRECTION_BUDGET_POLICY = 'floor_two';
+
+/**
+ * The frozen review policy (ADR 0028), duplicated from risk.ts
+ * `reviewPolicyContent`/`reviewPolicyHash` (see the note on the lens union
+ * above): the canonical rules JSON and its sha256, frozen into every new
+ * review at start so a receipt proves the rules it was judged under even
+ * after the defaults later change. A domain test pins this copy to the
+ * risk.ts derivation. `correctionContextLines` reads the local
+ * `MAX_CORRECTION_CONTEXT_LINES` constant, which a risk.ts test pins that
+ * copy's literal to.
+ */
+const FROZEN_POLICY_CONTENT_MAX_CHARS = 65_536;
+const POLICY_HASH_RE = /^[0-9a-f]{64}$/;
+
+function defaultReviewPolicyContent(): string {
+  return JSON.stringify({
+    version: 1,
+    tiers: ['passive', 'medium', 'high'],
+    lensPlans: {
+      passive: requiredLensesForTier('passive'),
+      medium: requiredLensesForTier('medium'),
+      high: requiredLensesForTier('high'),
+    },
+    focusDefault: 'reliability',
+    agentEscalationItems: [1, 2, 3, 4, 5, 6],
+    correctionBudgetPolicy: CORRECTION_BUDGET_POLICY,
+    maxCorrectionChangedLines: 200,
+    correctionContextLines: MAX_CORRECTION_CONTEXT_LINES,
+  });
+}
+
+function policyContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
 
 function correctionBudgetFor(originalChangedLines: number): number {
   const legacy = Math.min(200, Math.ceil(originalChangedLines / 2));
@@ -590,6 +632,10 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.correctionBudgetPolicy !== undefined) payload.correctionBudgetPolicy = event.correctionBudgetPolicy;
   // Recovery is committed last, present-only, in fixed key order (ADR 0027).
   if (event.recovery !== undefined) payload.recovery = cloneRecovery(event.recovery);
+  // The frozen policy binding is committed after recovery, present-only
+  // (ADR 0028), so historical event hashes are unchanged when it is absent.
+  if (event.policyHash !== undefined) payload.policyHash = event.policyHash;
+  if (event.frozenPolicyContent !== undefined) payload.frozenPolicyContent = event.frozenPolicyContent;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -636,6 +682,8 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.correctionBudget !== undefined ? { correctionBudget: draft.correctionBudget } : {}),
     ...(draft.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: draft.correctionBudgetPolicy } : {}),
     ...(draft.recovery !== undefined ? { recovery: cloneRecovery(draft.recovery) } : {}),
+    ...(draft.policyHash !== undefined ? { policyHash: draft.policyHash } : {}),
+    ...(draft.frozenPolicyContent !== undefined ? { frozenPolicyContent: draft.frozenPolicyContent } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -676,7 +724,9 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.originalChangedLines === undefined &&
       review.correctionBudget === undefined &&
       review.correctionBudgetPolicy === undefined &&
-      review.recovery === undefined
+      review.recovery === undefined &&
+      review.policyHash === undefined &&
+      review.frozenPolicyContent === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -777,6 +827,35 @@ export function verifyReviewEvidence(review: Review): boolean {
     } catch {
       return false;
     }
+  }
+  // The frozen policy binding (ADR 0028) agrees with the started event in
+  // both directions, lives only there, and re-derives: when the frozen
+  // content is present its sha256 must equal the policy hash, and content
+  // without a hash fails verification. A hash-only historical review
+  // verifies on agreement alone (mirroring gentle-ai readable historical
+  // authority); only targeted validation fails closed without the content.
+  if (
+    evidence
+      .slice(1)
+      .some((event) => event.policyHash !== undefined || event.frozenPolicyContent !== undefined)
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.policyHash !== undefined || review.policyHash !== undefined) &&
+    startedEvent.policyHash !== review.policyHash
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.frozenPolicyContent !== undefined || review.frozenPolicyContent !== undefined) &&
+    startedEvent.frozenPolicyContent !== review.frozenPolicyContent
+  ) {
+    return false;
+  }
+  if (review.frozenPolicyContent !== undefined) {
+    if (review.policyHash === undefined) return false;
+    if (policyContentHash(review.frozenPolicyContent) !== review.policyHash) return false;
   }
 
   let cursor = 1;
@@ -1025,6 +1104,8 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
       ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
       ...(review.recovery !== undefined ? { recovery: cloneRecovery(review.recovery) } : {}),
+      ...(review.policyHash !== undefined ? { policyHash: review.policyHash } : {}),
+      ...(review.frozenPolicyContent !== undefined ? { frozenPolicyContent: review.frozenPolicyContent } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -1086,7 +1167,10 @@ function evidenceForTransition(review: Review): ReviewEvidenceEvent[] {
   // closed instead of reconstructing a chain that only agrees with itself.
   if (
     (!Array.isArray(evidence) || evidence.length === 0) &&
-    (review.status === 'correcting' || review.risk !== undefined)
+    (review.status === 'correcting' ||
+      review.risk !== undefined ||
+      review.policyHash !== undefined ||
+      review.frozenPolicyContent !== undefined)
   ) {
     throw new Error('review evidence chain is broken');
   }
@@ -1350,6 +1434,8 @@ export function createReview(input: {
   correctionBudget?: number;
   correctionBudgetPolicy?: string;
   recovery?: RecoveryProvenance;
+  policyContent?: string;
+  policyHash?: string;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -1456,6 +1542,34 @@ export function createReview(input: {
       (reason) => new Error(`invalid review: ${reason}`),
     );
   }
+  // Frozen policy binding (ADR 0028), mirroring gentle-ai START
+  // (`compact.go:779-804`): when policy content is present its sha256 must
+  // equal the supplied hash and both are frozen; a hash alone is stored as
+  // the historical shape; with neither, every NEW review defaults to the
+  // canonical policy content derived above so it is always bound.
+  let frozenPolicyContent: string | undefined;
+  let policyHash: string | undefined;
+  if (input.policyContent !== undefined) {
+    if (typeof input.policyContent !== 'string' || input.policyContent.length > FROZEN_POLICY_CONTENT_MAX_CHARS) {
+      throw new Error(
+        `invalid review: frozenPolicyContent must be a string of at most ${FROZEN_POLICY_CONTENT_MAX_CHARS} characters`,
+      );
+    }
+    const derived = policyContentHash(input.policyContent);
+    if (input.policyHash !== undefined && input.policyHash !== derived) {
+      throw new Error(`frozen policy content does not match policy hash ${input.policyHash}`);
+    }
+    frozenPolicyContent = input.policyContent;
+    policyHash = derived;
+  } else if (input.policyHash !== undefined) {
+    if (typeof input.policyHash !== 'string' || !POLICY_HASH_RE.test(input.policyHash)) {
+      throw new Error('invalid review: policyHash must be a 64-character lowercase hex digest');
+    }
+    policyHash = input.policyHash;
+  } else {
+    frozenPolicyContent = defaultReviewPolicyContent();
+    policyHash = policyContentHash(frozenPolicyContent);
+  }
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -1482,6 +1596,8 @@ export function createReview(input: {
         ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
         ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
         ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
+        ...(policyHash !== undefined ? { policyHash } : {}),
+        ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
       }),
     ],
     status: 'capturing',
@@ -1493,6 +1609,8 @@ export function createReview(input: {
     ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
     ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
     ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
+    ...(policyHash !== undefined ? { policyHash } : {}),
+    ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -1891,6 +2009,16 @@ export function validateCorrection(
   now: string,
   correctionLinesByPath?: Readonly<Record<string, number>>,
 ): Review {
+  // Targeted validation needs the semantic policy context (ADR 0028),
+  // mirroring gentle-ai's `FrozenPolicyForTargetedValidation`
+  // (`compact.go:2127`): a hash-only historical review fails closed here,
+  // before any other check, while a legacy review with neither field
+  // proceeds exactly as before.
+  if (review.policyHash !== undefined && review.frozenPolicyContent === undefined) {
+    throw new Error(
+      `review has policy hash "${review.policyHash}" but no frozen policy content; start a new review before targeted validation`,
+    );
+  }
   if (review.status !== 'correcting') {
     throw new Error(`cannot validate correction on a ${review.status} review`);
   }
@@ -2300,6 +2428,30 @@ function validateEvidenceEvents(
       if (entry.kind !== 'started') throw fail(`${at}.recovery is only valid on the started event`);
       recovery = normalizeRecoveryProvenance(entry.recovery, null, null, (reason) => fail(`${at}.${reason}`));
     }
+    // The frozen policy binding (ADR 0028) lives only on the started event;
+    // content without its hash is a shape error, and a hash alone is the
+    // readable historical shape.
+    if (
+      entry.policyHash !== undefined &&
+      (typeof entry.policyHash !== 'string' || !POLICY_HASH_RE.test(entry.policyHash))
+    ) {
+      throw fail(`${at}.policyHash must be a 64-character lowercase hex digest`);
+    }
+    if (
+      entry.frozenPolicyContent !== undefined &&
+      (typeof entry.frozenPolicyContent !== 'string' || entry.frozenPolicyContent.length > FROZEN_POLICY_CONTENT_MAX_CHARS)
+    ) {
+      throw fail(`${at}.frozenPolicyContent must be a string of at most ${FROZEN_POLICY_CONTENT_MAX_CHARS} characters`);
+    }
+    if (entry.frozenPolicyContent !== undefined && entry.policyHash === undefined) {
+      throw fail(`${at}.frozenPolicyContent requires policyHash`);
+    }
+    if (
+      (entry.policyHash !== undefined || entry.frozenPolicyContent !== undefined) &&
+      entry.kind !== 'started'
+    ) {
+      throw fail(`${at}.policyHash and frozenPolicyContent are only valid on the started event`);
+    }
     return {
       seq: entry.seq,
       kind: entry.kind as ReviewEvidenceKind,
@@ -2342,6 +2494,10 @@ function validateEvidenceEvents(
       ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
       ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
       ...(recovery !== undefined ? { recovery } : {}),
+      ...(entry.policyHash !== undefined ? { policyHash: entry.policyHash as string } : {}),
+      ...(entry.frozenPolicyContent !== undefined
+        ? { frozenPolicyContent: entry.frozenPolicyContent as string }
+        : {}),
       hash: entry.hash,
     };
   });
@@ -2564,6 +2720,26 @@ export function validateReviewShape(value: unknown): Review {
   } else if (evidence[0]?.recovery !== undefined) {
     throw fail('recovery must agree with the started evidence event');
   }
+  // The frozen policy binding (ADR 0028), duplicated in project-state.ts:
+  // a lowercase 64-hex hash and content of at most 65536 characters; content
+  // without its hash is invalid, a hash alone is the historical shape.
+  let policyHash: string | undefined;
+  if (value.policyHash !== undefined) {
+    if (typeof value.policyHash !== 'string' || !POLICY_HASH_RE.test(value.policyHash)) {
+      throw fail('policyHash must be a 64-character lowercase hex digest');
+    }
+    policyHash = value.policyHash;
+  }
+  let frozenPolicyContent: string | undefined;
+  if (value.frozenPolicyContent !== undefined) {
+    if (typeof value.frozenPolicyContent !== 'string' || value.frozenPolicyContent.length > FROZEN_POLICY_CONTENT_MAX_CHARS) {
+      throw fail(`frozenPolicyContent must be a string of at most ${FROZEN_POLICY_CONTENT_MAX_CHARS} characters`);
+    }
+    frozenPolicyContent = value.frozenPolicyContent;
+  }
+  if (frozenPolicyContent !== undefined && policyHash === undefined) {
+    throw fail('frozenPolicyContent requires policyHash');
+  }
   let correctionBaseline: Record<string, string> | undefined;
   if (value.correctionBaseline !== undefined) {
     if (!isRecord(value.correctionBaseline)) throw fail('correctionBaseline must be a record of string to string');
@@ -2686,6 +2862,8 @@ export function validateReviewShape(value: unknown): Review {
     ...(correctionBudget !== undefined ? { correctionBudget } : {}),
     ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
     ...(recovery !== undefined ? { recovery } : {}),
+    ...(policyHash !== undefined ? { policyHash } : {}),
+    ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
     ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
     ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
     createdAt: value.createdAt,

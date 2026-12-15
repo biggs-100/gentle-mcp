@@ -126,6 +126,23 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.originalChangedLines !== undefined) payload.originalChangedLines = event.originalChangedLines;
   if (event.correctionBudget !== undefined) payload.correctionBudget = event.correctionBudget;
   if (event.correctionBudgetPolicy !== undefined) payload.correctionBudgetPolicy = event.correctionBudgetPolicy;
+  if (event.recovery !== undefined) {
+    payload.recovery = {
+      predecessorLineageId: event.recovery.predecessorLineageId,
+      predecessorRevision: event.recovery.predecessorRevision,
+      disposition: event.recovery.disposition,
+      reason: event.recovery.reason,
+      actor: event.recovery.actor,
+      ...(event.recovery.maintainerAuthorization !== undefined
+        ? { maintainerAuthorization: event.recovery.maintainerAuthorization }
+        : {}),
+      consumedCorrectionAttempts: event.recovery.consumedCorrectionAttempts,
+      consumedCorrectionLines: event.recovery.consumedCorrectionLines,
+      ...(event.recovery.evidenceRefs !== undefined ? { evidenceRefs: [...event.recovery.evidenceRefs] } : {}),
+    };
+  }
+  if (event.policyHash !== undefined) payload.policyHash = event.policyHash;
+  if (event.frozenPolicyContent !== undefined) payload.frozenPolicyContent = event.frozenPolicyContent;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -184,6 +201,82 @@ function refutationArtifactDigestOf(
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+/** Deep copy of recovery provenance in fixed key order, mirroring review.ts cloneRecovery. */
+function cloneRecoveryOf(recovery: Review['recovery']): NonNullable<Review['recovery']> {
+  const value = recovery!;
+  return {
+    predecessorLineageId: value.predecessorLineageId,
+    predecessorRevision: value.predecessorRevision,
+    disposition: value.disposition,
+    reason: value.reason,
+    actor: value.actor,
+    ...(value.maintainerAuthorization !== undefined
+      ? { maintainerAuthorization: value.maintainerAuthorization }
+      : {}),
+    consumedCorrectionAttempts: value.consumedCorrectionAttempts,
+    consumedCorrectionLines: value.consumedCorrectionLines,
+    ...(value.evidenceRefs !== undefined ? { evidenceRefs: [...value.evidenceRefs] } : {}),
+  };
+}
+
+/**
+ * Recovery provenance shape, mirroring review.ts validateRecoveryProvenance
+ * (ADR 0027): predecessor differs from the successor, bounded reason/actor,
+ * escalated requires maintainer authorization, evidence refs escalated-only,
+ * attempts 0..1 with lines bounded by the successor budget, zero attempts
+ * spend zero lines, and only scope_changed preserves a consumed attempt.
+ */
+function recoveryIsValid(
+  recovery: NonNullable<Review['recovery']>,
+  ownId: string,
+  successorBudget: number,
+): boolean {
+  if (typeof recovery.predecessorLineageId !== 'string' || recovery.predecessorLineageId.trim().length === 0) {
+    return false;
+  }
+  if (recovery.predecessorLineageId === ownId) return false;
+  if (!Number.isInteger(recovery.predecessorRevision) || recovery.predecessorRevision < 0) return false;
+  if (recovery.disposition !== 'scope_changed' && recovery.disposition !== 'invalidated' && recovery.disposition !== 'escalated') {
+    return false;
+  }
+  const reason = typeof recovery.reason === 'string' ? recovery.reason.trim() : '';
+  if (reason.length === 0 || new TextEncoder().encode(reason).length > 500) return false;
+  const actor = typeof recovery.actor === 'string' ? recovery.actor.trim() : '';
+  if (actor.length === 0 || actor.length > 200) return false;
+  let maintainerAuthorization: string | undefined;
+  if (recovery.maintainerAuthorization !== undefined) {
+    const trimmed = typeof recovery.maintainerAuthorization === 'string' ? recovery.maintainerAuthorization.trim() : '';
+    if (
+      recovery.disposition !== 'escalated' ||
+      trimmed.length === 0 ||
+      new TextEncoder().encode(trimmed).length > 500
+    ) {
+      return false;
+    }
+    maintainerAuthorization = trimmed;
+  }
+  if (recovery.disposition === 'escalated' && maintainerAuthorization === undefined) return false;
+  if (recovery.evidenceRefs !== undefined) {
+    if (
+      recovery.disposition !== 'escalated' ||
+      !Array.isArray(recovery.evidenceRefs) ||
+      recovery.evidenceRefs.length === 0 ||
+      recovery.evidenceRefs.some((ref) => typeof ref !== 'string' || !/^[0-9a-f]{64}$/.test(ref))
+    ) {
+      return false;
+    }
+  }
+  if (!Number.isInteger(recovery.consumedCorrectionAttempts) || recovery.consumedCorrectionAttempts < 0 || recovery.consumedCorrectionAttempts > 1) {
+    return false;
+  }
+  if (!Number.isInteger(recovery.consumedCorrectionLines) || recovery.consumedCorrectionLines < 0 || recovery.consumedCorrectionLines > successorBudget) {
+    return false;
+  }
+  if (recovery.consumedCorrectionAttempts === 0 && recovery.consumedCorrectionLines !== 0) return false;
+  if (recovery.consumedCorrectionAttempts > 0 && recovery.disposition !== 'scope_changed') return false;
+  return true;
+}
+
 /**
  * Evidence verification, duplicated from review.ts `verifyReviewEvidence`
  * (see the purity note above): hash-chain integrity plus agreement between
@@ -202,7 +295,10 @@ function verifyEvidence(review: Review): boolean {
       review.agentEscalation === undefined &&
       review.originalChangedLines === undefined &&
       review.correctionBudget === undefined &&
-      review.correctionBudgetPolicy === undefined
+      review.correctionBudgetPolicy === undefined &&
+      review.recovery === undefined &&
+      review.policyHash === undefined &&
+      review.frozenPolicyContent === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -269,6 +365,42 @@ function verifyEvidence(review: Review): boolean {
     if (review.originalChangedLines === undefined) return false;
     if (review.correctionBudgetPolicy !== 'floor_two') return false;
     if (review.correctionBudget !== correctionBudgetOf(review.originalChangedLines)) return false;
+  }
+  // Recovery provenance (ADR 0027) and the frozen policy binding (ADR 0028),
+  // duplicated from review.ts verifyReviewEvidence: both-directions agreement
+  // with the started event, started-only placement, recovery revalidation
+  // against the stored successor, and policy hash re-derivation from content.
+  if (evidence.slice(1).some((event) => event.recovery !== undefined)) return false;
+  if (startedEvent.recovery !== undefined || review.recovery !== undefined) {
+    if (startedEvent.recovery === undefined || review.recovery === undefined) return false;
+    if (JSON.stringify(cloneRecoveryOf(startedEvent.recovery)) !== JSON.stringify(cloneRecoveryOf(review.recovery))) {
+      return false;
+    }
+    if (review.correctionBudget === undefined) return false;
+    if (!recoveryIsValid(review.recovery, review.id, review.correctionBudget)) return false;
+  }
+  if (
+    evidence
+      .slice(1)
+      .some((event) => event.policyHash !== undefined || event.frozenPolicyContent !== undefined)
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.policyHash !== undefined || review.policyHash !== undefined) &&
+    startedEvent.policyHash !== review.policyHash
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.frozenPolicyContent !== undefined || review.frozenPolicyContent !== undefined) &&
+    startedEvent.frozenPolicyContent !== review.frozenPolicyContent
+  ) {
+    return false;
+  }
+  if (review.frozenPolicyContent !== undefined) {
+    if (review.policyHash === undefined) return false;
+    if (createHash('sha256').update(review.frozenPolicyContent).digest('hex') !== review.policyHash) return false;
   }
 
   let cursor = 1;

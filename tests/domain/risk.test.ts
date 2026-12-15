@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, test } from 'node:test';
+
+import { MAX_CORRECTION_CONTEXT_LINES } from '../../src/domain/review.ts';
 
 import {
   AGENT_ESCALATION_REASON_MAX_BYTES,
@@ -10,6 +13,9 @@ import {
   correctionBudgetFor,
   escalateAssessment,
   requiredLensesForTier,
+  reviewPolicyContent,
+  reviewPolicyHash,
+  REVIEW_POLICY_VERSION,
   selectAgentReviewLenses,
   selectReviewLenses,
   validateAgentEscalation,
@@ -351,5 +357,64 @@ describe('correctionBudgetFor (floor_two, ADR 0024)', () => {
     for (const bad of [-1, -100, 1.5, 0.5, NaN, Infinity]) {
       assert.throws(() => correctionBudgetFor(bad), /original changed lines cannot be negative/, `for ${bad}`);
     }
+  });
+});
+
+describe('frozen review policy (ADR 0028)', () => {
+  test('reviewPolicyContent is deterministic across calls', () => {
+    assert.equal(reviewPolicyContent(), reviewPolicyContent());
+  });
+
+  test('reviewPolicyContent is the exact canonical rules JSON in fixed key order', () => {
+    assert.equal(REVIEW_POLICY_VERSION, 1);
+    const expected = JSON.stringify({
+      version: 1,
+      tiers: ['passive', 'medium', 'high'],
+      lensPlans: {
+        passive: [],
+        medium: ['reliability'],
+        high: ['risk', 'readability', 'reliability', 'resilience'],
+      },
+      focusDefault: 'reliability',
+      agentEscalationItems: [1, 2, 3, 4, 5, 6],
+      correctionBudgetPolicy: 'floor_two',
+      maxCorrectionChangedLines: 200,
+      correctionContextLines: 20000,
+    });
+    assert.equal(reviewPolicyContent(), expected);
+    const parsed = JSON.parse(reviewPolicyContent());
+    assert.deepEqual(Object.keys(parsed), [
+      'version',
+      'tiers',
+      'lensPlans',
+      'focusDefault',
+      'agentEscalationItems',
+      'correctionBudgetPolicy',
+      'maxCorrectionChangedLines',
+      'correctionContextLines',
+    ]);
+  });
+
+  test('the frozen lens plans match requiredLensesForTier per tier so the policy cannot drift from the planner', () => {
+    const parsed = JSON.parse(reviewPolicyContent());
+    for (const tier of ['passive', 'medium', 'high'] as RiskTier[]) {
+      assert.deepEqual(parsed.lensPlans[tier], requiredLensesForTier(tier), `${tier} lens plan`);
+    }
+    assert.equal(parsed.correctionBudgetPolicy, CORRECTION_BUDGET_POLICY);
+    assert.equal(parsed.maxCorrectionChangedLines, MAX_CORRECTION_CHANGED_LINES);
+  });
+
+  test('the frozen correction context lines pin the literal duplicated from review.ts MAX_CORRECTION_CONTEXT_LINES', () => {
+    const parsed = JSON.parse(reviewPolicyContent());
+    assert.equal(parsed.correctionContextLines, MAX_CORRECTION_CONTEXT_LINES);
+    assert.ok(reviewPolicyContent().includes(`"correctionContextLines":${String(MAX_CORRECTION_CONTEXT_LINES)}`));
+  });
+
+  test('reviewPolicyHash is the sha256 hex of the canonical content', () => {
+    const content = reviewPolicyContent();
+    const expected = createHash('sha256').update(content).digest('hex');
+    assert.equal(reviewPolicyHash(content), expected);
+    assert.equal(reviewPolicyHash(), expected);
+    assert.match(reviewPolicyHash(), /^[0-9a-f]{64}$/);
   });
 });

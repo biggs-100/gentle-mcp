@@ -163,7 +163,11 @@ the `started` evidence event, and the actual fix size — measured against
 git-blob snapshots of the cited files taken at correction start — must fit
 it or the correction is refused naming `review_abandon`. Separately, a
 correction whose changed blocker-cited files exceed 20_000 lines is refused
-rather than truncated (the validator context budget, ADR 0020). `review_get` returns the full
+rather than truncated (the validator context budget, ADR 0020). Every new
+review also freezes the canonical review policy content and its sha256
+(`policyHash`, ADR 0028) into the review and its `started` evidence event,
+so a receipt proves the rules it was judged under; summaries surface the
+hash only. `review_get` returns the full
 review and `review_list {status?,
 taskId?}` summaries. Every transition also appends to a hash-linked
 evidence chain (`evidence`: `started` → `finding_captured` per finding

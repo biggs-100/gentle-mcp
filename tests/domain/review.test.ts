@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
-import { assessRisk, escalateAssessment, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
+import { assessRisk, escalateAssessment, requiredLensesForTier as requiredLensesForTierFromRisk, reviewPolicyContent, reviewPolicyHash } from '../../src/domain/risk.ts';
 import {
   ArtifactAdmissionError,
   CorrectionBudgetExceededError,
@@ -318,7 +318,7 @@ describe('review aggregate', () => {
 
   test('a legacy review without evidence rebuilds its chain on capture and the rebuilt chain verifies', () => {
     const withFinding = captureFinding(baseReview(), finding('risk'), LATER);
-    const { evidence: _legacyEvidence, ...rawLegacy } = withFinding;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = withFinding;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const after = captureFinding(legacy, finding('readability'), EVEN_LATER);
@@ -336,7 +336,7 @@ describe('review aggregate', () => {
 
   test('a legacy review without evidence rebuilds its chain on seal and the rebuilt chain verifies', () => {
     const complete = reviewWithAllLenses();
-    const { evidence: _legacyEvidence, ...rawLegacy } = complete;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = complete;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const sealed = sealReview(legacy, EVEN_LATER);
@@ -352,7 +352,7 @@ describe('review aggregate', () => {
 
   test('a legacy approved review without evidence rebuilds on ack and the rebuilt chain verifies', () => {
     const sealed = sealReview(reviewWithAllLenses(), LATER);
-    const { evidence: _legacyEvidence, ...rawLegacy } = sealed;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = sealed;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const acked = acknowledgeReview(legacy, { now: EVEN_LATER, by: 'ada' });
@@ -403,7 +403,7 @@ describe('review aggregate', () => {
     // no evidence at all. Rebuilding a sealed event here would contradict the
     // capturing status and persist a chain its own verifier rejects.
     const source = captureFinding(baseReview(), finding('risk'), LATER);
-    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
     const inconsistent = validateReviewShape({ ...rawWithoutEvidence, verdict: 'approved' });
     assert.equal(inconsistent.status, 'capturing');
     assert.equal(inconsistent.verdict, 'approved');
@@ -1271,7 +1271,7 @@ describe('correction round', () => {
     const source = validated();
     assert.equal(source.verdict, 'approved');
     assert.equal(source.findings.some((finding) => finding.addressedBy !== undefined), true);
-    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
     const stripped = validateReviewShape(rawWithoutEvidence);
     assert.deepEqual(stripped.evidence, []);
     assert.equal(verifyReviewEvidence(stripped), true, 'an empty chain alone verifies trivially');
@@ -1283,7 +1283,7 @@ describe('correction round', () => {
 
   test('a legacy verdict_ready review without evidence starts correction, addresses and validates with a rebuilt chain', () => {
     const sealed = blockerSealed();
-    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = sealed;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = sealed;
     const legacy = validateReviewShape(rawWithoutEvidence);
     assert.equal(legacy.status, 'verdict_ready');
     assert.deepEqual(legacy.evidence, []);
@@ -1682,7 +1682,7 @@ describe('finding refutation', () => {
 
   test('a legacy refuted finding rebuilds a finding_refuted event into the chain on the next capture', () => {
     const source = refutedReview();
-    const { evidence: _strippedEvidence, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
     const legacy = validateReviewShape(rawWithoutEvidence);
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
@@ -2455,7 +2455,7 @@ describe('risk plan and consent', () => {
     const { evidence: _strippedEvidence, ...rawWithoutEvidence } = review;
     assert.throws(() => validateReviewShape(rawWithoutEvidence), /risk requires an evidence chain/);
 
-    const { evidence: _legacyEvidence, ...rawLegacy } = baseReview();
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = baseReview();
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
@@ -2473,7 +2473,7 @@ describe('risk plan and consent', () => {
     assert.throws(() => captureFinding(forged, finding('risk'), LATER), /evidence chain is broken/);
     // The stored tier is what makes it impossible: the same review without
     // risk is a legacy review and still rebuilds.
-    const { risk: _storedRisk, ...legacyRaw } = forged;
+    const { risk: _storedRisk, policyHash: _forgedPolicyHash, frozenPolicyContent: _forgedFrozenPolicyContent, ...legacyRaw } = forged;
     const legacy = legacyRaw as Review;
     assert.equal(verifyReviewEvidence(legacy), true);
     assert.equal(verifyReviewEvidence(captureFinding(legacy, finding('risk'), LATER)), true);
@@ -2988,5 +2988,154 @@ describe('review abandon and invalidate recovery', () => {
     const shaped = validateReviewShape(JSON.parse(JSON.stringify(abandoned)));
     assert.equal(shaped.status, 'abandoned');
     assert.equal(shaped.abandonReason, 'stuck');
+  });
+});
+
+describe('frozen review policy (ADR 0028)', () => {
+  const T_CORRECTION = '2026-01-01T03:00:00.000Z';
+  const T_ADDRESSED = '2026-01-01T04:00:00.000Z';
+  const T_VALIDATED = '2026-01-01T05:00:00.000Z';
+  const appFrozen = { path: 'src/app.ts', sha256: 'b'.repeat(64), size: 10, lineCount: 2 };
+  const otherFrozen = { path: 'src/other.ts', sha256: 'd'.repeat(64), size: 5, lineCount: 1 };
+  const appFixed = { path: 'src/app.ts', sha256: 'e'.repeat(64), size: 12, lineCount: 3 };
+
+  function addressedWith(policy: { policyContent?: string; policyHash?: string }): Review {
+    let review = createReview({
+      id: 'r-policy-corr',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      now: NOW,
+      ...policy,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    review = sealReview(review, EVEN_LATER);
+    review = startCorrection(review, T_CORRECTION);
+    return markFindingAddressed(review, 0, { by: 'fixer', now: T_ADDRESSED });
+  }
+
+  // Re-sequences and re-hashes events so a stripped legacy chain stays
+  // internally hash-valid: only the stored/started policy fields are absent.
+  function rechain(events: readonly ReviewEvidenceEvent[]): ReviewEvidenceEvent[] {
+    let prevHash = REVIEW_EVIDENCE_GENESIS;
+    return events.map((event, index) => {
+      const candidate: ReviewEvidenceEvent = { ...event, seq: index, prevHash, hash: REVIEW_EVIDENCE_GENESIS };
+      const hash = hashEvidenceEvent(candidate);
+      prevHash = hash;
+      return { ...candidate, hash };
+    });
+  }
+
+  function stripPolicy(review: Review): Review {
+    const { policyHash: _ph, frozenPolicyContent: _fc, ...rest } = review;
+    return {
+      ...rest,
+      evidence: rechain(
+        review.evidence.map((event) => {
+          const { policyHash: _eh, frozenPolicyContent: _ef, ...eventRest } = event;
+          return eventRest;
+        }),
+      ),
+    };
+  }
+
+  test('createReview defaults freeze the canonical policy content and hash into the review and the started event', () => {
+    const review = baseReview();
+    assert.equal(review.frozenPolicyContent, reviewPolicyContent());
+    assert.equal(review.policyHash, reviewPolicyHash());
+    assert.equal(review.policyHash, createHash('sha256').update(review.frozenPolicyContent!).digest('hex'));
+    const started = review.evidence[0];
+    assert.equal(started.kind, 'started');
+    assert.equal(started.frozenPolicyContent, review.frozenPolicyContent);
+    assert.equal(started.policyHash, review.policyHash);
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.equal(persisted.reviews[0].policyHash, review.policyHash);
+    assert.equal(persisted.reviews[0].frozenPolicyContent, review.frozenPolicyContent);
+    assert.equal(persisted.reviews[0].evidence[0].policyHash, review.policyHash);
+    assert.equal(persisted.reviews[0].evidence[0].frozenPolicyContent, review.frozenPolicyContent);
+  });
+
+  test('an explicit policyContent whose hash disagrees refuses at create naming the hash', () => {
+    const wrong = 'b'.repeat(64);
+    assert.throws(
+      () =>
+        createReview({
+          id: 'r-policy-bad',
+          baseRef: 'HEAD',
+          diffSha256: SHA,
+          filesChanged: [],
+          now: NOW,
+          policyContent: '{"version":1}',
+          policyHash: wrong,
+        }),
+      new RegExp(`frozen policy content does not match policy hash ${wrong}`),
+    );
+  });
+
+  test('an explicit matching policyContent/policyHash pair is stored verbatim', () => {
+    const content = '{"version":99,"custom":true}';
+    const hash = createHash('sha256').update(content).digest('hex');
+    const review = createReview({
+      id: 'r-policy-custom',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: [],
+      now: NOW,
+      policyContent: content,
+      policyHash: hash,
+    });
+    assert.equal(review.frozenPolicyContent, content);
+    assert.equal(review.policyHash, hash);
+    assert.equal(review.evidence[0].frozenPolicyContent, content);
+    assert.equal(verifyReviewEvidence(review), true);
+  });
+
+  test('tampering frozenPolicyContent or policyHash after start breaks evidence verification', () => {
+    const review = baseReview();
+    assert.equal(verifyReviewEvidence({ ...review, frozenPolicyContent: '{"version":2}' }), false);
+    assert.equal(verifyReviewEvidence({ ...review, policyHash: 'f'.repeat(64) }), false);
+    assert.equal(verifyReviewEvidence({ ...review, frozenPolicyContent: undefined }), false);
+    const { policyHash: _hash, ...contentWithoutHash } = review;
+    assert.equal(verifyReviewEvidence(contentWithoutHash), false);
+  });
+
+  test('a hash-only historical review verifies on agreement alone but targeted validation fails closed without the content', () => {
+    const hash = 'a'.repeat(64);
+    const addressed = addressedWith({ policyHash: hash });
+    assert.equal(addressed.policyHash, hash);
+    assert.equal(addressed.frozenPolicyContent, undefined);
+    assert.equal(addressed.evidence[0].policyHash, hash);
+    assert.equal(addressed.evidence[0].frozenPolicyContent, undefined);
+    assert.equal(verifyReviewEvidence(addressed), true);
+    assert.throws(
+      () => validateCorrection(addressed, { diffSha256: 'c'.repeat(64), frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /no frozen policy content/,
+    );
+  });
+
+  test('a legacy review without any policy fields validates correction normally', () => {
+    const addressed = stripPolicy(addressedWith({}));
+    assert.equal(addressed.policyHash, undefined);
+    assert.equal(addressed.frozenPolicyContent, undefined);
+    assert.equal(addressed.evidence[0].policyHash, undefined);
+    assert.equal(addressed.evidence[0].frozenPolicyContent, undefined);
+    assert.equal(verifyReviewEvidence(addressed), true);
+    const validated = validateCorrection(addressed, { diffSha256: 'c'.repeat(64), frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED);
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.equal(verifyReviewEvidence(validated), true);
   });
 });

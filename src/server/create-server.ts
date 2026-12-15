@@ -222,6 +222,8 @@ const reviewEvidenceEventSchema = z.object({
   correctionBudget: z.number().int().optional(),
   correctionBudgetPolicy: z.string().optional(),
   recovery: recoverySchema.optional(),
+  policyHash: z.string().optional(),
+  frozenPolicyContent: z.string().optional(),
 });
 const artifactSubjectSchema = z.object({
   lens: reviewLensSchema,
@@ -256,6 +258,8 @@ const reviewSchema = z.object({
   correctionBudgetPolicy: z.string().optional(),
   correctionActualLines: z.number().int().optional(),
   recovery: recoverySchema.optional(),
+  policyHash: z.string().optional(),
+  frozenPolicyContent: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -310,6 +314,7 @@ const reviewSummarySchema = z.object({
   correctionBudgetPolicy: z.string().optional(),
   correctionActualLines: z.number().int().optional(),
   recovery: recoverySchema.optional(),
+  policyHash: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),

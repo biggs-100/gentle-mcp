@@ -8,6 +8,7 @@
  * the assessment types and aliases `ReviewLens = RiskLens`, never the other
  * way around, so there is no domain cycle.
  */
+import { createHash } from 'node:crypto';
 export type RiskTier = 'passive' | 'medium' | 'high';
 
 export const RISK_LENSES = ['risk', 'readability', 'reliability', 'resilience'] as const;
@@ -47,6 +48,53 @@ export const LENS_SELECTION_REASON_MAX = 500;
  */
 export const MAX_CORRECTION_CHANGED_LINES = 200;
 export const CORRECTION_BUDGET_POLICY = 'floor_two' as const;
+
+/**
+ * The frozen review policy (ADR 0028), mirroring gentle-ai's policy binding
+ * in `internal/reviewtransaction/compact.go`: START derives the policy hash
+ * from the exact policy text it read and freezes content + hash together, so
+ * a receipt proves the rules it was judged under even after the defaults
+ * later change. There is no policy FILE in this product; the frozen content
+ * is the canonical rules JSON derived here from this module's own constants,
+ * so it cannot drift from the planner it describes. `review.ts` duplicates
+ * the derivation (type-stripped tests cannot runtime-import `./risk.js`
+ * from `review.ts`) and a domain test pins the two copies together.
+ */
+export const REVIEW_POLICY_VERSION = 1;
+
+/** The `correctionContextLines` bound in the frozen policy; pinned equal to review.ts `MAX_CORRECTION_CONTEXT_LINES` by test. */
+const REVIEW_POLICY_CORRECTION_CONTEXT_LINES = 20_000;
+
+/**
+ * The canonical frozen policy content: JSON.stringify of exactly the rules
+ * object, in fixed key order. Built from this module's own constants
+ * (`requiredLensesForTier`, `MAX_CORRECTION_CHANGED_LINES`,
+ * `CORRECTION_BUDGET_POLICY`) so the frozen text cannot drift from them.
+ */
+export function reviewPolicyContent(): string {
+  return JSON.stringify({
+    version: REVIEW_POLICY_VERSION,
+    tiers: ['passive', 'medium', 'high'],
+    lensPlans: {
+      passive: requiredLensesForTier('passive'),
+      medium: requiredLensesForTier('medium'),
+      high: requiredLensesForTier('high'),
+    },
+    focusDefault: 'reliability',
+    agentEscalationItems: [1, 2, 3, 4, 5, 6],
+    correctionBudgetPolicy: CORRECTION_BUDGET_POLICY,
+    maxCorrectionChangedLines: MAX_CORRECTION_CHANGED_LINES,
+    correctionContextLines: REVIEW_POLICY_CORRECTION_CONTEXT_LINES,
+  });
+}
+
+/**
+ * The sha256 hex of a frozen policy content (by default the canonical one),
+ * mirroring gentle-ai's `compactPolicyContentHash`.
+ */
+export function reviewPolicyHash(content: string = reviewPolicyContent()): string {
+  return createHash('sha256').update(content).digest('hex');
+}
 
 /** The floor_two correction budget for a candidate of `originalChangedLines` changed lines. */
 export function correctionBudgetFor(originalChangedLines: number): number {

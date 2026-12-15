@@ -280,6 +280,15 @@ function expectedLensesForTier(tier: string): string[] {
  */
 const CORRECTION_BUDGET_POLICY = 'floor_two';
 
+/**
+ * The frozen policy binding shape (ADR 0028), duplicated from review.ts
+ * exactly like the other review rules here: a lowercase 64-hex policy hash
+ * and frozen content of at most 65536 characters. Content without its hash
+ * is invalid; a hash alone is the readable historical shape.
+ */
+const POLICY_HASH_RE = /^[0-9a-f]{64}$/;
+const FROZEN_POLICY_CONTENT_MAX_CHARS = 65_536;
+
 function expectedCorrectionBudget(originalChangedLines: number): number {
   const legacy = Math.min(200, Math.ceil(originalChangedLines / 2));
   return originalChangedLines > 0 && legacy < 2 ? 2 : legacy;
@@ -888,6 +897,27 @@ function parseReviews(value: unknown): Review[] {
         if (item.kind !== 'started') throw invalid(`${itemAt}.recovery is only valid on the started event`);
         eventRecovery = parseRecovery(item.recovery, `${itemAt}.recovery`, entry.id as string, correctionBudget);
       }
+      if (
+        item.policyHash !== undefined &&
+        (typeof item.policyHash !== 'string' || !POLICY_HASH_RE.test(item.policyHash))
+      ) {
+        throw invalid(`${itemAt}.policyHash must be a 64-character lowercase hex digest`);
+      }
+      if (
+        item.frozenPolicyContent !== undefined &&
+        (typeof item.frozenPolicyContent !== 'string' || item.frozenPolicyContent.length > FROZEN_POLICY_CONTENT_MAX_CHARS)
+      ) {
+        throw invalid(`${itemAt}.frozenPolicyContent must be a string of at most ${FROZEN_POLICY_CONTENT_MAX_CHARS} characters`);
+      }
+      if (item.frozenPolicyContent !== undefined && item.policyHash === undefined) {
+        throw invalid(`${itemAt}.frozenPolicyContent requires policyHash`);
+      }
+      if (
+        (item.policyHash !== undefined || item.frozenPolicyContent !== undefined) &&
+        item.kind !== 'started'
+      ) {
+        throw invalid(`${itemAt}.policyHash and frozenPolicyContent are only valid on the started event`);
+      }
       if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
         throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
       }
@@ -929,6 +959,10 @@ function parseReviews(value: unknown): Review[] {
         ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
         ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
         ...(eventRecovery !== undefined ? { recovery: eventRecovery } : {}),
+        ...(item.policyHash !== undefined ? { policyHash: item.policyHash as string } : {}),
+        ...(item.frozenPolicyContent !== undefined
+          ? { frozenPolicyContent: item.frozenPolicyContent as string }
+          : {}),
         hash: item.hash,
       };
     });
@@ -1000,6 +1034,26 @@ function parseReviews(value: unknown): Review[] {
     } else if (evidence[0]?.recovery !== undefined) {
       throw invalid(`${at}.recovery must agree with the started evidence event`);
     }
+    let policyHash: string | undefined;
+    if (entry.policyHash !== undefined) {
+      if (typeof entry.policyHash !== 'string' || !POLICY_HASH_RE.test(entry.policyHash)) {
+        throw invalid(`${at}.policyHash must be a 64-character lowercase hex digest`);
+      }
+      policyHash = entry.policyHash;
+    }
+    let frozenPolicyContent: string | undefined;
+    if (entry.frozenPolicyContent !== undefined) {
+      if (
+        typeof entry.frozenPolicyContent !== 'string' ||
+        entry.frozenPolicyContent.length > FROZEN_POLICY_CONTENT_MAX_CHARS
+      ) {
+        throw invalid(`${at}.frozenPolicyContent must be a string of at most ${FROZEN_POLICY_CONTENT_MAX_CHARS} characters`);
+      }
+      frozenPolicyContent = entry.frozenPolicyContent;
+    }
+    if (frozenPolicyContent !== undefined && policyHash === undefined) {
+      throw invalid(`${at}.frozenPolicyContent requires policyHash`);
+    }
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
@@ -1021,6 +1075,8 @@ function parseReviews(value: unknown): Review[] {
       ...(correctionBudget !== undefined ? { correctionBudget } : {}),
       ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
       ...(recovery !== undefined ? { recovery } : {}),
+      ...(policyHash !== undefined ? { policyHash } : {}),
+      ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
       ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
       ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
       createdAt: entry.createdAt,

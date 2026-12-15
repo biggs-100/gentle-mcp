@@ -1087,6 +1087,45 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('review_start freezes the policy hash and review_get exposes the frozen content it hashes, round-tripping through state parsing', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'README.md'), '# frozen policy\n');
+      const started = await call('review_start', { projectPath: project });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      const summaryHash = started.parsed.review.policyHash as string;
+      assert.match(summaryHash, /^[0-9a-f]{64}$/, `review_start summary must carry policyHash: ${JSON.stringify(started.parsed.review)}`);
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed?.ok, true, JSON.stringify(fetched.result));
+      const content = fetched.parsed.review.frozenPolicyContent as string;
+      assert.equal(typeof content, 'string', 'review_get must expose the frozen policy content');
+      assert.equal(fetched.parsed.review.policyHash, summaryHash);
+      assert.equal(
+        createHash('sha256').update(content).digest('hex'),
+        summaryHash,
+        'the summary policyHash must be the sha256 of the frozen content',
+      );
+      assert.equal(fetched.parsed.review.evidence[0].frozenPolicyContent, content);
+      assert.equal(fetched.parsed.review.evidence[0].policyHash, summaryHash);
+      const stateModule = (await import(
+        pathToFileURL(join(root, 'src/domain/project-state.ts')).href
+      )) as any;
+      const parsed = stateModule.parseProjectState({
+        schemaVersion: 1,
+        project: { rootPath: project, name: 'p' },
+        createdAt: '2026-01-01T00:00:00.000Z',
+        setups: {},
+        tasks: [],
+        reviews: [fetched.parsed.review],
+      });
+      assert.equal(parsed.reviews[0].policyHash, summaryHash);
+      assert.equal(parsed.reviews[0].frozenPolicyContent, content);
+      assert.equal(parsed.reviews[0].evidence[0].policyHash, summaryHash);
+      assert.equal(parsed.reviews[0].evidence[0].frozenPolicyContent, content);
+    });
+  });
+
   test('a changes_requested review cannot be acknowledged and stays verdict_ready unburned', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
