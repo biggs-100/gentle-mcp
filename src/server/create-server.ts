@@ -224,6 +224,7 @@ const reviewEvidenceEventSchema = z.object({
   recovery: recoverySchema.optional(),
   policyHash: z.string().optional(),
   frozenPolicyContent: z.string().optional(),
+  generation: z.number().int().optional(),
 });
 const artifactSubjectSchema = z.object({
   lens: reviewLensSchema,
@@ -260,6 +261,7 @@ const reviewSchema = z.object({
   recovery: recoverySchema.optional(),
   policyHash: z.string().optional(),
   frozenPolicyContent: z.string().optional(),
+  generation: z.number().int().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -315,6 +317,7 @@ const reviewSummarySchema = z.object({
   correctionActualLines: z.number().int().optional(),
   recovery: recoverySchema.optional(),
   policyHash: z.string().optional(),
+  generation: z.number().int().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -648,7 +651,7 @@ export function createServer(
   server.registerTool(
     'review_start',
     {
-      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time. The correction budget is frozen at start from the original changed lines (floor_two: half rounded up, capped at 200, at least 2 for a positive candidate; ADR 0024).',
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time. The correction budget is frozen at start from the original changed lines (floor_two: half rounded up, capped at 200, at least 2 for a positive candidate; ADR 0024). Supersession freezes generation as the predecessor generation plus one, and a predecessor that already has a successor is refused as a lineage fork.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,

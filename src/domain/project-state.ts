@@ -71,8 +71,10 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
       ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
       ...(event.agentEscalation !== undefined ? { agentEscalation: { ...event.agentEscalation } } : {}),
       ...(event.recovery !== undefined ? { recovery: cloneRecoveryValue(event.recovery) } : {}),
+      ...(event.generation !== undefined ? { generation: event.generation } : {}),
     })),
     ...(review.recovery !== undefined ? { recovery: cloneRecoveryValue(review.recovery) } : {}),
+    ...(review.generation !== undefined ? { generation: review.generation } : {}),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
@@ -918,6 +920,15 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.policyHash and frozenPolicyContent are only valid on the started event`);
       }
+      if (
+        item.generation !== undefined &&
+        (typeof item.generation !== 'number' || !Number.isInteger(item.generation) || item.generation < 1)
+      ) {
+        throw invalid(`${itemAt}.generation must be a positive integer`);
+      }
+      if (item.generation !== undefined && item.kind !== 'started') {
+        throw invalid(`${itemAt}.generation is only valid on the started event`);
+      }
       if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
         throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
       }
@@ -963,6 +974,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.frozenPolicyContent !== undefined
           ? { frozenPolicyContent: item.frozenPolicyContent as string }
           : {}),
+        ...(item.generation !== undefined ? { generation: item.generation as number } : {}),
         hash: item.hash,
       };
     });
@@ -1054,6 +1066,13 @@ function parseReviews(value: unknown): Review[] {
     if (frozenPolicyContent !== undefined && policyHash === undefined) {
       throw invalid(`${at}.frozenPolicyContent requires policyHash`);
     }
+    let generation: number | undefined;
+    if (entry.generation !== undefined) {
+      if (typeof entry.generation !== 'number' || !Number.isInteger(entry.generation) || entry.generation < 1) {
+        throw invalid(`${at}.generation must be a positive integer`);
+      }
+      generation = entry.generation;
+    }
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
@@ -1077,6 +1096,7 @@ function parseReviews(value: unknown): Review[] {
       ...(recovery !== undefined ? { recovery } : {}),
       ...(policyHash !== undefined ? { policyHash } : {}),
       ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
+      ...(generation !== undefined ? { generation } : {}),
       ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
       ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
       createdAt: entry.createdAt,

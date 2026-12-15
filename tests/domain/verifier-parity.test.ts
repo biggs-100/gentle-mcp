@@ -364,6 +364,10 @@ describe('tamper sweep: both verifiers reject every mutation', () => {
       'started.selectedLenses append',
       withEvent(base, 0, (event) => ({ ...event, selectedLenses: [...(event.selectedLenses ?? []), 'resilience'] })),
     );
+    assertBothReject(
+      'started.generation-only change',
+      withEvent(base, 0, (event) => ({ ...event, generation: 99 })),
+    );
 
     const storedCases: { label: string; mutate: (review: Review) => void }[] = [
       { label: 'stored risk.tier downgrade', mutate: (review) => { review.risk = { ...review.risk!, tier: 'medium' }; } },
@@ -388,6 +392,7 @@ describe('tamper sweep: both verifiers reject every mutation', () => {
         label: 'stored frozenPolicyContent change',
         mutate: (review) => { review.frozenPolicyContent = `${review.frozenPolicyContent} `; },
       },
+      { label: 'stored generation change', mutate: (review) => { review.generation = 2; } },
       { label: 'finding message change', mutate: (review) => { review.findings[0] = { ...review.findings[0], message: 'tampered message' }; } },
       {
         label: 'finding artifactDigest change',
@@ -404,7 +409,7 @@ describe('tamper sweep: both verifiers reject every mutation', () => {
       'finding_captured event message change',
       withEvent(base, findingCapturedIndex, (event) => ({ ...event, message: 'tampered event message' })),
     );
-    assert.equal(tamperCount, 18, 'the no-rehash sweep covers 18 mutations');
+    assert.equal(tamperCount, 20, 'the no-rehash sweep covers 20 mutations');
   });
 
   test('stored-only mutations stay rejected after the whole chain is rehashed', () => {
@@ -424,6 +429,14 @@ describe('tamper sweep: both verifiers reject every mutation', () => {
         label: 'rehashed stored recovery.reason-only change',
         mutate: (review) => { review.recovery = { ...review.recovery!, reason: 'rewritten after the fact' }; },
       },
+      {
+        label: 'rehashed stored generation-only change',
+        mutate: (review) => { review.generation = 2; },
+      },
+      {
+        label: 'rehashed started generation-only change',
+        mutate: (review) => { review.evidence[0] = { ...review.evidence[0], generation: 99 }; },
+      },
     ];
     for (const { label, mutate } of rehashedCases) {
       const clone = cloneReview(base);
@@ -437,7 +450,7 @@ describe('tamper sweep: both verifiers reject every mutation', () => {
       }
       assertBothReject(label, clone);
     }
-    assert.equal(tamperCount - before, 4, 'the rehashed sweep covers 4 mutations');
+    assert.equal(tamperCount - before, 6, 'the rehashed sweep covers 6 mutations');
   });
 });
 
@@ -476,6 +489,7 @@ describe('canonical field inventory', () => {
       'recovery',
       'policyHash',
       'frozenPolicyContent',
+      'generation',
     ]);
   });
 

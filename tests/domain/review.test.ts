@@ -25,6 +25,7 @@ import {
   capturedLenses,
   createReview,
   frozenManifestMoved,
+  generationOf,
   hashEvidenceEvent,
   invalidateReview,
   lensPlanFor,
@@ -100,6 +101,83 @@ describe('review aggregate', () => {
     assert.equal(review.updatedAt, NOW);
     assert.equal(review.taskId, 't-1');
     assert.deepEqual(review.filesChanged, ['src/app.ts']);
+  });
+
+  test('createReview defaults generation to 1 and freezes it in the started event', () => {
+    const review = baseReview();
+    assert.equal(review.generation, 1);
+    assert.equal(review.evidence[0].generation, 1);
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+  });
+
+  test('createReview stores an explicit generation on the review and the started event', () => {
+    const review = createReview({
+      id: 'r-gen-3',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      generation: 3,
+      now: NOW,
+    });
+    assert.equal(review.generation, 3);
+    assert.equal(review.evidence[0].generation, 3);
+    assert.equal(verifyReviewEvidence(review), true);
+  });
+
+  test('createReview refuses generation 0 and 1.5', () => {
+    for (const generation of [0, 1.5]) {
+      assert.throws(
+        () =>
+          createReview({
+            id: 'r-gen-bad',
+            baseRef: 'HEAD',
+            diffSha256: SHA,
+            filesChanged: ['src/app.ts'],
+            generation,
+            now: NOW,
+          }),
+        /generation must be a positive integer/,
+        `generation ${generation} must be refused`,
+      );
+    }
+  });
+
+  test('validateReviewShape refuses a non-positive generation when present', () => {
+    assert.throws(() => validateReviewShape({ ...baseReview(), generation: 0 }), /generation/);
+  });
+
+  test('a tampered stored generation breaks verifyReviewEvidence', () => {
+    assert.equal(verifyReviewEvidence({ ...baseReview(), generation: 2 }), false);
+  });
+
+  test('generationOf derives a legacy generation by walking supersedes links (a->b->c gives c=3)', () => {
+    const legacy = (id: string, supersedes?: string): Review =>
+      ({ id, ...(supersedes !== undefined ? { supersedes } : {}) }) as unknown as Review;
+    const a = legacy('a');
+    const b = legacy('b', 'a');
+    const c = legacy('c', 'b');
+    const byId = new Map<string, Review>([
+      [a.id, a],
+      [b.id, b],
+      [c.id, c],
+    ]);
+    assert.equal(generationOf(a, byId), 1);
+    assert.equal(generationOf(b, byId), 2);
+    assert.equal(generationOf(c, byId), 3);
+  });
+
+  test('generationOf terminates on a supersedes cycle', () => {
+    const legacy = (id: string, supersedes: string): Review =>
+      ({ id, supersedes }) as unknown as Review;
+    const a = legacy('a', 'b');
+    const b = legacy('b', 'a');
+    const byId = new Map<string, Review>([
+      [a.id, a],
+      [b.id, b],
+    ]);
+    assert.equal(generationOf(a, byId), 2);
+    assert.equal(generationOf(b, byId), 2);
   });
 
   test('createReview accepts an empty baseRef for the unborn-HEAD index mode and it round-trips persisted shape', () => {
@@ -318,7 +396,7 @@ describe('review aggregate', () => {
 
   test('a legacy review without evidence rebuilds its chain on capture and the rebuilt chain verifies', () => {
     const withFinding = captureFinding(baseReview(), finding('risk'), LATER);
-    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = withFinding;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, generation: _legacyGeneration, ...rawLegacy } = withFinding;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const after = captureFinding(legacy, finding('readability'), EVEN_LATER);
@@ -336,7 +414,7 @@ describe('review aggregate', () => {
 
   test('a legacy review without evidence rebuilds its chain on seal and the rebuilt chain verifies', () => {
     const complete = reviewWithAllLenses();
-    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = complete;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, generation: _legacyGeneration, ...rawLegacy } = complete;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const sealed = sealReview(legacy, EVEN_LATER);
@@ -352,7 +430,7 @@ describe('review aggregate', () => {
 
   test('a legacy approved review without evidence rebuilds on ack and the rebuilt chain verifies', () => {
     const sealed = sealReview(reviewWithAllLenses(), LATER);
-    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = sealed;
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, generation: _legacyGeneration, ...rawLegacy } = sealed;
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     const acked = acknowledgeReview(legacy, { now: EVEN_LATER, by: 'ada' });
@@ -403,7 +481,7 @@ describe('review aggregate', () => {
     // no evidence at all. Rebuilding a sealed event here would contradict the
     // capturing status and persist a chain its own verifier rejects.
     const source = captureFinding(baseReview(), finding('risk'), LATER);
-    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, generation: _strippedGeneration, ...rawWithoutEvidence } = source;
     const inconsistent = validateReviewShape({ ...rawWithoutEvidence, verdict: 'approved' });
     assert.equal(inconsistent.status, 'capturing');
     assert.equal(inconsistent.verdict, 'approved');
@@ -1271,7 +1349,7 @@ describe('correction round', () => {
     const source = validated();
     assert.equal(source.verdict, 'approved');
     assert.equal(source.findings.some((finding) => finding.addressedBy !== undefined), true);
-    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, generation: _strippedGeneration, ...rawWithoutEvidence } = source;
     const stripped = validateReviewShape(rawWithoutEvidence);
     assert.deepEqual(stripped.evidence, []);
     assert.equal(verifyReviewEvidence(stripped), true, 'an empty chain alone verifies trivially');
@@ -1283,7 +1361,7 @@ describe('correction round', () => {
 
   test('a legacy verdict_ready review without evidence starts correction, addresses and validates with a rebuilt chain', () => {
     const sealed = blockerSealed();
-    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = sealed;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, generation: _strippedGeneration, ...rawWithoutEvidence } = sealed;
     const legacy = validateReviewShape(rawWithoutEvidence);
     assert.equal(legacy.status, 'verdict_ready');
     assert.deepEqual(legacy.evidence, []);
@@ -1682,7 +1760,7 @@ describe('finding refutation', () => {
 
   test('a legacy refuted finding rebuilds a finding_refuted event into the chain on the next capture', () => {
     const source = refutedReview();
-    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, ...rawWithoutEvidence } = source;
+    const { evidence: _strippedEvidence, policyHash: _strippedPolicyHash, frozenPolicyContent: _strippedFrozenPolicyContent, generation: _strippedGeneration, ...rawWithoutEvidence } = source;
     const legacy = validateReviewShape(rawWithoutEvidence);
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
@@ -2455,7 +2533,7 @@ describe('risk plan and consent', () => {
     const { evidence: _strippedEvidence, ...rawWithoutEvidence } = review;
     assert.throws(() => validateReviewShape(rawWithoutEvidence), /risk requires an evidence chain/);
 
-    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, ...rawLegacy } = baseReview();
+    const { evidence: _legacyEvidence, policyHash: _legacyPolicyHash, frozenPolicyContent: _legacyFrozenPolicyContent, generation: _legacyGeneration, ...rawLegacy } = baseReview();
     const legacy = validateReviewShape(rawLegacy);
     assert.deepEqual(legacy.evidence, []);
     assert.equal(verifyReviewEvidence(legacy), true);
@@ -2473,7 +2551,7 @@ describe('risk plan and consent', () => {
     assert.throws(() => captureFinding(forged, finding('risk'), LATER), /evidence chain is broken/);
     // The stored tier is what makes it impossible: the same review without
     // risk is a legacy review and still rebuilds.
-    const { risk: _storedRisk, policyHash: _forgedPolicyHash, frozenPolicyContent: _forgedFrozenPolicyContent, ...legacyRaw } = forged;
+    const { risk: _storedRisk, policyHash: _forgedPolicyHash, frozenPolicyContent: _forgedFrozenPolicyContent, generation: _forgedGeneration, ...legacyRaw } = forged;
     const legacy = legacyRaw as Review;
     assert.equal(verifyReviewEvidence(legacy), true);
     assert.equal(verifyReviewEvidence(captureFinding(legacy, finding('risk'), LATER)), true);

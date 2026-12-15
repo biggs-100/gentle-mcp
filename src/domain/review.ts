@@ -132,6 +132,8 @@ export interface ReviewEvidenceEvent {
   readonly policyHash?: string;
   /** Frozen review policy content; present only on the started event (ADR 0028). */
   readonly frozenPolicyContent?: string;
+  /** Frozen lineage generation; present only on the started event (ADR 0030). */
+  readonly generation?: number;
 }
 
 export interface ReviewReceipt {
@@ -170,6 +172,8 @@ export interface Review {
   readonly policyHash?: string;
   /** The exact frozen policy text this review was judged under (ADR 0028). */
   readonly frozenPolicyContent?: string;
+  /** Frozen lineage generation: 1 for a root, predecessor generation plus one for a successor (ADR 0030). */
+  readonly generation?: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -635,6 +639,7 @@ export const EVIDENCE_CANONICAL_FIELDS = [
   'recovery',
   'policyHash',
   'frozenPolicyContent',
+  'generation',
 ] as const;
 
 function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string {
@@ -677,6 +682,9 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   // (ADR 0028), so historical event hashes are unchanged when it is absent.
   if (event.policyHash !== undefined) payload.policyHash = event.policyHash;
   if (event.frozenPolicyContent !== undefined) payload.frozenPolicyContent = event.frozenPolicyContent;
+  // The lineage generation is committed last, present-only (ADR 0030), so
+  // historical event hashes are unchanged when it is absent.
+  if (event.generation !== undefined) payload.generation = event.generation;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -725,6 +733,7 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.recovery !== undefined ? { recovery: cloneRecovery(draft.recovery) } : {}),
     ...(draft.policyHash !== undefined ? { policyHash: draft.policyHash } : {}),
     ...(draft.frozenPolicyContent !== undefined ? { frozenPolicyContent: draft.frozenPolicyContent } : {}),
+    ...(draft.generation !== undefined ? { generation: draft.generation } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -767,7 +776,8 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.correctionBudgetPolicy === undefined &&
       review.recovery === undefined &&
       review.policyHash === undefined &&
-      review.frozenPolicyContent === undefined
+      review.frozenPolicyContent === undefined &&
+      review.generation === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -897,6 +907,16 @@ export function verifyReviewEvidence(review: Review): boolean {
   if (review.frozenPolicyContent !== undefined) {
     if (review.policyHash === undefined) return false;
     if (policyContentHash(review.frozenPolicyContent) !== review.policyHash) return false;
+  }
+  // The frozen lineage generation (ADR 0030) agrees with the started event in
+  // both directions, like the selected lens plan: a hand edit to the stored
+  // generation, or a generation without its started-event copy, breaks
+  // verification instead of rewriting where this review sits in its lineage.
+  if (
+    (startedEvent.generation !== undefined || review.generation !== undefined) &&
+    startedEvent.generation !== review.generation
+  ) {
+    return false;
   }
 
   let cursor = 1;
@@ -1128,6 +1148,31 @@ export function revisionFor(review: Review): number {
   return (review.evidence ?? []).length;
 }
 
+/**
+ * The lineage generation of a review (ADR 0030): its frozen `generation`
+ * when present, otherwise — for a legacy review persisted before generations
+ * were frozen — the depth of its `supersedes` chain through `byId`, with a
+ * root counting as 1. The walk is cycle-safe: it stops at a repeated review
+ * id or a predecessor missing from the map instead of looping forever on a
+ * hand-edited chain.
+ */
+export function generationOf(review: Review, byId: ReadonlyMap<string, Review>): number {
+  if (review.generation !== undefined) return review.generation;
+  let generation = 1;
+  const visited = new Set<string>([review.id]);
+  let current: Review | undefined = review;
+  while (current?.supersedes !== undefined) {
+    const predecessorId = current.supersedes;
+    if (visited.has(predecessorId)) break;
+    const predecessor = byId.get(predecessorId);
+    if (predecessor === undefined) break;
+    visited.add(predecessorId);
+    generation += 1;
+    current = predecessor;
+  }
+  return generation;
+}
+
 function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
   const chain: ReviewEvidenceEvent[] = [];
   chain.push(
@@ -1147,6 +1192,7 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       ...(review.recovery !== undefined ? { recovery: cloneRecovery(review.recovery) } : {}),
       ...(review.policyHash !== undefined ? { policyHash: review.policyHash } : {}),
       ...(review.frozenPolicyContent !== undefined ? { frozenPolicyContent: review.frozenPolicyContent } : {}),
+      ...(review.generation !== undefined ? { generation: review.generation } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -1477,10 +1523,17 @@ export function createReview(input: {
   recovery?: RecoveryProvenance;
   policyContent?: string;
   policyHash?: string;
+  generation?: number;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
     throw new Error('invalid review: id is required');
+  }
+  // The lineage generation (ADR 0030) defaults to 1 for a root review; a
+  // successor is frozen at predecessor generation plus one by the caller.
+  const generation = input.generation ?? 1;
+  if (!Number.isInteger(generation) || generation < 1) {
+    throw new Error('invalid review: generation must be a positive integer');
   }
   if (input.taskId !== undefined && (typeof input.taskId !== 'string' || input.taskId.trim().length === 0)) {
     throw new Error('invalid review: taskId must be a non-empty string when present');
@@ -1639,6 +1692,7 @@ export function createReview(input: {
         ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
         ...(policyHash !== undefined ? { policyHash } : {}),
         ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
+        generation,
       }),
     ],
     status: 'capturing',
@@ -1652,6 +1706,7 @@ export function createReview(input: {
     ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
     ...(policyHash !== undefined ? { policyHash } : {}),
     ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
+    generation,
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -2493,6 +2548,17 @@ function validateEvidenceEvents(
     ) {
       throw fail(`${at}.policyHash and frozenPolicyContent are only valid on the started event`);
     }
+    // The lineage generation (ADR 0030) lives only on the started event and
+    // must be a positive integer when present.
+    if (
+      entry.generation !== undefined &&
+      (typeof entry.generation !== 'number' || !Number.isInteger(entry.generation) || entry.generation < 1)
+    ) {
+      throw fail(`${at}.generation must be a positive integer`);
+    }
+    if (entry.generation !== undefined && entry.kind !== 'started') {
+      throw fail(`${at}.generation is only valid on the started event`);
+    }
     return {
       seq: entry.seq,
       kind: entry.kind as ReviewEvidenceKind,
@@ -2539,6 +2605,7 @@ function validateEvidenceEvents(
       ...(entry.frozenPolicyContent !== undefined
         ? { frozenPolicyContent: entry.frozenPolicyContent as string }
         : {}),
+      ...(entry.generation !== undefined ? { generation: entry.generation as number } : {}),
       hash: entry.hash,
     };
   });
@@ -2781,6 +2848,15 @@ export function validateReviewShape(value: unknown): Review {
   if (frozenPolicyContent !== undefined && policyHash === undefined) {
     throw fail('frozenPolicyContent requires policyHash');
   }
+  // The lineage generation (ADR 0030), duplicated in project-state.ts: a
+  // positive integer when present; absent on a legacy review.
+  let generation: number | undefined;
+  if (value.generation !== undefined) {
+    if (typeof value.generation !== 'number' || !Number.isInteger(value.generation) || value.generation < 1) {
+      throw fail('generation must be a positive integer');
+    }
+    generation = value.generation;
+  }
   let correctionBaseline: Record<string, string> | undefined;
   if (value.correctionBaseline !== undefined) {
     if (!isRecord(value.correctionBaseline)) throw fail('correctionBaseline must be a record of string to string');
@@ -2905,6 +2981,7 @@ export function validateReviewShape(value: unknown): Review {
     ...(recovery !== undefined ? { recovery } : {}),
     ...(policyHash !== undefined ? { policyHash } : {}),
     ...(frozenPolicyContent !== undefined ? { frozenPolicyContent } : {}),
+    ...(generation !== undefined ? { generation } : {}),
     ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
     ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
     createdAt: value.createdAt,

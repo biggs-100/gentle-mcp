@@ -143,6 +143,7 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   }
   if (event.policyHash !== undefined) payload.policyHash = event.policyHash;
   if (event.frozenPolicyContent !== undefined) payload.frozenPolicyContent = event.frozenPolicyContent;
+  if (event.generation !== undefined) payload.generation = event.generation;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -309,7 +310,8 @@ function verifyEvidence(review: Review): boolean {
       review.correctionBudgetPolicy === undefined &&
       review.recovery === undefined &&
       review.policyHash === undefined &&
-      review.frozenPolicyContent === undefined
+      review.frozenPolicyContent === undefined &&
+      review.generation === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -412,6 +414,12 @@ function verifyEvidence(review: Review): boolean {
   if (review.frozenPolicyContent !== undefined) {
     if (review.policyHash === undefined) return false;
     if (createHash('sha256').update(review.frozenPolicyContent).digest('hex') !== review.policyHash) return false;
+  }
+  if (
+    (startedEvent.generation !== undefined || review.generation !== undefined) &&
+    startedEvent.generation !== review.generation
+  ) {
+    return false;
   }
 
   let cursor = 1;

@@ -44,6 +44,7 @@ import {
   revisionFor,
   createReview as createReviewInDomain,
   frozenManifestMoved,
+  generationOf,
   invalidateReview as invalidateReviewInDomain,
   markFindingAddressed as markFindingAddressedInDomain,
   refuteFinding as refuteFindingInDomain,
@@ -112,6 +113,7 @@ export interface ReviewSummary {
   correctionActualLines?: number;
   recovery?: RecoveryProvenance;
   policyHash?: string;
+  generation?: number;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -164,6 +166,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
     ...(review.correctionActualLines !== undefined ? { correctionActualLines: review.correctionActualLines } : {}),
     ...(review.policyHash !== undefined ? { policyHash: review.policyHash } : {}),
+    ...(review.generation !== undefined ? { generation: review.generation } : {}),
     ...(review.recovery !== undefined
       ? {
           recovery: {
@@ -468,8 +471,19 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         // evidence length this supersession observed. Only scope_changed may
         // preserve the predecessor's consumed correction accounting.
         let recovery: RecoveryProvenance | undefined;
+        let generation: number | undefined;
         if (lineage !== undefined) {
           const predecessor = state.reviews.find((candidate) => candidate.id === lineage.supersedes)!;
+          // No-fork guard (ADR 0030): a predecessor that already has a
+          // successor cannot be superseded again, so a lineage stays a chain
+          // instead of forking silently. Refused before anything is created.
+          const existingSuccessor = state.reviews.find((candidate) => candidate.supersedes === predecessor.id);
+          if (existingSuccessor !== undefined) {
+            throw new Error(
+              `lineage fork refused: ${predecessor.id} already has a successor (${existingSuccessor.id}); inspect the existing authority`,
+            );
+          }
+          generation = generationOf(predecessor, new Map(state.reviews.map((candidate) => [candidate.id, candidate]))) + 1;
           if (input.disposition === 'invalidated' && predecessor.status !== 'invalidated') {
             throw new Error('disposition invalidated requires an invalidated predecessor');
           }
@@ -532,6 +546,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           // Freeze the canonical policy content at start (ADR 0028): the
           // domain derives and stores its sha256 beside it.
           policyContent: reviewPolicyContent(),
+          ...(generation !== undefined ? { generation } : {}),
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));

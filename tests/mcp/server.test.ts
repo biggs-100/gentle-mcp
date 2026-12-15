@@ -2197,6 +2197,87 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('generation: a supersession chain freezes generations 1, 2, 3 in summaries and a second supersede of B refuses as a fork', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const first = await call('review_start', { projectPath: project });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      assert.equal(first.parsed.review.generation, 1);
+      const firstId = first.parsed.review.id as string;
+
+      const second = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'scope settled after the first pass',
+        actor: 'review-coordinator',
+      });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      assert.equal(second.parsed.review.generation, 2);
+      const secondId = second.parsed.review.id as string;
+
+      const third = await call('review_start', {
+        projectPath: project,
+        supersedes: secondId,
+        disposition: 'scope_changed',
+        dispositionReason: 'scope settled after the second pass',
+        actor: 'review-coordinator',
+      });
+      assert.equal(third.parsed?.ok, true, JSON.stringify(third.result));
+      assert.equal(third.parsed.review.generation, 3);
+      const thirdId = third.parsed.review.id as string;
+
+      const listed = await call('review_list', { projectPath: project });
+      assert.equal(listed.parsed?.ok, true, JSON.stringify(listed.result));
+      const generationById = new Map((listed.parsed.reviews as any[]).map((review: any) => [review.id, review.generation]));
+      assert.equal(generationById.get(firstId), 1);
+      assert.equal(generationById.get(secondId), 2);
+      assert.equal(generationById.get(thirdId), 3);
+
+      const fork = await call('review_start', {
+        projectPath: project,
+        supersedes: secondId,
+        disposition: 'scope_changed',
+        dispositionReason: 'trying to fork the lineage',
+        actor: 'review-coordinator',
+      });
+      assert.equal(fork.result?.isError, true, JSON.stringify(fork.result));
+      assert.equal(fork.parsed?.ok, false);
+      assert.match(String(fork.parsed?.error), /already has a successor/);
+
+      const afterFork = await call('review_list', { projectPath: project });
+      assert.equal(afterFork.parsed.reviews.length, 3, 'the refused fork creates nothing');
+    });
+  });
+
+  test('generation: a legacy stored review without generation superseded gets generation 2', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const first = await call('review_start', { projectPath: project });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      const firstId = first.parsed.review.id as string;
+
+      const statePath = join(project, '.gentle-mcp', 'state.json');
+      const stored = JSON.parse(readFileSync(statePath, 'utf8'));
+      const legacyEntry = stored.reviews.find((review: any) => review.id === firstId);
+      delete legacyEntry.generation;
+      delete legacyEntry.evidence[0].generation;
+      writeFileSync(statePath, JSON.stringify(stored));
+
+      const second = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'legacy predecessor replaced',
+        actor: 'review-coordinator',
+      });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      assert.equal(second.parsed.review.generation, 2);
+    });
+  });
+
   test('recovery disposition preconditions: invalidated needs an invalidated predecessor and escalated needs maintainer authorization', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {
