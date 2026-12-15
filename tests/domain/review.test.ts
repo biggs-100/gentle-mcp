@@ -37,10 +37,12 @@ import {
   sealReview,
   startCorrection,
   validateCorrection,
+  validateRecoveryProvenance,
   validateReviewShape,
   verdictFor,
   verifyReviewEvidence,
   type Finding,
+  type RecoveryProvenance,
   type Review,
   type ReviewEvidenceEvent,
   type ReviewLens,
@@ -2006,6 +2008,168 @@ describe('lineage and receipts', () => {
       () => parseProjectState({ ...base, reviews: [{ ...acked, status: 'verdict_ready' }] }),
       /receipt is only valid on an acknowledged review/,
     );
+  });
+});
+
+describe('recovery provenance (R1)', () => {
+  const FROZEN = { path: 'src/app.ts', sha256: 'b'.repeat(64), size: 100, lineCount: 20 };
+
+  function recovery(overrides: Partial<RecoveryProvenance> = {}): RecoveryProvenance {
+    return {
+      predecessorLineageId: 'r-1',
+      predecessorRevision: 3,
+      disposition: 'scope_changed',
+      reason: '  scope moved  ',
+      actor: '  maintainer  ',
+      consumedCorrectionAttempts: 0,
+      consumedCorrectionLines: 0,
+      ...overrides,
+    };
+  }
+
+  function recoveryReview(overrides: Partial<RecoveryProvenance> = {}): Review {
+    return createReview({
+      id: 'r-2',
+      lineageId: 'r-1',
+      supersedes: 'r-1',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [FROZEN],
+      originalChangedLines: 10,
+      correctionBudget: 5,
+      correctionBudgetPolicy: 'floor_two',
+      recovery: recovery(overrides),
+      now: NOW,
+    });
+  }
+
+  function sealedBlockerWithRecovery(overrides: Partial<RecoveryProvenance>): Review {
+    let review = recoveryReview(overrides);
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return sealReview(review, EVEN_LATER);
+  }
+
+  test('createReview freezes recovery into the started event and verification passes', () => {
+    const review = recoveryReview();
+    assert.equal(review.recovery?.disposition, 'scope_changed');
+    assert.equal(review.recovery?.reason, 'scope moved', 'reason is stored trimmed');
+    assert.equal(review.recovery?.actor, 'maintainer', 'actor is stored trimmed');
+    assert.deepEqual(review.evidence[0].recovery, review.recovery, 'the started event carries the frozen recovery');
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.deepEqual(persisted.reviews[0].recovery, review.recovery, 'the state parser roundtrips recovery');
+    assert.deepEqual(persisted.reviews[0].evidence[0].recovery, review.recovery);
+  });
+
+  test('a tampered stored recovery disposition or reason breaks verification', () => {
+    const review = recoveryReview();
+    assert.equal(
+      verifyReviewEvidence({ ...review, recovery: { ...review.recovery!, disposition: 'invalidated' } }),
+      false,
+    );
+    assert.equal(
+      verifyReviewEvidence({ ...review, recovery: { ...review.recovery!, reason: 'rewritten after the fact' } }),
+      false,
+    );
+    assert.throws(
+      () => validateReviewShape({ ...review, recovery: { ...review.recovery!, disposition: 'escalated' } }),
+      /recovery/,
+    );
+    assert.throws(
+      () =>
+        parseProjectState({
+          schemaVersion: 1,
+          project: { rootPath: '/work/p', name: 'p' },
+          createdAt: NOW,
+          setups: {},
+          tasks: [],
+          reviews: [{ ...review, recovery: { ...review.recovery!, disposition: 'escalated' } }],
+        }),
+      /recovery/,
+    );
+  });
+
+  test('validateRecoveryProvenance refuses the mirrored invalid matrix', () => {
+    assert.doesNotThrow(() => validateRecoveryProvenance(recovery(), 'r-2', 5));
+    assert.throws(
+      () => validateRecoveryProvenance(recovery({ predecessorLineageId: 'r-2' }), 'r-2', 5),
+      /predecessorLineageId/,
+    );
+    assert.throws(
+      () => validateRecoveryProvenance(recovery({ disposition: 'escalated' }), 'r-2', 5),
+      /maintainerAuthorization/,
+    );
+    assert.throws(
+      () => validateRecoveryProvenance(recovery({ evidenceRefs: ['a'.repeat(64)] }), 'r-2', 5),
+      /evidenceRefs/,
+    );
+    assert.throws(
+      () =>
+        validateRecoveryProvenance(
+          recovery({ disposition: 'invalidated', consumedCorrectionAttempts: 1, consumedCorrectionLines: 0 }),
+          'r-2',
+          5,
+        ),
+      /scope_changed/,
+    );
+    assert.throws(
+      () => validateRecoveryProvenance(recovery({ consumedCorrectionAttempts: 0, consumedCorrectionLines: 1 }), 'r-2', 5),
+      /consumedCorrectionLines/,
+    );
+    assert.throws(
+      () => validateRecoveryProvenance(recovery({ consumedCorrectionAttempts: 1, consumedCorrectionLines: 6 }), 'r-2', 5),
+      /consumedCorrectionLines/,
+    );
+    assert.doesNotThrow(() =>
+      validateRecoveryProvenance(
+        recovery({ disposition: 'escalated', maintainerAuthorization: 'approved by maintainer', evidenceRefs: ['a'.repeat(64)] }),
+        'r-2',
+        5,
+      ),
+    );
+  });
+
+  test('createReview with recovery requires a correction budget to bound consumed lines', () => {
+    assert.throws(
+      () =>
+        createReview({
+          id: 'r-2',
+          baseRef: 'HEAD',
+          diffSha256: SHA,
+          filesChanged: ['src/app.ts'],
+          recovery: recovery(),
+          now: NOW,
+        }),
+      /correctionBudget/,
+    );
+  });
+
+  test('startCorrection refuses when predecessor recovery already consumed the one correction attempt', () => {
+    const sealed = sealedBlockerWithRecovery({ consumedCorrectionAttempts: 1, consumedCorrectionLines: 2 });
+    assert.equal(verifyReviewEvidence(sealed), true);
+    assert.throws(
+      () => startCorrection(sealed, '2026-01-01T03:00:00.000Z'),
+      /correction round already consumed by predecessor recovery/,
+    );
+  });
+
+  test('startCorrection proceeds normally when scope_changed recovery consumed no attempt', () => {
+    const sealed = sealedBlockerWithRecovery({ consumedCorrectionAttempts: 0, consumedCorrectionLines: 0 });
+    const correcting = startCorrection(sealed, '2026-01-01T03:00:00.000Z', { 'src/app.ts': 'blob-before' });
+    assert.equal(correcting.status, 'correcting');
+    assert.equal(verifyReviewEvidence(correcting), true);
   });
 });
 

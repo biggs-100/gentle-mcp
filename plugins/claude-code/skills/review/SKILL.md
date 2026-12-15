@@ -103,7 +103,13 @@ When a review ends `changes_requested` and you fix the code, start the
 replacement with `review_start {supersedes: <old reviewId>}`: the new
 review inherits the chain's `lineageId`, so every attempt stays one
 lineage in `review_list`. An acknowledged review cannot be superseded -
-it is terminal.
+it is terminal. Superseding declares a recovery disposition: pass
+`disposition` (`scope_changed`, `invalidated` or `escalated`), why
+(`dispositionReason`) and who declares it (`actor`) — plus
+`maintainerAuthorization` for `escalated` — and the declaration is frozen
+into the successor's evidence; a `scope_changed` successor of a predecessor
+that already spent its correction round inherits that spent attempt and
+cannot correct again.
 
 Acknowledging an approved review attaches a `receipt` (`id`, `verdict`,
 `acknowledgedAt`, `diffSha256`, `lineageId`); summaries expose its

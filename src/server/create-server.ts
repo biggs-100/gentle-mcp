@@ -178,6 +178,18 @@ const agentEscalationSchema = z.object({
   item: z.number(),
   reason: z.string(),
 });
+const recoveryDispositionSchema = z.enum(['scope_changed', 'invalidated', 'escalated']);
+const recoverySchema = z.object({
+  predecessorLineageId: z.string(),
+  predecessorRevision: z.number().int(),
+  disposition: recoveryDispositionSchema,
+  reason: z.string(),
+  actor: z.string(),
+  maintainerAuthorization: z.string().optional(),
+  consumedCorrectionAttempts: z.number().int(),
+  consumedCorrectionLines: z.number().int(),
+  evidenceRefs: z.array(z.string()).optional(),
+});
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
   kind: z.enum(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged', 'abandoned', 'invalidated']),
@@ -209,6 +221,7 @@ const reviewEvidenceEventSchema = z.object({
   originalChangedLines: z.number().int().optional(),
   correctionBudget: z.number().int().optional(),
   correctionBudgetPolicy: z.string().optional(),
+  recovery: recoverySchema.optional(),
 });
 const artifactSubjectSchema = z.object({
   lens: reviewLensSchema,
@@ -242,6 +255,7 @@ const reviewSchema = z.object({
   correctionBudget: z.number().int().optional(),
   correctionBudgetPolicy: z.string().optional(),
   correctionActualLines: z.number().int().optional(),
+  recovery: recoverySchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -295,6 +309,7 @@ const reviewSummarySchema = z.object({
   correctionBudget: z.number().int().optional(),
   correctionBudgetPolicy: z.string().optional(),
   correctionActualLines: z.number().int().optional(),
+  recovery: recoverySchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -644,6 +659,26 @@ export function createServer(
           .string()
           .optional()
           .describe('Id of an unacknowledged review this one replaces: the new review inherits its lineage id'),
+        disposition: recoveryDispositionSchema
+          .optional()
+          .describe(
+            'Recovery disposition for the superseded predecessor (required with supersedes, refused without it): scope_changed when the candidate scope moved, invalidated when the predecessor was invalidated, or escalated when the maintainer raised it.',
+          ),
+        dispositionReason: z
+          .string()
+          .max(500)
+          .optional()
+          .describe('Why this recovery disposition was declared (required with supersedes, at most 500 characters); frozen trimmed with the review.'),
+        actor: z
+          .string()
+          .max(200)
+          .optional()
+          .describe('Identity declaring the recovery disposition (required with supersedes, at most 200 characters); frozen trimmed with the review.'),
+        maintainerAuthorization: z
+          .string()
+          .max(500)
+          .optional()
+          .describe('Maintainer authorization text required by the escalated disposition (at most 500 characters); stored as attested text only, with no cryptographic binding in this transport.'),
         lenses: z
           .array(z.enum(['risk', 'readability', 'reliability', 'resilience']))
           .optional()
@@ -678,7 +713,7 @@ export function createServer(
       }),
       outputSchema: reviewStartOutputSchema,
     },
-    async ({ projectPath, taskId, baseRef, consent, supersedes, lenses, lensesReason, focus, escalateItem, escalateReason }) => {
+    async ({ projectPath, taskId, baseRef, consent, supersedes, disposition, dispositionReason, actor, maintainerAuthorization, lenses, lensesReason, focus, escalateItem, escalateReason }) => {
       try {
         return success({
           review: await reviews.start(resolve(projectPath ?? process.cwd()), {
@@ -686,6 +721,10 @@ export function createServer(
             baseRef,
             consent,
             supersedes,
+            disposition,
+            dispositionReason,
+            actor,
+            maintainerAuthorization,
             lenses,
             lensesReason,
             focus,

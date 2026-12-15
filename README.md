@@ -190,6 +190,14 @@ move the fingerprint. `review_start {supersedes?}` links a replacement to
 the review it replaces: the new review stores `supersedes` and inherits the
 chain's `lineageId` (the superseded review's lineage, or its own id for a
 root), while an unknown id or an already acknowledged review is rejected.
+Every supersession also declares a recovery disposition (ADR 0027):
+`disposition` (`scope_changed`, `invalidated` or `escalated`),
+`dispositionReason` and `actor` are required together with `supersedes` and
+refused without it, `invalidated` requires an invalidated predecessor, and
+the declaration — predecessor, the revision observed at supersede time, and
+the correction accounting preserved only by `scope_changed` — is frozen
+into the successor's started evidence event; a successor that inherits a
+consumed correction attempt cannot start another correction round.
 Acknowledging an approved review attaches a `receipt {id, verdict,
 acknowledgedAt, diffSha256, lineageId}` whose id is a deterministic sha256
 of the review id, diff fingerprint, verdict and acknowledgement instant.

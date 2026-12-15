@@ -1930,6 +1930,9 @@ describe('review tools over stdio', () => {
         focus: 'risk',
         consent: { diffSha256: assessedFirst.parsed.assessment.diffSha256 },
         supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'scope settled after the first pass',
+        actor: 'review-coordinator',
       });
       assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
       const secondId = second.parsed.review.id as string;
@@ -2094,10 +2097,134 @@ describe('review tools over stdio', () => {
         projectPath: project,
         consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
         supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'released predecessor replaced for a fresh capture',
+        actor: 'review-coordinator',
       });
       assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
       assert.equal(second.parsed.review.supersedes, firstId);
       assert.equal(second.parsed.review.lineageId, firstId, 'the replacement inherits the released lineage');
+    });
+  });
+
+  test('superseding without a declared recovery disposition refuses naming it, and with one freezes provenance', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const first = await call('review_start', { projectPath: project });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      const firstId = first.parsed.review.id as string;
+      const predecessorRevision = first.parsed.review.revision as number;
+
+      const bare = await call('review_start', { projectPath: project, supersedes: firstId });
+      assert.equal(bare.result?.isError, true, JSON.stringify(bare.result));
+      assert.equal(bare.parsed?.ok, false);
+      assert.match(String(bare.parsed?.error), /disposition/);
+
+      const dispositionOnly = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'scope_changed',
+      });
+      assert.equal(dispositionOnly.parsed?.ok, false, JSON.stringify(dispositionOnly.result));
+      assert.match(String(dispositionOnly.parsed?.error), /dispositionReason/);
+
+      const orphan = await call('review_start', {
+        projectPath: project,
+        disposition: 'scope_changed',
+        dispositionReason: 'no predecessor named',
+        actor: 'review-coordinator',
+      });
+      assert.equal(orphan.parsed?.ok, false, JSON.stringify(orphan.result));
+      assert.match(String(orphan.parsed?.error), /recovery disposition requires supersedes/);
+
+      const second = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'candidate scope moved',
+        actor: 'review-coordinator',
+      });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      const secondId = second.parsed.review.id as string;
+      assert.equal(second.parsed.review.recovery.predecessorLineageId, firstId);
+      assert.equal(second.parsed.review.recovery.predecessorRevision, predecessorRevision);
+      assert.equal(second.parsed.review.recovery.consumedCorrectionAttempts, 0);
+
+      const fetched = await call('review_get', { projectPath: project, reviewId: secondId });
+      assert.equal(fetched.parsed?.ok, true, JSON.stringify(fetched.result));
+      assert.deepEqual(fetched.parsed.review.recovery, second.parsed.review.recovery);
+      assert.equal(fetched.parsed.review.evidence[0].recovery.predecessorRevision, predecessorRevision);
+    });
+  });
+
+  test('recovery disposition preconditions: invalidated needs an invalidated predecessor and escalated needs maintainer authorization', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2\n');
+      const first = await call('review_start', { projectPath: project });
+      const firstId = first.parsed.review.id as string;
+
+      const invalidated = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'invalidated',
+        dispositionReason: 'predecessor declared invalid',
+        actor: 'review-coordinator',
+      });
+      assert.equal(invalidated.parsed?.ok, false, JSON.stringify(invalidated.result));
+      assert.match(String(invalidated.parsed?.error), /disposition invalidated requires an invalidated predecessor/);
+
+      const escalated = await call('review_start', {
+        projectPath: project,
+        supersedes: firstId,
+        disposition: 'escalated',
+        dispositionReason: 'risk raised by the maintainer',
+        actor: 'review-coordinator',
+      });
+      assert.equal(escalated.parsed?.ok, false, JSON.stringify(escalated.result));
+      assert.match(String(escalated.parsed?.error), /maintainerAuthorization/);
+    });
+  });
+
+  test('a scope_changed successor of a correcting predecessor inherits the consumed correction attempt and cannot correct again', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const first = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(first.parsed?.ok, true, JSON.stringify(first.result));
+      const firstId = first.parsed.review.id as string;
+      await captureAllLenses(call, project, firstId, 'risk', 'app.sh');
+      const sealed = await call('review_seal', { projectPath: project, reviewId: firstId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested');
+      const correcting = await call('review_correction_start', { projectPath: project, reviewId: firstId });
+      assert.equal(correcting.parsed?.ok, true, JSON.stringify(correcting.result));
+      const predecessorRevision = correcting.parsed.review.evidence.length as number;
+
+      const second = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+        supersedes: firstId,
+        disposition: 'scope_changed',
+        dispositionReason: 'correction scope moved to a fresh candidate',
+        actor: 'review-coordinator',
+      });
+      assert.equal(second.parsed?.ok, true, JSON.stringify(second.result));
+      assert.equal(second.parsed.review.recovery.consumedCorrectionAttempts, 1);
+      assert.equal(second.parsed.review.recovery.predecessorRevision, predecessorRevision);
+      const secondId = second.parsed.review.id as string;
+
+      await captureAllLenses(call, project, secondId, 'risk', 'app.sh');
+      const sealedSecond = await call('review_seal', { projectPath: project, reviewId: secondId });
+      assert.equal(sealedSecond.parsed.review.verdict, 'changes_requested', JSON.stringify(sealedSecond.result));
+      const refused = await call('review_correction_start', { projectPath: project, reviewId: secondId });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /correction round already consumed by predecessor recovery/);
     });
   });
 

@@ -56,6 +56,8 @@ import {
   type Finding,
   type FindingSeverity,
   type FrozenFile,
+  type RecoveryDisposition,
+  type RecoveryProvenance,
   type Review,
   type ReviewCoverage,
   type ReviewLens,
@@ -107,6 +109,7 @@ export interface ReviewSummary {
   correctionBudget?: number;
   correctionBudgetPolicy?: string;
   correctionActualLines?: number;
+  recovery?: RecoveryProvenance;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -158,6 +161,14 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
     ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
     ...(review.correctionActualLines !== undefined ? { correctionActualLines: review.correctionActualLines } : {}),
+    ...(review.recovery !== undefined
+      ? {
+          recovery: {
+            ...review.recovery,
+            ...(review.recovery.evidenceRefs !== undefined ? { evidenceRefs: [...review.recovery.evidenceRefs] } : {}),
+          },
+        }
+      : {}),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
@@ -365,6 +376,10 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         baseRef?: string;
         consent?: { diffSha256: string };
         supersedes?: string;
+        disposition?: RecoveryDisposition;
+        dispositionReason?: string;
+        actor?: string;
+        maintainerAuthorization?: string;
         lenses?: readonly string[];
         lensesReason?: string;
         focus?: string;
@@ -372,6 +387,28 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         escalateReason?: string;
       },
     ): Promise<ReviewSummary> {
+      // Recovery pairing (ADR 0027) is checked before any capture: a
+      // superseding start must declare disposition, reason and actor together,
+      // and none of them may appear without a superseded predecessor.
+      const recoveryDeclared =
+        input.disposition !== undefined ||
+        input.dispositionReason !== undefined ||
+        input.actor !== undefined ||
+        input.maintainerAuthorization !== undefined;
+      if (input.supersedes === undefined && recoveryDeclared) {
+        throw new Error('recovery disposition requires supersedes');
+      }
+      if (input.supersedes !== undefined) {
+        if (input.disposition === undefined) {
+          throw new Error('superseding review_start requires a recovery disposition: pass disposition');
+        }
+        if (input.dispositionReason === undefined) {
+          throw new Error('superseding review_start requires a recovery disposition reason: pass dispositionReason');
+        }
+        if (input.actor === undefined) {
+          throw new Error('superseding review_start requires a recovery actor: pass actor');
+        }
+      }
       // The user-owned review mode switch (ADR 0016) is checked FIRST,
       // before any capture: when it is off, no new review starts and nothing
       // is written. In-flight operations (capture/seal/correction/ack) are
@@ -423,6 +460,51 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         // Resolve lineage inside the lock, against the freshest state: a
         // superseded id must exist and must not already be acknowledged.
         const lineage = input.supersedes !== undefined ? resolveSupersession(state.reviews, input.supersedes) : undefined;
+        // Frozen recovery provenance (ADR 0027): built from the predecessor as
+        // re-read inside the lock, so predecessorRevision names the exact
+        // evidence length this supersession observed. Only scope_changed may
+        // preserve the predecessor's consumed correction accounting.
+        let recovery: RecoveryProvenance | undefined;
+        if (lineage !== undefined) {
+          const predecessor = state.reviews.find((candidate) => candidate.id === lineage.supersedes)!;
+          if (input.disposition === 'invalidated' && predecessor.status !== 'invalidated') {
+            throw new Error('disposition invalidated requires an invalidated predecessor');
+          }
+          const predecessorSpentAttempt = (predecessor.evidence ?? []).some(
+            (event) => event.kind === 'correction_started',
+          );
+          const evidenceRefs =
+            input.disposition === 'escalated'
+              ? predecessor.findings
+                  .map((finding) => finding.artifactDigest)
+                  .filter((digest): digest is string => digest !== undefined)
+              : undefined;
+          if (evidenceRefs !== undefined) {
+            const digests = new Set(
+              predecessor.findings
+                .map((finding) => finding.artifactDigest)
+                .filter((digest): digest is string => digest !== undefined),
+            );
+            for (const ref of evidenceRefs) {
+              if (!digests.has(ref)) throw new Error(`recovery evidence ref is not a predecessor finding digest: ${ref}`);
+            }
+          }
+          recovery = {
+            predecessorLineageId: predecessor.id,
+            predecessorRevision: revisionFor(predecessor),
+            disposition: input.disposition as RecoveryDisposition,
+            reason: input.dispositionReason as string,
+            actor: input.actor as string,
+            ...(input.disposition === 'escalated' && input.maintainerAuthorization !== undefined
+              ? { maintainerAuthorization: input.maintainerAuthorization }
+              : {}),
+            consumedCorrectionAttempts:
+              input.disposition === 'scope_changed' && predecessorSpentAttempt ? 1 : 0,
+            consumedCorrectionLines:
+              input.disposition === 'scope_changed' ? (predecessor.correctionActualLines ?? 0) : 0,
+            ...(evidenceRefs !== undefined && evidenceRefs.length > 0 ? { evidenceRefs } : {}),
+          };
+        }
         const review = createReviewInDomain({
           id: newId(),
           taskId: input.taskId,
@@ -443,6 +525,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           originalChangedLines: originalLinesOf(captured),
           correctionBudget: correctionBudgetFor(originalLinesOf(captured)),
           correctionBudgetPolicy: CORRECTION_BUDGET_POLICY,
+          ...(recovery !== undefined ? { recovery } : {}),
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));

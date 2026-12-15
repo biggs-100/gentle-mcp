@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 
 import type { ReviewModePreference } from './review-mode.js';
-import type { Review } from './review.js';
+import type { RecoveryProvenance, Review } from './review.js';
 import type { Task } from './task.js';
 
 export type HostKind = 'claude' | 'opencode';
@@ -40,6 +40,22 @@ export interface ProjectState {
   readonly reviewMode?: ReviewModePreference;
 }
 
+function cloneRecoveryValue(recovery: RecoveryProvenance): RecoveryProvenance {
+  return {
+    predecessorLineageId: recovery.predecessorLineageId,
+    predecessorRevision: recovery.predecessorRevision,
+    disposition: recovery.disposition,
+    reason: recovery.reason,
+    actor: recovery.actor,
+    ...(recovery.maintainerAuthorization !== undefined
+      ? { maintainerAuthorization: recovery.maintainerAuthorization }
+      : {}),
+    consumedCorrectionAttempts: recovery.consumedCorrectionAttempts,
+    consumedCorrectionLines: recovery.consumedCorrectionLines,
+    ...(recovery.evidenceRefs !== undefined ? { evidenceRefs: [...recovery.evidenceRefs] } : {}),
+  };
+}
+
 function cloneTasks(tasks: readonly Task[]): Task[] {
   return tasks.map((task) => ({ ...task, evidence: task.evidence.map((item) => ({ ...item })) }));
 }
@@ -54,7 +70,9 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
       ...event,
       ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
       ...(event.agentEscalation !== undefined ? { agentEscalation: { ...event.agentEscalation } } : {}),
+      ...(event.recovery !== undefined ? { recovery: cloneRecoveryValue(event.recovery) } : {}),
     })),
+    ...(review.recovery !== undefined ? { recovery: cloneRecoveryValue(review.recovery) } : {}),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
@@ -287,6 +305,114 @@ function parseAgentEscalation(value: unknown, at: string): NonNullable<Review['a
     throw invalid(`${at} requires an item from 1 to 6 and a non-empty bounded reason`);
   }
   return { item: value.item, reason };
+}
+
+const RECOVERY_DISPOSITIONS = new Set(['scope_changed', 'invalidated', 'escalated']);
+
+/**
+ * The narrow recovery-provenance rule (ADR 0027), duplicated from review.ts
+ * `validateRecoveryProvenance` exactly like the other review rules here:
+ * predecessor differs from the successor's own id, revision is a non-negative
+ * integer, reason is trimmed non-blank within 500 UTF-8 bytes, actor within
+ * 200 characters, escalated requires maintainer authorization (present only
+ * there), evidence refs are escalated-only 64-hex digests, attempts are 0..1,
+ * lines are 0..correctionBudget, zero attempts spend zero lines, and only
+ * scope_changed may preserve a consumed attempt. Returns the trimmed copy.
+ */
+function parseRecovery(
+  value: unknown,
+  at: string,
+  ownLineageId: string,
+  correctionBudget: number | undefined,
+): RecoveryProvenance {
+  if (!isRecord(value)) throw invalid(`${at} must be an object`);
+  if (correctionBudget === undefined) throw invalid(`${at} requires correctionBudget`);
+  if (
+    typeof value.predecessorLineageId !== 'string' ||
+    value.predecessorLineageId.trim().length === 0 ||
+    value.predecessorLineageId === ownLineageId
+  ) {
+    throw invalid(`${at}.predecessorLineageId must be non-blank and differ from the successor lineage`);
+  }
+  if (
+    typeof value.predecessorRevision !== 'number' ||
+    !Number.isInteger(value.predecessorRevision) ||
+    value.predecessorRevision < 0
+  ) {
+    throw invalid(`${at}.predecessorRevision must be a non-negative integer`);
+  }
+  if (typeof value.disposition !== 'string' || !RECOVERY_DISPOSITIONS.has(value.disposition)) {
+    throw invalid(`${at}.disposition is invalid`);
+  }
+  const disposition = value.disposition as RecoveryProvenance['disposition'];
+  const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
+  if (reason.length === 0 || new TextEncoder().encode(reason).length > 500) {
+    throw invalid(`${at}.reason must be non-blank and at most 500 UTF-8 bytes`);
+  }
+  const actor = typeof value.actor === 'string' ? value.actor.trim() : '';
+  if (actor.length === 0 || actor.length > 200) {
+    throw invalid(`${at}.actor must be non-blank and at most 200 characters`);
+  }
+  let maintainerAuthorization: string | undefined;
+  if (value.maintainerAuthorization !== undefined) {
+    const trimmed = typeof value.maintainerAuthorization === 'string' ? value.maintainerAuthorization.trim() : '';
+    if (
+      disposition !== 'escalated' ||
+      trimmed.length === 0 ||
+      new TextEncoder().encode(trimmed).length > 500
+    ) {
+      throw invalid(`${at}.maintainerAuthorization is only valid on an escalated recovery and must be non-blank and at most 500 UTF-8 bytes`);
+    }
+    maintainerAuthorization = trimmed;
+  }
+  if (disposition === 'escalated' && maintainerAuthorization === undefined) {
+    throw invalid(`${at}.maintainerAuthorization is required for an escalated recovery`);
+  }
+  let evidenceRefs: string[] | undefined;
+  if (value.evidenceRefs !== undefined) {
+    if (
+      disposition !== 'escalated' ||
+      !Array.isArray(value.evidenceRefs) ||
+      value.evidenceRefs.length === 0 ||
+      value.evidenceRefs.some((ref) => typeof ref !== 'string' || !/^[0-9a-f]{64}$/i.test(ref))
+    ) {
+      throw invalid(`${at}.evidenceRefs are only valid on an escalated recovery and must be non-empty 64-character hex digests`);
+    }
+    evidenceRefs = [...(value.evidenceRefs as string[])];
+  }
+  if (
+    typeof value.consumedCorrectionAttempts !== 'number' ||
+    !Number.isInteger(value.consumedCorrectionAttempts) ||
+    value.consumedCorrectionAttempts < 0 ||
+    value.consumedCorrectionAttempts > 1
+  ) {
+    throw invalid(`${at}.consumedCorrectionAttempts must be an integer from 0 to 1`);
+  }
+  if (
+    typeof value.consumedCorrectionLines !== 'number' ||
+    !Number.isInteger(value.consumedCorrectionLines) ||
+    value.consumedCorrectionLines < 0 ||
+    value.consumedCorrectionLines > correctionBudget
+  ) {
+    throw invalid(`${at}.consumedCorrectionLines must be a non-negative integer within the successor correction budget`);
+  }
+  if (value.consumedCorrectionAttempts === 0 && value.consumedCorrectionLines !== 0) {
+    throw invalid(`${at}.consumedCorrectionLines must be 0 when no correction attempt was consumed`);
+  }
+  if (value.consumedCorrectionAttempts > 0 && disposition !== 'scope_changed') {
+    throw invalid(`${at}.consumedCorrectionAttempts may only be preserved by a scope_changed recovery`);
+  }
+  return {
+    predecessorLineageId: value.predecessorLineageId,
+    predecessorRevision: value.predecessorRevision,
+    disposition,
+    reason,
+    actor,
+    ...(maintainerAuthorization !== undefined ? { maintainerAuthorization } : {}),
+    consumedCorrectionAttempts: value.consumedCorrectionAttempts,
+    consumedCorrectionLines: value.consumedCorrectionLines,
+    ...(evidenceRefs !== undefined ? { evidenceRefs } : {}),
+  };
 }
 
 function parseRisk(value: unknown, at: string): Review['risk'] {
@@ -757,6 +883,11 @@ function parseReviews(value: unknown): Review[] {
         throw invalid(`${itemAt}.correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
       }
       const agentEscalation = item.agentEscalation !== undefined ? parseAgentEscalation(item.agentEscalation, `${itemAt}.agentEscalation`) : undefined;
+      let eventRecovery: RecoveryProvenance | undefined;
+      if (item.recovery !== undefined) {
+        if (item.kind !== 'started') throw invalid(`${itemAt}.recovery is only valid on the started event`);
+        eventRecovery = parseRecovery(item.recovery, `${itemAt}.recovery`, entry.id as string, correctionBudget);
+      }
       if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
         throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
       }
@@ -797,6 +928,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: item.correctionBudgetPolicy as string } : {}),
         ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
         ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
+        ...(eventRecovery !== undefined ? { recovery: eventRecovery } : {}),
         hash: item.hash,
       };
     });
@@ -855,6 +987,19 @@ function parseReviews(value: unknown): Review[] {
       }
       if (evidence.length === 0) throw invalid(`${at}: selectedLenses requires an evidence chain`);
     }
+    let recovery: RecoveryProvenance | undefined;
+    if (entry.recovery !== undefined) {
+      recovery = parseRecovery(entry.recovery, `${at}.recovery`, entry.id as string, correctionBudget);
+      const startedRecovery = evidence[0]?.recovery;
+      if (
+        startedRecovery === undefined ||
+        JSON.stringify(cloneRecoveryValue(startedRecovery)) !== JSON.stringify(cloneRecoveryValue(recovery))
+      ) {
+        throw invalid(`${at}.recovery must agree with the started evidence event`);
+      }
+    } else if (evidence[0]?.recovery !== undefined) {
+      throw invalid(`${at}.recovery must agree with the started evidence event`);
+    }
     return {
       id: entry.id,
       ...(entry.taskId !== undefined ? { taskId: entry.taskId as string } : {}),
@@ -875,6 +1020,7 @@ function parseReviews(value: unknown): Review[] {
       ...(originalChangedLines !== undefined ? { originalChangedLines } : {}),
       ...(correctionBudget !== undefined ? { correctionBudget } : {}),
       ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
+      ...(recovery !== undefined ? { recovery } : {}),
       ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
       ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
       createdAt: entry.createdAt,

@@ -13,6 +13,42 @@ export type FindingSeverity = 'blocker' | 'warning' | 'suggestion';
 export type ReviewStatus = 'capturing' | 'verdict_ready' | 'correcting' | 'acknowledged' | 'abandoned' | 'invalidated';
 export type ReviewVerdict = 'approved' | 'changes_requested';
 
+/**
+ * Recovery disposition (ADR 0027), ported from gentle-ai's compact recovery
+ * provenance (`RecoveryDisposition` in `internal/reviewtransaction/compact.go`):
+ * a superseding review declares why the predecessor is being replaced.
+ */
+export type RecoveryDisposition = 'scope_changed' | 'invalidated' | 'escalated';
+
+/** The closed disposition set, mirroring the upstream enum. */
+export const RECOVERY_DISPOSITIONS: readonly RecoveryDisposition[] = ['scope_changed', 'invalidated', 'escalated'];
+
+/** Mirrors upstream `MaxCompactCorrectionAttempts`: one correction attempt per lineage. */
+export const MAX_RECOVERY_CORRECTION_ATTEMPTS = 1;
+
+/**
+ * Frozen recovery provenance (ADR 0027), mirroring upstream
+ * `CompactRecoveryProvenance`: the predecessor generation, its revision, the
+ * declared disposition, reason and actor, plus the correction accounting the
+ * predecessor already spent. `RecoveredAt` upstream is not a separate field
+ * here: it is the successor started event's `at` timestamp. In this lite model
+ * a generation's unique identity is its review id (the shared `lineageId` is
+ * the chain id every generation inherits), so `predecessorLineageId` names the
+ * predecessor review id and validation refuses it equalling the successor's
+ * own review id.
+ */
+export interface RecoveryProvenance {
+  readonly predecessorLineageId: string;
+  readonly predecessorRevision: number;
+  readonly disposition: RecoveryDisposition;
+  readonly reason: string;
+  readonly actor: string;
+  readonly maintainerAuthorization?: string;
+  readonly consumedCorrectionAttempts: number;
+  readonly consumedCorrectionLines: number;
+  readonly evidenceRefs?: readonly string[];
+}
+
 export interface ReviewRisk {
   readonly tier: RiskTier;
   readonly reasons: readonly string[];
@@ -90,6 +126,8 @@ export interface ReviewEvidenceEvent {
   readonly originalChangedLines?: number;
   readonly correctionBudget?: number;
   readonly correctionBudgetPolicy?: string;
+  /** Frozen recovery provenance; present only on the started event (ADR 0027). */
+  readonly recovery?: RecoveryProvenance;
 }
 
 export interface ReviewReceipt {
@@ -122,6 +160,8 @@ export interface Review {
   readonly correctionBudgetPolicy?: string;
   readonly correctionBaseline?: Readonly<Record<string, string>>;
   readonly correctionActualLines?: number;
+  /** Declared recovery provenance when this review superseded another (ADR 0027). */
+  readonly recovery?: RecoveryProvenance;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -363,6 +403,157 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 type EvidenceDraft = Omit<ReviewEvidenceEvent, 'seq' | 'prevHash' | 'hash'>;
 
+/** The recovery byte bound: reason and maintainer authorization are at most 500 UTF-8 bytes. */
+const RECOVERY_TEXT_MAX_BYTES = 500;
+/** The recovery actor bound: at most 200 characters, like every other attested identity here. */
+const RECOVERY_ACTOR_MAX_CHARS = 200;
+
+/**
+ * Deep copy of recovery provenance in fixed key order. The fixed order is what
+ * the evidence hash commits to, so a stored copy and its started-event copy
+ * hash identically regardless of the caller's key order.
+ */
+function cloneRecovery(recovery: RecoveryProvenance): RecoveryProvenance {
+  return {
+    predecessorLineageId: recovery.predecessorLineageId,
+    predecessorRevision: recovery.predecessorRevision,
+    disposition: recovery.disposition,
+    reason: recovery.reason,
+    actor: recovery.actor,
+    ...(recovery.maintainerAuthorization !== undefined
+      ? { maintainerAuthorization: recovery.maintainerAuthorization }
+      : {}),
+    consumedCorrectionAttempts: recovery.consumedCorrectionAttempts,
+    consumedCorrectionLines: recovery.consumedCorrectionLines,
+    ...(recovery.evidenceRefs !== undefined ? { evidenceRefs: [...recovery.evidenceRefs] } : {}),
+  };
+}
+
+/**
+ * Validate and normalize recovery provenance, mirroring upstream
+ * `compact.go` validation (ADR 0027): the predecessor lineage differs from the
+ * successor's own lineage, its revision is a non-negative integer, reason and
+ * actor are non-blank and bounded, escalated requires maintainer authorization,
+ * evidence refs are escalated-only, consumed attempts are 0..1 and consumed
+ * lines 0..successorBudget, zero attempts spend zero lines, and only
+ * scope_changed may preserve a consumed attempt. `ownLineageId`/`successorBudget`
+ * may be null when only the shape is being parsed (evidence events are parsed
+ * before the review's budget is known); the stored review is always fully
+ * validated by its callers against both.
+ */
+function normalizeRecoveryProvenance(
+  value: unknown,
+  ownLineageId: string | null,
+  successorBudget: number | null,
+  fail: (reason: string) => Error,
+): RecoveryProvenance {
+  if (!isRecord(value)) throw fail('recovery must be an object');
+  if (
+    typeof value.predecessorLineageId !== 'string' ||
+    value.predecessorLineageId.trim().length === 0 ||
+    (ownLineageId !== null && value.predecessorLineageId === ownLineageId)
+  ) {
+    throw fail('recovery.predecessorLineageId must be non-blank and differ from the successor lineage');
+  }
+  if (
+    typeof value.predecessorRevision !== 'number' ||
+    !Number.isInteger(value.predecessorRevision) ||
+    value.predecessorRevision < 0
+  ) {
+    throw fail('recovery.predecessorRevision must be a non-negative integer');
+  }
+  if (
+    typeof value.disposition !== 'string' ||
+    !RECOVERY_DISPOSITIONS.includes(value.disposition as RecoveryDisposition)
+  ) {
+    throw fail('recovery.disposition is invalid');
+  }
+  const disposition = value.disposition as RecoveryDisposition;
+  const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
+  if (reason.length === 0 || new TextEncoder().encode(reason).length > RECOVERY_TEXT_MAX_BYTES) {
+    throw fail('recovery.reason must be non-blank and at most 500 UTF-8 bytes');
+  }
+  const actor = typeof value.actor === 'string' ? value.actor.trim() : '';
+  if (actor.length === 0 || actor.length > RECOVERY_ACTOR_MAX_CHARS) {
+    throw fail('recovery.actor must be non-blank and at most 200 characters');
+  }
+  let maintainerAuthorization: string | undefined;
+  if (value.maintainerAuthorization !== undefined) {
+    const trimmed = typeof value.maintainerAuthorization === 'string' ? value.maintainerAuthorization.trim() : '';
+    if (
+      disposition !== 'escalated' ||
+      trimmed.length === 0 ||
+      new TextEncoder().encode(trimmed).length > RECOVERY_TEXT_MAX_BYTES
+    ) {
+      throw fail('recovery.maintainerAuthorization is only valid on an escalated recovery and must be non-blank and at most 500 UTF-8 bytes');
+    }
+    maintainerAuthorization = trimmed;
+  }
+  if (disposition === 'escalated' && maintainerAuthorization === undefined) {
+    throw fail('recovery.maintainerAuthorization is required for an escalated recovery');
+  }
+  let evidenceRefs: string[] | undefined;
+  if (value.evidenceRefs !== undefined) {
+    if (
+      disposition !== 'escalated' ||
+      !Array.isArray(value.evidenceRefs) ||
+      value.evidenceRefs.length === 0 ||
+      value.evidenceRefs.some((ref) => typeof ref !== 'string' || !SHA256_RE.test(ref))
+    ) {
+      throw fail('recovery.evidenceRefs are only valid on an escalated recovery and must be non-empty 64-character hex digests');
+    }
+    evidenceRefs = [...(value.evidenceRefs as string[])];
+  }
+  if (
+    typeof value.consumedCorrectionAttempts !== 'number' ||
+    !Number.isInteger(value.consumedCorrectionAttempts) ||
+    value.consumedCorrectionAttempts < 0 ||
+    value.consumedCorrectionAttempts > MAX_RECOVERY_CORRECTION_ATTEMPTS
+  ) {
+    throw fail('recovery.consumedCorrectionAttempts must be an integer from 0 to 1');
+  }
+  const consumedCorrectionAttempts = value.consumedCorrectionAttempts;
+  if (
+    typeof value.consumedCorrectionLines !== 'number' ||
+    !Number.isInteger(value.consumedCorrectionLines) ||
+    value.consumedCorrectionLines < 0 ||
+    (successorBudget !== null && value.consumedCorrectionLines > successorBudget)
+  ) {
+    throw fail('recovery.consumedCorrectionLines must be a non-negative integer within the successor correction budget');
+  }
+  const consumedCorrectionLines = value.consumedCorrectionLines;
+  if (consumedCorrectionAttempts === 0 && consumedCorrectionLines !== 0) {
+    throw fail('recovery.consumedCorrectionLines must be 0 when no correction attempt was consumed');
+  }
+  if (consumedCorrectionAttempts > 0 && disposition !== 'scope_changed') {
+    throw fail('recovery.consumedCorrectionAttempts may only be preserved by a scope_changed recovery');
+  }
+  return {
+    predecessorLineageId: value.predecessorLineageId,
+    predecessorRevision: value.predecessorRevision,
+    disposition,
+    reason,
+    actor,
+    ...(maintainerAuthorization !== undefined ? { maintainerAuthorization } : {}),
+    consumedCorrectionAttempts,
+    consumedCorrectionLines,
+    ...(evidenceRefs !== undefined ? { evidenceRefs } : {}),
+  };
+}
+
+/**
+ * Validate frozen recovery provenance against the successor's own lineage and
+ * correction budget (ADR 0027), mirroring upstream `compact.go` §844-870.
+ * Throws a plain error naming the offending field.
+ */
+export function validateRecoveryProvenance(
+  recovery: RecoveryProvenance,
+  ownLineageId: string,
+  successorBudget: number,
+): void {
+  normalizeRecoveryProvenance(recovery, ownLineageId, successorBudget, (reason) => new Error(reason));
+}
+
 function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string {
   const payload: Record<string, unknown> = {
     seq: event.seq,
@@ -397,6 +588,8 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.originalChangedLines !== undefined) payload.originalChangedLines = event.originalChangedLines;
   if (event.correctionBudget !== undefined) payload.correctionBudget = event.correctionBudget;
   if (event.correctionBudgetPolicy !== undefined) payload.correctionBudgetPolicy = event.correctionBudgetPolicy;
+  // Recovery is committed last, present-only, in fixed key order (ADR 0027).
+  if (event.recovery !== undefined) payload.recovery = cloneRecovery(event.recovery);
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -442,6 +635,7 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.originalChangedLines !== undefined ? { originalChangedLines: draft.originalChangedLines } : {}),
     ...(draft.correctionBudget !== undefined ? { correctionBudget: draft.correctionBudget } : {}),
     ...(draft.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: draft.correctionBudgetPolicy } : {}),
+    ...(draft.recovery !== undefined ? { recovery: cloneRecovery(draft.recovery) } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -481,7 +675,8 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.agentEscalation === undefined &&
       review.originalChangedLines === undefined &&
       review.correctionBudget === undefined &&
-      review.correctionBudgetPolicy === undefined
+      review.correctionBudgetPolicy === undefined &&
+      review.recovery === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -565,6 +760,23 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (review.originalChangedLines === undefined) return false;
     if (review.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) return false;
     if (review.correctionBudget !== correctionBudgetFor(review.originalChangedLines)) return false;
+  }
+  // The frozen recovery provenance (ADR 0027) agrees with the started event in
+  // both directions, lives only there, and re-validates against the stored
+  // lineage and budget: a hand edit to the stored disposition, reason or
+  // consumed accounting breaks verification instead of rewriting the recovery.
+  if (evidence.slice(1).some((event) => event.recovery !== undefined)) return false;
+  if (startedEvent.recovery !== undefined || review.recovery !== undefined) {
+    if (startedEvent.recovery === undefined || review.recovery === undefined) return false;
+    if (JSON.stringify(cloneRecovery(startedEvent.recovery)) !== JSON.stringify(cloneRecovery(review.recovery))) {
+      return false;
+    }
+    if (review.correctionBudget === undefined) return false;
+    try {
+      validateRecoveryProvenance(review.recovery, review.id, review.correctionBudget);
+    } catch {
+      return false;
+    }
   }
 
   let cursor = 1;
@@ -812,6 +1024,7 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       ...(review.originalChangedLines !== undefined ? { originalChangedLines: review.originalChangedLines } : {}),
       ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
       ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
+      ...(review.recovery !== undefined ? { recovery: cloneRecovery(review.recovery) } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -905,7 +1118,9 @@ export function cloneReview(review: Review): Review {
       ...event,
       ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
       ...(event.agentEscalation !== undefined ? { agentEscalation: { ...event.agentEscalation } } : {}),
+      ...(event.recovery !== undefined ? { recovery: cloneRecovery(event.recovery) } : {}),
     })),
+    ...(review.recovery !== undefined ? { recovery: cloneRecovery(review.recovery) } : {}),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
@@ -1134,6 +1349,7 @@ export function createReview(input: {
   originalChangedLines?: number;
   correctionBudget?: number;
   correctionBudgetPolicy?: string;
+  recovery?: RecoveryProvenance;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -1224,6 +1440,22 @@ export function createReview(input: {
       );
     }
   }
+  // Recovery provenance (ADR 0027) is frozen at start and validated against
+  // the new review's own id and correction budget: consumed correction lines
+  // are bounded by the successor budget, so a recovery without a frozen
+  // budget has nothing to bound them against and refuses.
+  let recovery: RecoveryProvenance | undefined;
+  if (input.recovery !== undefined) {
+    if (input.correctionBudget === undefined) {
+      throw new Error('invalid review: recovery requires correctionBudget');
+    }
+    recovery = normalizeRecoveryProvenance(
+      input.recovery,
+      input.id,
+      input.correctionBudget,
+      (reason) => new Error(`invalid review: ${reason}`),
+    );
+  }
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -1249,6 +1481,7 @@ export function createReview(input: {
         ...(input.originalChangedLines !== undefined ? { originalChangedLines: input.originalChangedLines } : {}),
         ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
         ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
+        ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
       }),
     ],
     status: 'capturing',
@@ -1259,6 +1492,7 @@ export function createReview(input: {
     ...(input.originalChangedLines !== undefined ? { originalChangedLines: input.originalChangedLines } : {}),
     ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
     ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
+    ...(recovery !== undefined ? { recovery: cloneRecovery(recovery) } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -1498,6 +1732,14 @@ export function sealReview(review: Review, now: string): Review {
 }
 
 export function startCorrection(review: Review, now: string, baseline?: Record<string, string>): Review {
+  // One correction attempt per lineage (ADR 0027): a scope_changed recovery
+  // that preserved the predecessor's consumed attempt has already spent this
+  // lineage's single round, so the successor cannot spend another.
+  if ((review.recovery?.consumedCorrectionAttempts ?? 0) >= 1) {
+    throw new Error(
+      'correction round already consumed by predecessor recovery: the lineage already spent its one correction attempt',
+    );
+  }
   if ((review.evidence ?? []).some((event) => event.kind === 'correction_started')) {
     throw new Error('correction round already applied to this review');
   }
@@ -2050,6 +2292,14 @@ function validateEvidenceEvents(
         throw fail(`${at}.${field} must be a string of 1..2000 trimmed characters`);
       }
     }
+    // Recovery lives only on the started event; its own-lineage/budget binding
+    // is checked by validateReviewShape once the budget is parsed, so here
+    // only the shape and internal accounting rules apply.
+    let recovery: RecoveryProvenance | undefined;
+    if (entry.recovery !== undefined) {
+      if (entry.kind !== 'started') throw fail(`${at}.recovery is only valid on the started event`);
+      recovery = normalizeRecoveryProvenance(entry.recovery, null, null, (reason) => fail(`${at}.${reason}`));
+    }
     return {
       seq: entry.seq,
       kind: entry.kind as ReviewEvidenceKind,
@@ -2091,6 +2341,7 @@ function validateEvidenceEvents(
         : {}),
       ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
       ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
+      ...(recovery !== undefined ? { recovery } : {}),
       hash: entry.hash,
     };
   });
@@ -2293,6 +2544,26 @@ export function validateReviewShape(value: unknown): Review {
     }
     if (evidence.length === 0) throw fail('correctionBudget requires an evidence chain');
   }
+  // Frozen recovery provenance (ADR 0027), duplicated in project-state.ts:
+  // present only beside a frozen correction budget and an evidence chain, and
+  // the stored copy must agree with the started event in both directions.
+  let recovery: RecoveryProvenance | undefined;
+  if (value.recovery !== undefined) {
+    if (correctionBudget === undefined) throw fail('recovery requires correctionBudget');
+    if (evidence.length === 0) throw fail('recovery requires an evidence chain');
+    recovery = normalizeRecoveryProvenance(value.recovery, value.id as string, correctionBudget, (reason) =>
+      fail(reason),
+    );
+    const startedRecovery = evidence[0].recovery;
+    if (
+      startedRecovery === undefined ||
+      JSON.stringify(cloneRecovery(startedRecovery)) !== JSON.stringify(cloneRecovery(recovery))
+    ) {
+      throw fail('recovery must agree with the started evidence event');
+    }
+  } else if (evidence[0]?.recovery !== undefined) {
+    throw fail('recovery must agree with the started evidence event');
+  }
   let correctionBaseline: Record<string, string> | undefined;
   if (value.correctionBaseline !== undefined) {
     if (!isRecord(value.correctionBaseline)) throw fail('correctionBaseline must be a record of string to string');
@@ -2414,6 +2685,7 @@ export function validateReviewShape(value: unknown): Review {
     ...(originalChangedLines !== undefined ? { originalChangedLines } : {}),
     ...(correctionBudget !== undefined ? { correctionBudget } : {}),
     ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
+    ...(recovery !== undefined ? { recovery } : {}),
     ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
     ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
     createdAt: value.createdAt,
