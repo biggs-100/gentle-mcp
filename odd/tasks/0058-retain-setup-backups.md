@@ -9,7 +9,7 @@ R1 · "Retain setup backups with a bounded policy and restore any retained snaps
 ## Done when
 
 ## Steps
-- [ ] T1 · Retain setup backups with a bounded policy and restore any retained snapshot on demand   R1 · S1
+- [x] T1 · Retain setup backups with a bounded policy and restore any retained snapshot on demand   R1 · S1 · tree:52241c94db666b72c4fa51c087bacfbbfaf0dba9
 
 ## History
 L1 · "Retain setup backups with a bounded policy and restore any retained snapshot on demand"
