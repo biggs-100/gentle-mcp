@@ -8,7 +8,7 @@ R1 · "Prove review_execute end to end over stdio with GENTLE_MCP_LENS_EXECUTOR 
 ## Done when
 
 ## Steps
-- [ ] T1 · Prove review_execute end to end over stdio with GENTLE_MCP_LENS_EXECUTOR configured   R1
+- [x] T1 · Prove review_execute end to end over stdio with GENTLE_MCP_LENS_EXECUTOR configured   R1 · tree:42ac79f668f83b591a8e41bde3773745e42621f5
 
 ## History
 L1 · "Prove review_execute end to end over stdio with GENTLE_MCP_LENS_EXECUTOR configured"
