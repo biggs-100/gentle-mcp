@@ -784,6 +784,18 @@ export function verifyReviewEvidence(review: Review): boolean {
   return true;
 }
 
+/**
+ * The review revision is its evidence length, because every domain mutation
+ * appends exactly one hash-linked event: the length is therefore a monotonic,
+ * tamper-evident revision with no stored counter to migrate or forge. CAS
+ * callers pass the revision they observed (via review_status) as
+ * expectedRevision, and a mutation whose observed revision no longer matches
+ * is refused before anything is applied.
+ */
+export function revisionFor(review: Review): number {
+  return (review.evidence ?? []).length;
+}
+
 function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
   const chain: ReviewEvidenceEvent[] = [];
   chain.push(

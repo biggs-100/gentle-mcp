@@ -16,6 +16,7 @@ import {
   type ReviewModeScope,
   type ReviewModeStatus,
 } from '../domain/review-mode.js';
+import { reviewStatusFor, type ReviewStatusView } from '../domain/status.js';
 import {
   assessRisk,
   correctionBudgetFor,
@@ -37,7 +38,9 @@ import {
   capturedLenses,
   cloneReview,
   lensPlanFor,
+  MAX_CORRECTION_CONTEXT_LINES,
   receiptIdFor,
+  revisionFor,
   createReview as createReviewInDomain,
   frozenManifestMoved,
   invalidateReview as invalidateReviewInDomain,
@@ -86,6 +89,7 @@ export interface ReviewSummary {
   frozenFileCount: number;
   findingsCount: number;
   evidenceCount: number;
+  revision: number;
   evidenceTipHash?: string;
   evidenceVerified: boolean;
   burned: boolean;
@@ -131,6 +135,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     frozenFileCount: (review.frozenFiles ?? []).length,
     findingsCount: review.findings.length,
     evidenceCount: (review.evidence ?? []).length,
+    revision: revisionFor(review),
     ...((review.evidence ?? []).length > 0
       ? { evidenceTipHash: review.evidence[review.evidence.length - 1].hash }
       : {}),
@@ -173,6 +178,21 @@ export interface CaptureFindingInput {
   line?: number;
   message: string;
   attestedBy?: string;
+  expectedRevision?: number;
+}
+
+/**
+ * Compare-and-swap guard (ADR 0025): when a caller passes the revision it
+ * observed via review_status, a mutation that arrives after another mutation
+ * moved the review is refused inside the lock, before the domain transition,
+ * and stores nothing. Omitting expectedRevision keeps the pre-CAS behaviour.
+ */
+function assertRevision(review: Review, expectedRevision: number | undefined): void {
+  if (expectedRevision !== undefined && expectedRevision !== revisionFor(review)) {
+    throw new Error(
+      `revision conflict: expected revision ${expectedRevision} but current revision is ${revisionFor(review)}`,
+    );
+  }
 }
 
 function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
@@ -493,10 +513,63 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       };
     },
 
+    /**
+     * STATUS negotiation (ADR 0025): derive the sole next transition and the
+     * current revision for an existing review, or for a fresh candidate when
+     * no reviewId names one. Read-only: nothing is written. For a correcting
+     * review the correction-budget flags are measured against a recapture
+     * exactly as validateCorrection measures them (changed cited paths since
+     * the correction-start snapshot); the context flag counts the recaptured
+     * lineCount of those changed cited paths.
+     */
+    async status(
+      projectRoot: string,
+      input: { reviewId?: string; baseRef?: string } = {},
+    ): Promise<ReviewStatusView & { reviewId?: string }> {
+      const mode = modeStatus(projectRoot);
+      if (input.reviewId !== undefined) {
+        const review = cloneReview(findReview(loadExisting(projectRoot, input.reviewId), input.reviewId));
+        let correctionBudgetExceeded: boolean | undefined;
+        let correctionContextExceeded: boolean | undefined;
+        if (review.status === 'correcting') {
+          const recaptured = await captureDiff(projectRoot, review.baseRef);
+          const changed = new Set(changedFrozenPaths(review, recaptured.frozenFiles ?? []));
+          const changedCited = blockerCitedPaths(review).filter((path) => changed.has(path));
+          if (review.correctionBaseline !== undefined && review.correctionBudget !== undefined) {
+            const measured = await changedLinesSinceSnapshot(projectRoot, review.correctionBaseline, changedCited);
+            const actual = Object.values(measured).reduce((sum, lines) => sum + lines, 0);
+            correctionBudgetExceeded = actual > review.correctionBudget;
+          }
+          const recapturedByPath = new Map((recaptured.frozenFiles ?? []).map((file) => [file.path, file]));
+          const contextLines = changedCited.reduce(
+            (sum, path) => sum + (recapturedByPath.get(path)?.lineCount ?? 0),
+            0,
+          );
+          correctionContextExceeded = contextLines > MAX_CORRECTION_CONTEXT_LINES;
+        }
+        return {
+          ...reviewStatusFor({
+            mode,
+            review,
+            ...(correctionBudgetExceeded !== undefined ? { correctionBudgetExceeded } : {}),
+            ...(correctionContextExceeded !== undefined ? { correctionContextExceeded } : {}),
+          }),
+          reviewId: review.id,
+        };
+      }
+      const captured = await captureDiff(projectRoot, input.baseRef);
+      assessRisk(captured.frozenFiles ?? []);
+      return reviewStatusFor({
+        mode,
+        fresh: { diffSha256: captured.diffSha256, filesChangedCount: captured.filesChanged.length },
+      });
+    },
+
     capture(projectRoot: string, reviewId: string, input: CaptureFindingInput): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
         const timestamp = now();
         const finding: Finding = {
           lens: input.lens,
@@ -516,11 +589,12 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     refute(
       projectRoot: string,
       reviewId: string,
-      input: { findingIndex: number; by: string; reason: string; path?: string; line?: number },
+      input: { findingIndex: number; by: string; reason: string; path?: string; line?: number; expectedRevision?: number },
     ): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
         const updated = refuteFindingInDomain(review, input.findingIndex, {
           by: input.by,
           reason: input.reason,
@@ -533,7 +607,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async seal(projectRoot: string, reviewId: string): Promise<Review> {
+    async seal(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
       // Pre-validate with the domain (capturing + all-lenses completeness),
       // then recapture, then RELOAD and re-validate on the fresh copy: a
       // blocker captured during the recapture window must be the finding
@@ -550,6 +624,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, expectedRevision);
         assertSealable(review);
         // Legacy reviews persisted before frozen manifests existed have an
         // empty manifest; for those the diff hash alone governs (ADR 0009).
@@ -565,7 +640,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async startCorrection(projectRoot: string, reviewId: string): Promise<Review> {
+    async startCorrection(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
       // Snapshot before the lock, mirroring seal's capture-first flow: the
       // blocker-cited files are hashed to git blobs now so the correction's
       // actual changed lines can be measured against exactly this content at
@@ -589,6 +664,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, expectedRevision);
         const updated = startCorrectionInDomain(review, now(), baseline);
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
@@ -598,11 +674,12 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     markAddressed(
       projectRoot: string,
       reviewId: string,
-      input: { findingIndex: number; by: string },
+      input: { findingIndex: number; by: string; expectedRevision?: number },
     ): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
         const updated = markFindingAddressedInDomain(review, input.findingIndex, {
           by: input.by,
           now: now(),
@@ -612,7 +689,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async validateCorrection(projectRoot: string, reviewId: string): Promise<Review> {
+    async validateCorrection(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
       const assertCorrectable = (candidate: Review): void => {
         if (candidate.status !== 'correcting') {
           throw new Error(`cannot validate correction on a ${candidate.status} review`);
@@ -640,6 +717,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, expectedRevision);
         assertCorrectable(review);
         const updated = validateCorrectionInDomain(
           review,
@@ -652,10 +730,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    ack(projectRoot: string, reviewId: string, by?: string): Review {
+    ack(projectRoot: string, reviewId: string, by?: string, expectedRevision?: number): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, expectedRevision);
         const updated = acknowledgeReviewInDomain(review, { now: now(), by });
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
@@ -667,10 +746,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      * required reason. An acknowledged review — and its approved receipt —
      * can never be released this way; the domain guard refuses it.
      */
-    abandon(projectRoot: string, reviewId: string, input: { reason: string; by?: string }): Review {
+    abandon(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision?: number }): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
         const updated = abandonReviewInDomain(review, { reason: input.reason, by: input.by, now: now() });
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
@@ -682,10 +762,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      * only the started evidence event. The lighter release verb — it destroys
      * nothing admitted, so a reason suffices.
      */
-    invalidate(projectRoot: string, reviewId: string, input: { reason: string; by?: string }): Review {
+    invalidate(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision?: number }): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
+        assertRevision(review, input.expectedRevision);
         const updated = invalidateReviewInDomain(review, { reason: input.reason, by: input.by, now: now() });
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);

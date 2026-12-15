@@ -10,7 +10,7 @@ distribution. The MCP
 server exposes `health`, `project_init`, `setup_status`, the
 evidence-gated task tools (`task_create`, `task_list`, `task_get`,
 `task_transition`, `task_attach_evidence`), the lite review tools
-(`review_start`, `review_assess`, `review_coverage`, `review_capture`, `review_refute`, `review_seal`,
+(`review_start`, `review_assess`, `review_coverage`, `review_mode`, `review_status`, `review_capture`, `review_refute`, `review_seal`,
 `review_correction_start`, `review_finding_addressed`,
 `review_correction_validate`, `review_ack`, `review_get`, `review_list`), and the skill/context tools (`skills_list`,
 `skills_get`, `context_get`) plus the SEP-2640 skills protocol surface
@@ -193,6 +193,15 @@ root), while an unknown id or an already acknowledged review is rejected.
 Acknowledging an approved review attaches a `receipt {id, verdict,
 acknowledgedAt, diffSha256, lineageId}` whose id is a deterministic sha256
 of the review id, diff fingerprint, verdict and acknowledgement instant.
+`review_status {projectPath?, reviewId?, baseRef?}` derives the sole next
+transition and the current revision read-only (ADR 0025): `execute` names
+the next operation bound to `{reviewId, lineageId, diffSha256, revision}`,
+`collect` names the lens inputs still missing, and `stop` names why no
+command is derived (broken evidence, terminal states, correction budgets,
+a disabled review mode on a fresh candidate, or an empty candidate). The
+revision is the evidence length — every mutation appends exactly one
+hash-linked event — and mutating tools accept it as optional
+`expectedRevision`, refusing a stale caller before anything is stored.
 `review_coverage {projectPath?, baseRef?}` answers the delivery-gate
 question read-only: it captures the current diff and reports whether an
 acknowledged approved review covers the same fingerprint and an equivalent

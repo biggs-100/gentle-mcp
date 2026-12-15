@@ -81,7 +81,7 @@ describe('MCP server over stdio', () => {
     const { list, call } = await callOverStdio();
     const names = (list.result?.tools ?? []).map((tool: any) => tool.name);
     assert.ok(names.includes('health'), `tools/list names: ${JSON.stringify(names)}`);
-    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
+    for (const tool of ['review_start', 'review_assess', 'review_coverage', 'review_mode', 'review_status', 'review_capture', 'review_refute', 'review_seal', 'review_correction_start', 'review_finding_addressed', 'review_correction_validate', 'review_ack', 'review_abandon', 'review_invalidate', 'review_get', 'review_list']) {
       assert.ok(names.includes(tool), `tools/list must include ${tool}: ${JSON.stringify(names)}`);
     }
     assert.notEqual(call.result?.isError, true, JSON.stringify(call));
@@ -2104,6 +2104,90 @@ describe('review tools over stdio', () => {
       assert.equal(coverage.parsed?.ok, true, JSON.stringify(coverage.result));
       assert.equal(coverage.parsed.coverage.covered, true, 'a refused release must not disturb the approved receipt');
       assert.equal(coverage.parsed.coverage.reviewId, reviewId);
+    });
+  });
+
+  test('review_status derives the next transition for a fresh candidate and mid-review', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const fresh = await call('review_status', { projectPath: project });
+      assert.equal(fresh.parsed?.ok, true, JSON.stringify(fresh.result));
+      assert.equal(fresh.parsed.status.transition.kind, 'execute');
+      assert.equal(fresh.parsed.status.transition.reasonCode, 'fresh_target_ready');
+      assert.equal(fresh.parsed.status.transition.execute.operation, 'review.start');
+      assert.equal(fresh.parsed.status.transition.execute.binding.revision, 0);
+      assert.equal(fresh.parsed.status.revision, 0);
+
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      const reviewId = started.parsed.review.id as string;
+      assert.equal(started.parsed.review.revision, 1, 'review_start summary carries revision = evidence length');
+
+      const midReview = await call('review_status', { projectPath: project, reviewId });
+      assert.equal(midReview.parsed?.ok, true, JSON.stringify(midReview.result));
+      assert.equal(midReview.parsed.status.transition.kind, 'collect');
+      assert.equal(midReview.parsed.status.transition.reasonCode, 'lens_capture_required');
+      assert.equal(midReview.parsed.status.revision, 1);
+      assert.equal(midReview.parsed.status.reviewId, reviewId);
+      assert.ok(
+        midReview.parsed.status.transition.collect.inputs.length > 0,
+        'collect names the missing lens inputs',
+      );
+    });
+  });
+
+  test('review_capture with a stale expectedRevision conflicts and stores nothing; current revision succeeds and increments', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      const reviewId = started.parsed.review.id as string;
+      const beforeRevision = started.parsed.review.revision as number;
+      assert.equal(beforeRevision, 1);
+
+      const stale = await call('review_capture', {
+        projectPath: project,
+        reviewId,
+        lens: 'risk',
+        severity: 'warning',
+        path: 'app.sh',
+        line: 1,
+        message: 'risk pass complete',
+        expectedRevision: beforeRevision + 5,
+      });
+      assert.equal(stale.result?.isError, true, JSON.stringify(stale.result));
+      assert.equal(stale.parsed?.ok, false);
+      assert.match(String(stale.parsed?.error), /revision conflict/);
+
+      const afterStale = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(afterStale.parsed.review.findings.length, 0, 'a revision-conflicted capture stores nothing');
+      assert.equal(afterStale.parsed.review.revision, beforeRevision);
+
+      const captured = await call('review_capture', {
+        projectPath: project,
+        reviewId,
+        lens: 'risk',
+        severity: 'warning',
+        path: 'app.sh',
+        line: 1,
+        message: 'risk pass complete',
+        expectedRevision: beforeRevision,
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      assert.equal(captured.parsed.review.revision, beforeRevision + 1, 'capture increments revision by exactly 1');
+      assert.equal(captured.parsed.review.evidence.length, beforeRevision + 1);
+
+      const listed = await call('review_list', { projectPath: project });
+      const summary = listed.parsed.reviews.find((r: any) => r.id === reviewId);
+      assert.equal(summary.revision, beforeRevision + 1, 'summary revision tracks the evidence length');
     });
   });
 });

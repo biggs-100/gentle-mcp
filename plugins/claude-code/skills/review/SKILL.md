@@ -54,6 +54,11 @@ The server enforces the state machine; the findings are yours.
    Acknowledging records the outcome; it does not fix code and does not
    transition any linked task.
 
+`review_status` derives the next transition and the current revision from
+state (execute the named operation, collect the named lens inputs, or stop
+with a reason), and mutations may pass that revision as `expectedRevision`
+so a stale caller is refused storing nothing.
+
 Every transition appends to a hash-linked evidence chain on the review
 (`started`, one `finding_captured` per finding interleaved with one
 `finding_refuted` per refuted blocker, `sealed`, then the optional

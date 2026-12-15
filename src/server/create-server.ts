@@ -231,6 +231,7 @@ const reviewSchema = z.object({
   frozenFiles: z.array(frozenFileSchema),
   findings: z.array(reviewFindingSchema),
   evidence: z.array(reviewEvidenceEventSchema),
+  revision: z.number().int(),
   status: reviewStatusSchema,
   verdict: z.enum(['approved', 'changes_requested']).optional(),
   risk: reviewRiskSchema.optional(),
@@ -276,6 +277,7 @@ const reviewSummarySchema = z.object({
   frozenFileCount: z.number(),
   findingsCount: z.number(),
   evidenceCount: z.number(),
+  revision: z.number().int(),
   evidenceTipHash: z.string().optional(),
   evidenceVerified: z.boolean(),
   burned: z.boolean(),
@@ -342,6 +344,47 @@ const reviewCoverageOutputSchema = z.union([
   }),
   toolErrorSchema,
 ]);
+const reviewStatusViewSchema = z.object({
+  transition: z.object({
+    kind: z.enum(['execute', 'collect', 'stop']),
+    reasonCode: z.string(),
+    execute: z
+      .object({
+        operation: z.string(),
+        binding: z.object({
+          reviewId: z.string().optional(),
+          lineageId: z.string().optional(),
+          diffSha256: z.string(),
+          revision: z.number().int(),
+        }),
+      })
+      .optional(),
+    collect: z
+      .object({
+        inputs: z.array(
+          z.object({ name: z.string(), operation: z.string(), lens: reviewLensSchema.optional() }),
+        ),
+      })
+      .optional(),
+    continuation: z.string().optional(),
+  }),
+  revision: z.number().int(),
+  forecast: z.object({
+    horizon: z.enum(['partial', 'terminal']),
+    steps: z.array(z.object({ operation: z.string(), reasonCode: z.string() })),
+  }),
+  reviewId: z.string().optional(),
+});
+const reviewStatusOutputSchema = z.union([
+  z.object({ ok: z.literal(true), status: reviewStatusViewSchema }),
+  toolErrorSchema,
+]);
+const expectedRevisionField = z
+  .number()
+  .int()
+  .min(0)
+  .optional()
+  .describe('Optional compare-and-swap guard: the review revision observed via review_status; a mismatch refuses the mutation storing nothing');
 const reviewModeOutputSchema = z.union([
   z.object({
     ok: z.literal(true),
@@ -366,6 +409,11 @@ const taskListOutputSchema = z.union([
  * schemas deliberately omit it while the serialized text would otherwise
  * carry it through.
  */
+/** Full review payloads carry their revision (evidence length, ADR 0025) beside the evidence chain. */
+function withRevision(review: any): any {
+  return { ...review, revision: (review.evidence ?? []).length };
+}
+
 function stripCorrectionBaseline(payload: Record<string, unknown>): Record<string, unknown> {
   const review = payload.review;
   if (review !== null && typeof review === 'object' && !Array.isArray(review) && 'correctionBaseline' in review) {
@@ -736,6 +784,27 @@ export function createServer(
   );
 
   server.registerTool(
+    'review_status',
+    {
+      description: 'Derive the sole next review transition and current revision (STATUS negotiation, ADR 0025): execute names the complete next operation bound to the revision, collect names the lens inputs still missing, and stop names why no command is derived. Without reviewId it derives the fresh-candidate transition (start, empty-scope stop, or mode-off stop). Read-only: mutations may pass the returned revision as expectedRevision.',
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+      inputSchema: z.object({
+        projectPath: projectPathField,
+        reviewId: z.string().optional(),
+        baseRef: z.string().optional(),
+      }),
+      outputSchema: reviewStatusOutputSchema,
+    },
+    async ({ projectPath, reviewId, baseRef }) => {
+      try {
+        return success({ status: await reviews.status(resolve(projectPath ?? process.cwd()), { reviewId, baseRef }) });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
     'review_capture',
     {
       description: 'Capture one review finding for a lens (risk, readability, reliability, resilience), in a separate pass per lens. Only valid while the review is capturing; findings are append-only. Admission binds the finding to the review frozen subject, so the server recomputes its artifact digest and a mismatched supplied digest is refused storing nothing.',
@@ -749,20 +818,22 @@ export function createServer(
         line: z.number().int().optional(),
         message: z.string(),
         attestedBy: z.string().max(200).optional().describe('Identity of the isolated lens session that produced this finding'),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, lens, severity, path, line, message, attestedBy }) => {
+    async ({ projectPath, reviewId, lens, severity, path, line, message, attestedBy, expectedRevision }) => {
       try {
         return success({
-          review: reviews.capture(resolve(projectPath ?? process.cwd()), reviewId, {
+          review: withRevision(reviews.capture(resolve(projectPath ?? process.cwd()), reviewId, {
             lens,
             severity,
             path,
             line,
             message,
             attestedBy,
-          }),
+            expectedRevision,
+          })),
         });
       } catch (error) {
         return failure(error);
@@ -783,19 +854,21 @@ export function createServer(
         reason: z.string(),
         path: z.string().optional(),
         line: z.number().int().min(1).optional(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, findingIndex, by, reason, path, line }) => {
+    async ({ projectPath, reviewId, findingIndex, by, reason, path, line, expectedRevision }) => {
       try {
         return success({
-          review: reviews.refute(resolve(projectPath ?? process.cwd()), reviewId, {
+          review: withRevision(reviews.refute(resolve(projectPath ?? process.cwd()), reviewId, {
             findingIndex,
             by,
             reason,
             path,
             line,
-          }),
+            expectedRevision,
+          })),
         });
       } catch (error) {
         return failure(error);
@@ -811,12 +884,13 @@ export function createServer(
       inputSchema: z.object({
         projectPath: projectPathField,
         reviewId: z.string(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId }) => {
+    async ({ projectPath, reviewId, expectedRevision }) => {
       try {
-        return success({ review: await reviews.seal(resolve(projectPath ?? process.cwd()), reviewId) });
+        return success({ review: withRevision(await reviews.seal(resolve(projectPath ?? process.cwd()), reviewId, expectedRevision)) });
       } catch (error) {
         return failure(error);
       }
@@ -831,12 +905,13 @@ export function createServer(
       inputSchema: z.object({
         projectPath: projectPathField,
         reviewId: z.string(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId }) => {
+    async ({ projectPath, reviewId, expectedRevision }) => {
       try {
-        return success({ review: await reviews.startCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
+        return success({ review: withRevision(await reviews.startCorrection(resolve(projectPath ?? process.cwd()), reviewId, expectedRevision)) });
       } catch (error) {
         return failure(error);
       }
@@ -853,13 +928,14 @@ export function createServer(
         reviewId: z.string(),
         findingIndex: z.number().int().min(0),
         by: z.string(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, findingIndex, by }) => {
+    async ({ projectPath, reviewId, findingIndex, by, expectedRevision }) => {
       try {
         return success({
-          review: reviews.markAddressed(resolve(projectPath ?? process.cwd()), reviewId, { findingIndex, by }),
+          review: withRevision(reviews.markAddressed(resolve(projectPath ?? process.cwd()), reviewId, { findingIndex, by, expectedRevision })),
         });
       } catch (error) {
         return failure(error);
@@ -875,12 +951,13 @@ export function createServer(
       inputSchema: z.object({
         projectPath: projectPathField,
         reviewId: z.string(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId }) => {
+    async ({ projectPath, reviewId, expectedRevision }) => {
       try {
-        return success({ review: await reviews.validateCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
+        return success({ review: withRevision(await reviews.validateCorrection(resolve(projectPath ?? process.cwd()), reviewId, expectedRevision)) });
       } catch (error) {
         return failure(error);
       }
@@ -896,12 +973,13 @@ export function createServer(
         projectPath: projectPathField,
         reviewId: z.string(),
         by: z.string().optional(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, by }) => {
+    async ({ projectPath, reviewId, by, expectedRevision }) => {
       try {
-        return success({ review: reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, by) });
+        return success({ review: withRevision(reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, by, expectedRevision)) });
       } catch (error) {
         return failure(error);
       }
@@ -918,12 +996,13 @@ export function createServer(
         reviewId: z.string(),
         reason: z.string().min(1),
         by: z.string().optional(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, reason, by }) => {
+    async ({ projectPath, reviewId, reason, by, expectedRevision }) => {
       try {
-        return success({ review: reviews.abandon(resolve(projectPath ?? process.cwd()), reviewId, { reason, by }) });
+        return success({ review: withRevision(reviews.abandon(resolve(projectPath ?? process.cwd()), reviewId, { reason, by, expectedRevision })) });
       } catch (error) {
         return failure(error);
       }
@@ -940,12 +1019,13 @@ export function createServer(
         reviewId: z.string(),
         reason: z.string().min(1),
         by: z.string().optional(),
+        expectedRevision: expectedRevisionField,
       }),
       outputSchema: reviewOutputSchema,
     },
-    async ({ projectPath, reviewId, reason, by }) => {
+    async ({ projectPath, reviewId, reason, by, expectedRevision }) => {
       try {
-        return success({ review: reviews.invalidate(resolve(projectPath ?? process.cwd()), reviewId, { reason, by }) });
+        return success({ review: withRevision(reviews.invalidate(resolve(projectPath ?? process.cwd()), reviewId, { reason, by, expectedRevision })) });
       } catch (error) {
         return failure(error);
       }
@@ -965,7 +1045,7 @@ export function createServer(
     },
     async ({ projectPath, reviewId }) => {
       try {
-        return success({ review: reviews.get(resolve(projectPath ?? process.cwd()), reviewId) });
+        return success({ review: withRevision(reviews.get(resolve(projectPath ?? process.cwd()), reviewId)) });
       } catch (error) {
         return failure(error);
       }
