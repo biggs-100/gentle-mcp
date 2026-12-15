@@ -8,7 +8,7 @@ R1 · "Freeze the review policy content and hash into every new review"
 ## Done when
 
 ## Steps
-- [ ] T1 · Freeze the review policy content and hash into every new review   R1
+- [x] T1 · Freeze the review policy content and hash into every new review   R1 · tree:7ac6ae226f12df61e59244f91e010f7f82a70a39
 
 ## History
 L1 · "Freeze the review policy content and hash into every new review"
