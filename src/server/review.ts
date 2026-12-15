@@ -178,17 +178,22 @@ export interface CaptureFindingInput {
   line?: number;
   message: string;
   attestedBy?: string;
-  expectedRevision?: number;
+  expectedRevision: number;
 }
 
 /**
- * Compare-and-swap guard (ADR 0025): when a caller passes the revision it
- * observed via review_status, a mutation that arrives after another mutation
- * moved the review is refused inside the lock, before the domain transition,
- * and stores nothing. Omitting expectedRevision keeps the pre-CAS behaviour.
+ * Compare-and-swap guard (ADR 0025, required by ADR 0026): every mutation
+ * must pass the revision it observed via review_status (the STATUS binding
+ * revision, or the last summary revision). A missing or malformed
+ * expectedRevision, or one that no longer matches after another mutation
+ * moved the review, is refused inside the lock, before the domain
+ * transition, and stores nothing.
  */
-function assertRevision(review: Review, expectedRevision: number | undefined): void {
-  if (expectedRevision !== undefined && expectedRevision !== revisionFor(review)) {
+function assertRevision(review: Review, expectedRevision: number): void {
+  if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 0) {
+    throw new Error('expectedRevision is required: call review_status and pass the binding revision');
+  }
+  if (expectedRevision !== revisionFor(review)) {
     throw new Error(
       `revision conflict: expected revision ${expectedRevision} but current revision is ${revisionFor(review)}`,
     );
@@ -589,7 +594,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     refute(
       projectRoot: string,
       reviewId: string,
-      input: { findingIndex: number; by: string; reason: string; path?: string; line?: number; expectedRevision?: number },
+      input: { findingIndex: number; by: string; reason: string; path?: string; line?: number; expectedRevision: number },
     ): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
@@ -607,7 +612,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async seal(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
+    async seal(projectRoot: string, reviewId: string, expectedRevision: number): Promise<Review> {
       // Pre-validate with the domain (capturing + all-lenses completeness),
       // then recapture, then RELOAD and re-validate on the fresh copy: a
       // blocker captured during the recapture window must be the finding
@@ -640,7 +645,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async startCorrection(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
+    async startCorrection(projectRoot: string, reviewId: string, expectedRevision: number): Promise<Review> {
       // Snapshot before the lock, mirroring seal's capture-first flow: the
       // blocker-cited files are hashed to git blobs now so the correction's
       // actual changed lines can be measured against exactly this content at
@@ -674,7 +679,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     markAddressed(
       projectRoot: string,
       reviewId: string,
-      input: { findingIndex: number; by: string; expectedRevision?: number },
+      input: { findingIndex: number; by: string; expectedRevision: number },
     ): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
@@ -689,7 +694,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    async validateCorrection(projectRoot: string, reviewId: string, expectedRevision?: number): Promise<Review> {
+    async validateCorrection(projectRoot: string, reviewId: string, expectedRevision: number): Promise<Review> {
       const assertCorrectable = (candidate: Review): void => {
         if (candidate.status !== 'correcting') {
           throw new Error(`cannot validate correction on a ${candidate.status} review`);
@@ -730,7 +735,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    ack(projectRoot: string, reviewId: string, by?: string, expectedRevision?: number): Review {
+    ack(projectRoot: string, reviewId: string, expectedRevision: number, by?: string): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
@@ -746,7 +751,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      * required reason. An acknowledged review — and its approved receipt —
      * can never be released this way; the domain guard refuses it.
      */
-    abandon(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision?: number }): Review {
+    abandon(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision: number }): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
@@ -762,7 +767,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      * only the started evidence event. The lighter release verb — it destroys
      * nothing admitted, so a reason suffices.
      */
-    invalidate(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision?: number }): Review {
+    invalidate(projectRoot: string, reviewId: string, input: { reason: string; by?: string; expectedRevision: number }): Review {
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);

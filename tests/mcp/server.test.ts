@@ -928,7 +928,7 @@ async function withReviewSession<T>(fn: (call: (name: string, args: Record<strin
       clientInfo: { name: 'gentle-mcp-test', version: '0.0.0' },
     });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    const call = async (name: string, args: Record<string, unknown>) => {
+    const rawCall = async (name: string, args: Record<string, unknown>) => {
       const res = await send('tools/call', { name, arguments: args });
       const text = res.result?.content?.find((block: any) => block.type === 'text')?.text as string | undefined;
       let parsed: any;
@@ -940,6 +940,35 @@ async function withReviewSession<T>(fn: (call: (name: string, args: Record<strin
         }
       }
       return { result: res.result, error: res.error, parsed };
+    };
+    // Harness helper (ADR 0026): every review mutation requires expectedRevision,
+    // so the session fetches the current revision (review_get summary revision)
+    // and threads it in unless the caller already passed one. Pass
+    // `omitExpectedRevision: true` to exercise the required-field refusal.
+    const MUTATING_TOOLS = new Set([
+      'review_capture', 'review_refute', 'review_seal', 'review_correction_start',
+      'review_finding_addressed', 'review_correction_validate', 'review_ack',
+      'review_abandon', 'review_invalidate',
+    ]);
+    const currentRevision = async (projectPath: string, reviewId: string): Promise<number | undefined> => {
+      const got = await rawCall('review_get', { projectPath, reviewId });
+      const revision = got.parsed?.review?.revision;
+      return typeof revision === 'number' ? revision : undefined;
+    };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const threaded = { ...args };
+      const omit = threaded.omitExpectedRevision === true;
+      delete threaded.omitExpectedRevision;
+      if (
+        !omit &&
+        MUTATING_TOOLS.has(name) &&
+        threaded.expectedRevision === undefined &&
+        typeof threaded.reviewId === 'string'
+      ) {
+        const revision = await currentRevision(String(threaded.projectPath ?? ''), threaded.reviewId);
+        if (revision !== undefined) threaded.expectedRevision = revision;
+      }
+      return rawCall(name, threaded);
     };
     return await fn(call);
   } finally {
@@ -2190,6 +2219,81 @@ describe('review tools over stdio', () => {
       assert.equal(summary.revision, beforeRevision + 1, 'summary revision tracks the evidence length');
     });
   });
+
+  test('review mutation without expectedRevision is refused and stores nothing (ADR 0026)', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      const reviewId = started.parsed.review.id as string;
+      const beforeRevision = started.parsed.review.revision as number;
+
+      const status = await call('review_status', { projectPath: project, reviewId });
+      assert.equal(status.parsed.status.revision, beforeRevision, 'status binding carries the revision mutations must pass');
+
+      const missing = await call('review_capture', {
+        projectPath: project,
+        reviewId,
+        lens: 'risk',
+        severity: 'warning',
+        path: 'app.sh',
+        line: 1,
+        message: 'risk pass complete',
+        omitExpectedRevision: true,
+      });
+      assert.notEqual(missing.parsed?.ok, true, `missing expectedRevision must not succeed: ${JSON.stringify(missing.result)}`);
+      assert.equal(missing.parsed?.ok === false || missing.result?.isError === true, true, JSON.stringify(missing.result));
+
+      const after = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(after.parsed.review.findings.length, 0, 'a mutation without expectedRevision stores nothing');
+      assert.equal(after.parsed.review.revision, beforeRevision, 'revision unchanged after refused mutation');
+    });
+  });
+
+  test('revision increments by exactly 1 per mutation across start-capture-seal-ack when chaining returned revisions', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      let revision = started.parsed.review.revision as number;
+      assert.equal(revision, 1);
+
+      for (const lens of ['risk', 'readability', 'reliability', 'resilience']) {
+        const captured = await call('review_capture', {
+          projectPath: project,
+          reviewId,
+          lens,
+          severity: 'warning',
+          path: 'app.sh',
+          line: 1,
+          message: `${lens} pass complete`,
+          expectedRevision: revision,
+        });
+        assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+        assert.equal(captured.parsed.review.revision, revision + 1, 'capture increments revision by exactly 1');
+        revision = captured.parsed.review.revision;
+      }
+
+      const sealed = await call('review_seal', { projectPath: project, reviewId, expectedRevision: revision });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.revision, revision + 1, 'seal increments revision by exactly 1');
+      revision = sealed.parsed.review.revision;
+
+      const acked = await call('review_ack', { projectPath: project, reviewId, by: 'reviewer', expectedRevision: revision });
+      assert.equal(acked.parsed?.ok, true, JSON.stringify(acked.result));
+      assert.equal(acked.parsed.review.revision, revision + 1, 'ack increments revision by exactly 1');
+    });
+  });
 });
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
@@ -2269,11 +2373,14 @@ describe('review service races and unborn HEAD (built dist services)', () => {
       lensesReason: 'the seal race needs every lens captured',
       consent: { diffSha256: SHA },
     });
-    for (const lens of LENSES) {
-      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    for (const [index, lens] of LENSES.entries()) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete`, expectedRevision: started.revision + index });
     }
-    const sealPromise = reviews.seal(project, started.id);
-    reviews.capture(project, started.id, { lens: 'risk', severity: 'blocker', message: 'late blocker during seal' });
+    // The seal is bound to the revision after the late capture (ADR 0026):
+    // a seal whose expected revision no longer matches inside the lock is
+    // refused, so this caller binds the post-late-capture revision.
+    const sealPromise = reviews.seal(project, started.id, started.revision + 5);
+    reviews.capture(project, started.id, { lens: 'risk', severity: 'blocker', message: 'late blocker during seal', expectedRevision: started.revision + 4 });
     sealGate.resolve({
       diffSha256: SHA,
       filesChanged: ['app.ts'],
@@ -2300,10 +2407,10 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
     assert.equal(started.baseRef, '');
     assert.deepEqual(started.filesChanged, ['staged.sh'], 'unchanged staged content must be fingerprinted at start');
-    for (const lens of LENSES) {
-      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    for (const [index, lens] of LENSES.entries()) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete`, expectedRevision: started.revision + index });
     }
-    const sealed = await reviews.seal(project, started.id);
+    const sealed = await reviews.seal(project, started.id, started.revision + 4);
     assert.equal(sealed.status, 'verdict_ready');
     assert.equal(sealed.verdict, 'approved');
     assert.equal(sealed.baseRef, '');
@@ -2316,11 +2423,11 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const reviews = createReviewService(new JsonStateStore());
     const assessed = await reviews.assess(project);
     const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
-    for (const lens of LENSES) {
-      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    for (const [index, lens] of LENSES.entries()) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete`, expectedRevision: started.revision + index });
     }
     writeFileSync(join(project, 'staged.sh'), '#!/bin/sh\nstaged v2 edited\n');
-    await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
+    await assert.rejects(() => reviews.seal(project, started.id, started.revision + 4), /review is stale: diff changed since capture/);
   });
 
   test('unborn HEAD seal reports stale when changed content is re-staged after capture', async () => {
@@ -2331,12 +2438,12 @@ describe('review service races and unborn HEAD (built dist services)', () => {
     const assessed = await reviews.assess(project);
     const started = await reviews.start(project, { consent: { diffSha256: assessed.diffSha256 } });
     assert.equal(started.baseRef, '');
-    for (const lens of LENSES) {
-      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete` });
+    for (const [index, lens] of LENSES.entries()) {
+      reviews.capture(project, started.id, { lens, severity: 'warning', message: `${lens} pass complete`, expectedRevision: started.revision + index });
     }
     writeFileSync(join(project, 'staged.sh'), '#!/bin/sh\nstaged v2 restaged\n');
     await git(project, 'add', 'staged.sh');
-    await assert.rejects(() => reviews.seal(project, started.id), /review is stale: diff changed since capture/);
+    await assert.rejects(() => reviews.seal(project, started.id, started.revision + 4), /review is stale: diff changed since capture/);
   });
 
   test('context totals: more than ten open reviews carry the full total, truncated flag, and rendered total count', async () => {

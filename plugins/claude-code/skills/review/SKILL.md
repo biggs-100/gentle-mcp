@@ -56,8 +56,11 @@ The server enforces the state machine; the findings are yours.
 
 `review_status` derives the next transition and the current revision from
 state (execute the named operation, collect the named lens inputs, or stop
-with a reason), and mutations may pass that revision as `expectedRevision`
-so a stale caller is refused storing nothing.
+with a reason). Every mutation must pass that binding revision as
+`expectedRevision` (required, ADR 0026): derive it via `review_status`,
+pass it on the mutation, and re-derive after each step — each mutation
+increments the revision by exactly 1, and a missing or stale value is
+refused storing nothing.
 
 Every transition appends to a hash-linked evidence chain on the review
 (`started`, one `finding_captured` per finding interleaved with one

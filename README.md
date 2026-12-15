@@ -200,8 +200,10 @@ the next operation bound to `{reviewId, lineageId, diffSha256, revision}`,
 command is derived (broken evidence, terminal states, correction budgets,
 a disabled review mode on a fresh candidate, or an empty candidate). The
 revision is the evidence length — every mutation appends exactly one
-hash-linked event — and mutating tools accept it as optional
-`expectedRevision`, refusing a stale caller before anything is stored.
+hash-linked event — and mutating tools require it as `expectedRevision`
+(ADR 0026, taken from the `review_status` binding or the last summary
+revision and re-derived after each step), refusing a missing or stale
+caller before anything is stored.
 `review_coverage {projectPath?, baseRef?}` answers the delivery-gate
 question read-only: it captures the current diff and reports whether an
 acknowledged approved review covers the same fingerprint and an equivalent

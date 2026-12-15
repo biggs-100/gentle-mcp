@@ -383,8 +383,7 @@ const expectedRevisionField = z
   .number()
   .int()
   .min(0)
-  .optional()
-  .describe('Optional compare-and-swap guard: the review revision observed via review_status; a mismatch refuses the mutation storing nothing');
+  .describe('Required compare-and-swap guard (ADR 0026): the review revision from the review_status binding (or the last summary revision); a missing or stale value refuses the mutation storing nothing');
 const reviewModeOutputSchema = z.union([
   z.object({
     ok: z.literal(true),
@@ -786,7 +785,7 @@ export function createServer(
   server.registerTool(
     'review_status',
     {
-      description: 'Derive the sole next review transition and current revision (STATUS negotiation, ADR 0025): execute names the complete next operation bound to the revision, collect names the lens inputs still missing, and stop names why no command is derived. Without reviewId it derives the fresh-candidate transition (start, empty-scope stop, or mode-off stop). Read-only: mutations may pass the returned revision as expectedRevision.',
+      description: 'Derive the sole next review transition and current revision (STATUS negotiation, ADR 0025): execute names the complete next operation bound to the revision, collect names the lens inputs still missing, and stop names why no command is derived. Without reviewId it derives the fresh-candidate transition (start, empty-scope stop, or mode-off stop). Read-only: every mutation must pass the returned revision as expectedRevision.',
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -979,7 +978,7 @@ export function createServer(
     },
     async ({ projectPath, reviewId, by, expectedRevision }) => {
       try {
-        return success({ review: withRevision(reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, by, expectedRevision)) });
+        return success({ review: withRevision(reviews.ack(resolve(projectPath ?? process.cwd()), reviewId, expectedRevision, by)) });
       } catch (error) {
         return failure(error);
       }
