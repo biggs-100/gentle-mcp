@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -606,6 +607,191 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
       [...(result.workflowSkillPaths ?? [])].sort(),
       [join(skillsDir, 'workflow', 'SKILL.md'), join(skillsDir, 'workflow', 'references', 'transitions.md')].sort(),
     );
+  });
+
+  test('ledger: setup records sha256 of every wholesale-owned file it installed, never the merged config', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{"other":{"type":"local","command":["x"]}}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    const ledger = state.setups.opencode.installedFiles;
+    assert.ok(Array.isArray(ledger), 'setup state must carry the installedFiles ledger');
+    const byPath = new Map(ledger.map((r: any) => [r.path, r.sha256] as const));
+    // The copied plugin and every copied skill file are owned wholesale.
+    for (const expected of [
+      join(pluginsDir, 'gentle-mcp.ts'),
+      join(base, 'skills', 'workflow', 'SKILL.md'),
+      join(base, 'skills', 'workflow', 'references', 'transitions.md'),
+      join(base, 'skills', 'review', 'SKILL.md'),
+      join(base, 'skills', 'testing', 'SKILL.md'),
+    ]) {
+      assert.ok(byPath.has(expected), `ledger must contain ${expected}`);
+      const digest = createHash('sha256').update(readFileSync(expected)).digest('hex');
+      assert.equal(byPath.get(expected), digest, `ledger hash for ${expected} must be sha256 of the installed bytes`);
+    }
+    assert.ok(!byPath.has(config), 'the merged shared config is not owned wholesale and must never be ledgered');
+  });
+
+  test('ledger: uninstall preserves a user-modified installed skill file and reports it kept-modified', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{"other":{"type":"local","command":["x"]}}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const stateBefore = readJson(join(project, '.gentle-mcp', 'state.json'));
+    const expectedHash = stateBefore.setups.opencode.installedFiles.find((r: any) => r.path.endsWith(join('testing', 'SKILL.md'))).sha256;
+
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    writeFileSync(testingSkill, 'user-edited testing skill\n');
+    const actualHash = createHash('sha256').update(readFileSync(testingSkill)).digest('hex');
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(readFileSync(testingSkill, 'utf8'), 'user-edited testing skill\n', 'user-modified ledgered bytes must survive uninstall byte-identical');
+    assert.deepEqual(out.ledgerKeptModified, [{ path: testingSkill, expectedSha256: expectedHash, actualSha256: actualHash }]);
+    assert.deepEqual(out.skillsKept, ['testing']);
+    // Untouched ledgered files of untouched skills, and the plugin, are removed.
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+    assert.equal(existsSync(join(pluginsDir, 'gentle-mcp.ts')), false);
+    assert.ok(out.ledgerRemoved.includes(join(pluginsDir, 'gentle-mcp.ts')), 'untouched ledgered plugin must be reported removed');
+    assert.ok(out.ledgerRemoved.includes(join(base, 'skills', 'workflow', 'SKILL.md')));
+    assert.deepEqual(out.ledgerAlreadyAbsent, []);
+    // Host config entry removal still works, other servers survive.
+    const parsed = readJson(config);
+    assert.equal(parsed.mcp['gentle-mcp'], undefined);
+    assert.deepEqual(parsed.mcp.other, { type: 'local', command: ['x'] });
+  });
+
+  test('ledger: uninstall keeps a user-modified plugin that still embeds our entrypoint (legacy removed it)', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
+    const edited = `${readFileSync(pluginPath, 'utf8')}// user-added tweak (entrypoint still embedded)\n`;
+    writeFileSync(pluginPath, edited);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(readFileSync(pluginPath, 'utf8'), edited, 'a hash-differing plugin must not be deleted just because it embeds our entrypoint');
+    assert.equal(out.pluginRemoved, false);
+    assert.equal(out.pluginKept, true);
+    assert.deepEqual(out.ledgerKeptModified.map((r: any) => r.path), [pluginPath]);
+    assert.equal(readJson(config).mcp['gentle-mcp'], undefined, 'config entry removal is unaffected by the kept plugin');
+  });
+
+  test('ledger: clean uninstall removes every ledgered file and reports the full removed set', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const ledgerPaths = readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.installedFiles.map((r: any) => r.path);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.ledgerRemoved, ledgerPaths, 'every ledgered file must be reported removed, in ledger order');
+    assert.deepEqual(out.ledgerKeptModified, []);
+    assert.deepEqual(out.ledgerAlreadyAbsent, []);
+    for (const path of ledgerPaths) assert.equal(existsSync(path), false, `${path} must be gone after a clean uninstall`);
+  });
+
+  test('ledger: re-running setup after a user edit refreshes the hash, so uninstall then removes the file', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    writeFileSync(testingSkill, 'user-edited testing skill\n');
+
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0, 're-setup must succeed and overwrite the edited copy');
+    const refreshed = readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.installedFiles.find((r: any) => r.path === testingSkill);
+    assert.equal(refreshed.sha256, createHash('sha256').update(readFileSync(testingSkill)).digest('hex'), 're-setup must re-record the just-written bytes');
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(existsSync(testingSkill), false, 'after re-setup refreshed the ledger, uninstall removes the file');
+    assert.deepEqual(out.ledgerKeptModified, []);
+  });
+
+  test('ledger: a ledgered file already deleted by hand is reported already-absent on uninstall', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    const commitsSkill = join(base, 'skills', 'commits', 'SKILL.md');
+    unlinkSync(commitsSkill);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.ledgerAlreadyAbsent, [commitsSkill]);
+    assert.deepEqual(out.ledgerKeptModified, []);
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'other ledgered files are still removed');
+  });
+
+  test('ledger: legacy state without installedFiles uninstalls exactly as before (per-skill atomic keep, no ledger fields)', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+    // Hand-written legacy fixture: drop the ledger from persisted state.
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const legacy = readJson(statePath);
+    delete legacy.setups.opencode.installedFiles;
+    writeFileSync(statePath, `${JSON.stringify(legacy, null, 2)}\n`);
+    const skillPath = join(base, 'skills', 'workflow', 'SKILL.md');
+    const transitionsPath = join(base, 'skills', 'workflow', 'references', 'transitions.md');
+    const canonicalTransitions = readFileSync(transitionsPath, 'utf8');
+    writeFileSync(skillPath, 'modified by the user\n');
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.ledgerRemoved, undefined, 'a legacy install has no ledger to report');
+    assert.equal(out.ledgerKeptModified, undefined);
+    assert.equal(out.ledgerAlreadyAbsent, undefined);
+    assert.deepEqual(out.skillsKept, ['workflow'], 'legacy behaviour keeps the whole modified skill, byte-identical sibling included');
+    assert.equal(readFileSync(transitionsPath, 'utf8'), canonicalTransitions);
+    assert.equal(existsSync(join(base, 'skills', 'review', 'SKILL.md')), false, 'untouched skills are still removed under legacy state');
+    assert.equal(readJson(config).mcp['gentle-mcp'], undefined);
+  });
+
+  test('ledger: claude setup owns no wholesale files, so its ledger is empty and config entry removal still works', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    writeFileSync(config, '{"theme":"dark","mcpServers":{}}\n');
+    assert.equal(runCli(['setup', 'claude', '--project', project, '--config', config]).status, 0);
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.claude.installedFiles, [], 'claude setup installs only a merged config entry: nothing wholesale to ledger');
+
+    const res = runCli(['uninstall', 'claude', '--project', project, '--config', config]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.ledgerRemoved, []);
+    assert.deepEqual(out.ledgerKeptModified, []);
+    assert.deepEqual(out.ledgerAlreadyAbsent, []);
+    const parsed = readJson(config);
+    assert.equal(parsed.theme, 'dark');
+    assert.equal(parsed.mcpServers['gentle-mcp'], undefined);
   });
 });
 

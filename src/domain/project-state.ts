@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 
+import type { InstalledFileRecord } from './install-ledger.js';
 import type { ReviewModePreference } from './review-mode.js';
 import type { RecoveryProvenance, Review } from './review.js';
 import type { Task } from './task.js';
@@ -27,6 +28,13 @@ export interface HostSetupRecord {
   readonly engram?: EngramSetupRecord;
   readonly codegraph?: ExternalServerRecord;
   readonly context7?: ExternalServerRecord;
+  /**
+   * SHA-256 ownership ledger of the files this setup installed wholesale
+   * (copied plugin/skill files, never the merged shared config). Absent on
+   * state written before the ledger existed: ownership of those installs
+   * cannot be proven retroactively, so uninstall keeps its legacy behaviour.
+   */
+  readonly installedFiles?: InstalledFileRecord[];
 }
 
 export interface ProjectState {
@@ -128,6 +136,9 @@ function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
       : {}),
     ...(record.codegraph !== undefined ? { codegraph: cloneExternal(record.codegraph) } : {}),
     ...(record.context7 !== undefined ? { context7: cloneExternal(record.context7) } : {}),
+    ...(record.installedFiles !== undefined
+      ? { installedFiles: record.installedFiles.map((file) => ({ path: file.path, sha256: file.sha256 })) }
+      : {}),
   };
 }
 
@@ -141,6 +152,13 @@ export function withSetup(state: ProjectState, host: HostKind, record: HostSetup
     ...(record.engram === undefined && existing?.engram !== undefined ? { engram: existing.engram } : {}),
     ...(record.codegraph === undefined && existing?.codegraph !== undefined ? { codegraph: existing.codegraph } : {}),
     ...(record.context7 === undefined && existing?.context7 !== undefined ? { context7: existing.context7 } : {}),
+    // Same rule as the records above: a setup that does not specify a ledger
+    // neither proves nor disproves ownership, so an existing ledger survives
+    // it untouched. Setup itself always passes the ledger it just wrote, so
+    // a real re-setup replaces the hashes with the just-installed bytes.
+    ...(record.installedFiles === undefined && existing?.installedFiles !== undefined
+      ? { installedFiles: existing.installedFiles }
+      : {}),
   };
   return {
     ...state,
@@ -1145,6 +1163,34 @@ function parseExternalServer(value: unknown, at: string): ExternalServerRecord {
   throw invalid(`${at} must carry either command or url`);
 }
 
+/**
+ * Validate persisted installed-file ledger entries (ADR 0038). Lowercase
+ * 64-hex only, and no duplicate paths: like frozenFiles, a repeated path
+ * would prove the same ownership twice. A state written before the ledger
+ * existed has no `installedFiles` key and parses with the field absent.
+ * The rule is duplicated here rather than imported from install-ledger.ts
+ * exactly like the other narrow rules in this file: tests execute this
+ * module directly as TypeScript, where a runtime sibling `.js` import
+ * cannot resolve.
+ */
+function parseInstalledFiles(value: unknown, at: string): InstalledFileRecord[] {
+  if (!Array.isArray(value)) throw invalid(`${at} must be an array`);
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    const atIndex = `${at}[${index}]`;
+    if (!isRecord(entry)) throw invalid(`${atIndex} must be an object`);
+    if (typeof entry.path !== 'string' || entry.path.length === 0) {
+      throw invalid(`${atIndex}.path must be a non-empty string`);
+    }
+    if (seen.has(entry.path)) throw invalid(`duplicate installed file path: ${entry.path}`);
+    seen.add(entry.path);
+    if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+      throw invalid(`${atIndex}.sha256 must be a 64-character lowercase hex digest`);
+    }
+    return { path: entry.path, sha256: entry.sha256 };
+  });
+}
+
 function parseRecord(value: unknown, host: string): HostSetupRecord {
   if (!isRecord(value)) throw invalid(`setups.${host} must be an object`);
   const { configPath, entrypoint, registeredAt } = value;
@@ -1187,6 +1233,8 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
   }
   const codegraph = value.codegraph !== undefined ? parseExternalServer(value.codegraph, `setups.${host}.codegraph`) : undefined;
   const context7 = value.context7 !== undefined ? parseExternalServer(value.context7, `setups.${host}.context7`) : undefined;
+  const installedFiles =
+    value.installedFiles !== undefined ? parseInstalledFiles(value.installedFiles, `setups.${host}.installedFiles`) : undefined;
   return {
     configPath,
     entrypoint,
@@ -1194,6 +1242,7 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
     ...(engram !== undefined ? { engram } : {}),
     ...(codegraph !== undefined ? { codegraph } : {}),
     ...(context7 !== undefined ? { context7 } : {}),
+    ...(installedFiles !== undefined ? { installedFiles } : {}),
   };
 }
 

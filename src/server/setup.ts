@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -11,6 +12,11 @@ import {
   withoutSetup,
   type HostKind,
 } from '../domain/project-state.js';
+import {
+  planUninstall,
+  type InstalledFileRecord,
+  type KeptModifiedFile,
+} from '../domain/install-ledger.js';
 import {
   mergeClaudeConfig,
   mergeOpenCodeConfig,
@@ -78,6 +84,16 @@ export interface SetupResult {
   context7Url?: string;
   codegraphRemoved?: boolean;
   context7Removed?: boolean;
+  /**
+   * Uninstall only, when a SHA-256 ownership ledger was recorded: ledgered
+   * files actually removed in this run, in ledger order. Dry-run removes
+   * nothing, so it reports [] here exactly like skillsRemoved.
+   */
+  ledgerRemoved?: string[];
+  /** Ledgered files whose current bytes differ from the installed bytes: preserved, with both hashes. */
+  ledgerKeptModified?: KeptModifiedFile[];
+  /** Ledgered files that no longer exist on disk. */
+  ledgerAlreadyAbsent?: string[];
 }
 
 const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
@@ -188,6 +204,12 @@ function assertContext7Url(value: string | undefined): string {
     throw new Error(`invalid context7 url: ${url} (must be http or https)`);
   }
   return url;
+}
+
+/** SHA-256 over the exact bytes at `path`. Home-dir files sit outside the
+ * project, so the project-confined evidence hasher cannot be reused here. */
+function sha256FileHex(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
 function backupPathFor(configPath: string, nowIso: string): string {
@@ -397,6 +419,14 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   }
   const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
   const skillPlan = host === 'opencode' ? planSkills(opts, configPath) : [];
+  // Files setup owns wholesale — copied whole, never merged into shared
+  // state: the OpenCode plugin copy and every copied skill file. For the
+  // claude host this list is empty: claude setup writes only a merged entry
+  // into the shared config, and merged bytes are never ledgered.
+  const ledgerPaths: string[] = [
+    ...(plugin ? [plugin.pluginPath] : []),
+    ...skillPlan.map((file) => file.destPath),
+  ];
   const changed = configChanged || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
 
   if (opts.dryRun) {
@@ -423,6 +453,7 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   // Writes, verification and the state save share one try: a failure in any
   // phase (including the writes themselves) rolls every byte back, so a
   // failed setup never leaves live entries without an ownership record.
+  let installedFiles: InstalledFileRecord[] = [];
   const saveRecord = () => {
     // Reload inside the lock: another process may have written tasks or
     // reviews while our verification ran; merge onto that freshest state.
@@ -432,6 +463,9 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       configPath,
       entrypoint,
       registeredAt: nowIso,
+      // Re-setup replaces the ledger with the hashes of the bytes this run
+      // left on disk, so bytes setup just (re)wrote are owned as installed.
+      installedFiles,
       ...(engramCommand !== undefined
         ? {
             engram: {
@@ -472,6 +506,10 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     if (codegraphCommand !== undefined) await verifyCodegraphCommand(codegraphCommand, projectRoot);
     if (context7Url !== undefined) await verifyContext7Command(context7Url);
     if (runPluginSetup) await runEngramPluginSetup(pluginSetupTokens!, projectRoot);
+    // Record the ledger only once every write and verification above has
+    // succeeded, hashing the exact bytes now on disk. A hashing failure
+    // lands in the same catch as any other failure and rolls every byte back.
+    installedFiles = ledgerPaths.map((path) => ({ path, sha256: sha256FileHex(path) }));
     if (store.withLock) store.withLock(projectRoot, saveRecord);
     else saveRecord();
   } catch (error) {
@@ -543,6 +581,19 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     if (name === 'context7') context7Removed = removal.changed;
   }
 
+  // The ownership ledger (ADR 0038), when state recorded one: a ledgered
+  // file whose current SHA-256 differs from the installed bytes is the
+  // user's now and must never be removed, even when a legacy check below
+  // would still call it ours. The ledger only ever vetoes removals the
+  // legacy checks already planned — it never expands the removal set — and
+  // with no ledger (legacy install) nothing here changes today's behaviour.
+  const ledger = currentState?.setups[host]?.installedFiles;
+  const ledgerPlan =
+    ledger !== undefined
+      ? planUninstall(ledger, (path) => (existsSync(path) ? sha256FileHex(path) : null))
+      : undefined;
+  const ledgerKeepModified = new Set(ledgerPlan?.keepModified.map((file) => file.path) ?? []);
+
   let pluginPath: string | undefined;
   let pluginRemoved = false;
   let pluginKept = false;
@@ -552,12 +603,14 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
     if (existsSync(pluginPath)) {
       // Only remove a copy that is verifiably ours (it embeds our entrypoint,
-      // in raw form or JS-escaped as written into the copied plugin file).
+      // in raw form or JS-escaped as written into the copied plugin file) —
+      // and, when the plugin copy is ledgered, only at the installed bytes.
       const content = readFileSync(pluginPath, 'utf8');
       pluginContent = content;
       const escaped = entrypoint.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
-      if (content.includes(entrypoint) || content.includes(escaped)) pluginRemoved = true;
-      else pluginKept = true;
+      const embedded = content.includes(entrypoint) || content.includes(escaped);
+      pluginRemoved = embedded && !ledgerKeepModified.has(pluginPath);
+      pluginKept = !pluginRemoved;
     }
   }
 
@@ -586,8 +639,13 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       if (existingFiles.length === 0) continue;
       const allIdentical = existingFiles.every((file) => readFileSync(file.destPath, 'utf8') === file.desired);
       if (allIdentical) {
-        skillRemovals.push(...existingFiles.map((file) => file.destPath));
-        skillsRemoved.push(skill);
+        // The ledger vetoes individual files inside an otherwise removable
+        // skill; a skill with any surviving file is reported kept, never
+        // half-removed-and-reported-removed.
+        const removable = existingFiles.filter((file) => !ledgerKeepModified.has(file.destPath));
+        skillRemovals.push(...removable.map((file) => file.destPath));
+        if (removable.length === existingFiles.length) skillsRemoved.push(skill);
+        else skillsKept.push(skill);
       } else {
         skillsKept.push(skill);
       }
@@ -595,6 +653,22 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     workflowSkillRemoved = skillsRemoved.includes('workflow');
     workflowSkillKept = skillsKept.includes('workflow');
   }
+
+  // Ledgered files this run will actually remove: hash-matching per the
+  // ledger AND still planned for removal by the legacy checks above, in
+  // ledger order. A hash-matching file the legacy checks keep (an untouched
+  // sibling inside a skill kept whole) is reported through skillsKept, not
+  // as removed.
+  const plannedRemovals = new Set([...skillRemovals, ...(pluginRemoved && pluginPath ? [pluginPath] : [])]);
+  const ledgerRemoveSet = new Set(ledgerPlan?.remove ?? []);
+  const ledgerRemoved =
+    ledgerPlan !== undefined && ledger !== undefined
+      ? ledger.filter((record) => ledgerRemoveSet.has(record.path) && plannedRemovals.has(record.path)).map((record) => record.path)
+      : undefined;
+  const ledgerGroups = (removed: string[]) =>
+    ledgerPlan !== undefined
+      ? { ledgerRemoved: removed, ledgerKeptModified: ledgerPlan.keepModified, ledgerAlreadyAbsent: ledgerPlan.alreadyAbsent }
+      : {};
 
   const changed = configChanged || pluginRemoved || skillRemovals.length > 0;
   if (opts.dryRun) {
@@ -613,6 +687,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       ...(host === 'opencode'
         ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
+      ...ledgerGroups([]),
     };
   }
 
@@ -665,6 +740,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     codegraphRemoved,
     context7Removed,
     ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
+    ...ledgerGroups(ledgerRemoved ?? []),
   };
 }
 
