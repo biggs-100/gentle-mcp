@@ -9,7 +9,7 @@ R1 · "Publish versioned JSON contracts for the review integration surface"
 ## Done when
 
 ## Steps
-- [ ] T1 · Publish versioned JSON contracts for the review integration surface   R1 · S1
+- [x] T1 · Publish versioned JSON contracts for the review integration surface   R1 · S1 · tree:c1458bb05a021e1a91421b0ccbf6183bf6832057
 
 ## History
 L1 · "Publish versioned JSON contracts for the review integration surface"
