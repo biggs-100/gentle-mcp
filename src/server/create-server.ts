@@ -206,6 +206,9 @@ const reviewEvidenceEventSchema = z.object({
   artifactDigest: z.string().optional(),
   refutationDigest: z.string().optional(),
   agentEscalation: agentEscalationSchema.optional(),
+  originalChangedLines: z.number().int().optional(),
+  correctionBudget: z.number().int().optional(),
+  correctionBudgetPolicy: z.string().optional(),
 });
 const artifactSubjectSchema = z.object({
   lens: reviewLensSchema,
@@ -234,6 +237,10 @@ const reviewSchema = z.object({
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
   agentEscalation: agentEscalationSchema.optional(),
+  originalChangedLines: z.number().int().optional(),
+  correctionBudget: z.number().int().optional(),
+  correctionBudgetPolicy: z.string().optional(),
+  correctionActualLines: z.number().int().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -282,6 +289,10 @@ const reviewSummarySchema = z.object({
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
   agentEscalation: agentEscalationSchema.optional(),
+  originalChangedLines: z.number().int().optional(),
+  correctionBudget: z.number().int().optional(),
+  correctionBudgetPolicy: z.string().optional(),
+  correctionActualLines: z.number().int().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -311,6 +322,8 @@ const reviewAssessOutputSchema = z.union([
       requiredLenses: z.array(reviewLensSchema),
       filesChangedCount: z.number(),
       diffSha256: z.string(),
+      originalChangedLines: z.number(),
+      correctionBudget: z.number(),
     }),
   }),
   toolErrorSchema,
@@ -347,8 +360,23 @@ const taskListOutputSchema = z.union([
   toolErrorSchema,
 ]);
 
+/**
+ * The correction blob baseline is internal mechanics (ADR 0024): it lives in
+ * domain/state only and is stripped from every MCP payload here, because the
+ * schemas deliberately omit it while the serialized text would otherwise
+ * carry it through.
+ */
+function stripCorrectionBaseline(payload: Record<string, unknown>): Record<string, unknown> {
+  const review = payload.review;
+  if (review !== null && typeof review === 'object' && !Array.isArray(review) && 'correctionBaseline' in review) {
+    const { correctionBaseline: _correctionBaseline, ...rest } = review as Record<string, unknown>;
+    return { ...payload, review: rest };
+  }
+  return payload;
+}
+
 function success(payload: Record<string, unknown>) {
-  const structuredContent = { ok: true as const, ...payload };
+  const structuredContent = { ok: true as const, ...stripCorrectionBaseline(payload) };
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(structuredContent) }],
     structuredContent,
@@ -553,7 +581,7 @@ export function createServer(
   server.registerTool(
     'review_start',
     {
-      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time.',
+      description: 'Start a lite review: capture the working-tree diff against baseRef (default HEAD), assess its risk tier, and fingerprint it. Passive candidates (documents only) start freely; medium or high candidates refuse until called with consent naming the exact candidate diffSha256 (use review_assess to preview the tier, reasons and hash without writing anything), and the refusal carries the full consent envelope in structuredContent. The medium default is one focus lens (reliability unless focus says otherwise), high runs all four, and an agent may select 1-4 lenses with lensesReason on medium/high candidates. Auto-initializes project state on first use and returns a review summary. Start the review BEFORE fixing findings, so later edits are caught as stale at seal time. The correction budget is frozen at start from the original changed lines (floor_two: half rounded up, capped at 200, at least 2 for a positive candidate; ADR 0024).',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -808,7 +836,7 @@ export function createServer(
     },
     async ({ projectPath, reviewId }) => {
       try {
-        return success({ review: reviews.startCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
+        return success({ review: await reviews.startCorrection(resolve(projectPath ?? process.cwd()), reviewId) });
       } catch (error) {
         return failure(error);
       }

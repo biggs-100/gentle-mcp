@@ -87,6 +87,9 @@ export interface ReviewEvidenceEvent {
   readonly artifactDigest?: string;
   readonly refutationDigest?: string;
   readonly agentEscalation?: AgentEscalation;
+  readonly originalChangedLines?: number;
+  readonly correctionBudget?: number;
+  readonly correctionBudgetPolicy?: string;
 }
 
 export interface ReviewReceipt {
@@ -114,6 +117,11 @@ export interface Review {
   readonly selectedLenses?: readonly ReviewLens[];
   readonly lensSelectionReason?: string;
   readonly agentEscalation?: AgentEscalation;
+  readonly originalChangedLines?: number;
+  readonly correctionBudget?: number;
+  readonly correctionBudgetPolicy?: string;
+  readonly correctionBaseline?: Readonly<Record<string, string>>;
+  readonly correctionActualLines?: number;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -196,6 +204,43 @@ export class CorrectionContextExceededError extends Error {
     this.name = 'CorrectionContextExceededError';
     this.lines = lines;
     this.limit = limit;
+    this.paths = paths;
+  }
+}
+
+/**
+ * Correction budget (ADR 0024), duplicated from risk.ts `correctionBudgetFor`
+ * (see the note on the lens union above): half the original changed lines
+ * rounded up, capped at 200, never below two for a positive candidate. The
+ * policy name `floor_two` is frozen with the budget at start; re-derivation
+ * refuses any other policy.
+ */
+const CORRECTION_BUDGET_POLICY = 'floor_two';
+
+function correctionBudgetFor(originalChangedLines: number): number {
+  const legacy = Math.min(200, Math.ceil(originalChangedLines / 2));
+  return originalChangedLines > 0 && legacy < 2 ? 2 : legacy;
+}
+
+/**
+ * A correction whose actual changed lines (measured between the
+ * correction-start blob snapshot and the validated files) exceed the budget
+ * frozen at start. Refused, never truncated: the change must be reviewed as
+ * smaller candidates instead.
+ */
+export class CorrectionBudgetExceededError extends Error {
+  readonly actualLines: number;
+  readonly budget: number;
+  readonly paths: readonly string[];
+
+  constructor(actualLines: number, budget: number, paths: readonly string[]) {
+    super(
+      `correction exceeds its budget: ${actualLines} changed line(s) across ${paths.length} file(s) (budget ${budget}) - ` +
+        `abandon this review (review_abandon) and review the change as smaller candidates`,
+    );
+    this.name = 'CorrectionBudgetExceededError';
+    this.actualLines = actualLines;
+    this.budget = budget;
     this.paths = paths;
   }
 }
@@ -349,6 +394,9 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.agentEscalation !== undefined) {
     payload.agentEscalation = { item: event.agentEscalation.item, reason: event.agentEscalation.reason };
   }
+  if (event.originalChangedLines !== undefined) payload.originalChangedLines = event.originalChangedLines;
+  if (event.correctionBudget !== undefined) payload.correctionBudget = event.correctionBudget;
+  if (event.correctionBudgetPolicy !== undefined) payload.correctionBudgetPolicy = event.correctionBudgetPolicy;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -391,6 +439,9 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.agentEscalation !== undefined
       ? { agentEscalation: { item: draft.agentEscalation.item, reason: draft.agentEscalation.reason } }
       : {}),
+    ...(draft.originalChangedLines !== undefined ? { originalChangedLines: draft.originalChangedLines } : {}),
+    ...(draft.correctionBudget !== undefined ? { correctionBudget: draft.correctionBudget } : {}),
+    ...(draft.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: draft.correctionBudgetPolicy } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -427,7 +478,10 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.risk === undefined &&
       review.selectedLenses === undefined &&
       review.lensSelectionReason === undefined &&
-      review.agentEscalation === undefined
+      review.agentEscalation === undefined &&
+      review.originalChangedLines === undefined &&
+      review.correctionBudget === undefined &&
+      review.correctionBudgetPolicy === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -481,6 +535,36 @@ export function verifyReviewEvidence(review: Review): boolean {
       return false;
     }
     if (review.risk?.tier !== 'high') return false;
+  }
+  // The frozen correction budget (ADR 0024) agrees with the started event in
+  // both directions, and the stored triple must re-derive: a budget without
+  // its original line count, an unknown policy, or a hand-raised budget
+  // breaks verification instead of widening the correction.
+  if (
+    (startedEvent.originalChangedLines !== undefined || review.originalChangedLines !== undefined) &&
+    startedEvent.originalChangedLines !== review.originalChangedLines
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.correctionBudget !== undefined || review.correctionBudget !== undefined) &&
+    startedEvent.correctionBudget !== review.correctionBudget
+  ) {
+    return false;
+  }
+  if (
+    (startedEvent.correctionBudgetPolicy !== undefined || review.correctionBudgetPolicy !== undefined) &&
+    startedEvent.correctionBudgetPolicy !== review.correctionBudgetPolicy
+  ) {
+    return false;
+  }
+  if (review.correctionBudgetPolicy !== undefined && review.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+    return false;
+  }
+  if (review.correctionBudget !== undefined) {
+    if (review.originalChangedLines === undefined) return false;
+    if (review.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) return false;
+    if (review.correctionBudget !== correctionBudgetFor(review.originalChangedLines)) return false;
   }
 
   let cursor = 1;
@@ -713,6 +797,9 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       ...(review.agentEscalation !== undefined
         ? { agentEscalation: { item: review.agentEscalation.item, reason: review.agentEscalation.reason } }
         : {}),
+      ...(review.originalChangedLines !== undefined ? { originalChangedLines: review.originalChangedLines } : {}),
+      ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
+      ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -810,6 +897,7 @@ export function cloneReview(review: Review): Review {
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
+    ...(review.correctionBaseline !== undefined ? { correctionBaseline: { ...review.correctionBaseline } } : {}),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.risk !== undefined
       ? {
@@ -1031,6 +1119,9 @@ export function createReview(input: {
   selectedLenses?: readonly ReviewLens[];
   lensSelectionReason?: string;
   agentEscalation?: AgentEscalation;
+  originalChangedLines?: number;
+  correctionBudget?: number;
+  correctionBudgetPolicy?: string;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -1096,6 +1187,31 @@ export function createReview(input: {
       throw new Error('invalid review: agentEscalation requires a high risk tier');
     }
   }
+  // The correction budget is guaranteed by the server to equal the floor_two
+  // derivation over the original changed lines; the domain re-derives it here
+  // so a mismatched budget or an unknown policy can never be frozen.
+  if (
+    input.originalChangedLines !== undefined &&
+    (!Number.isInteger(input.originalChangedLines) || input.originalChangedLines < 0)
+  ) {
+    throw new Error('invalid review: originalChangedLines must be a non-negative integer');
+  }
+  if (input.correctionBudgetPolicy !== undefined && input.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+    throw new Error(`invalid review: correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+  }
+  if (input.correctionBudget !== undefined) {
+    if (!Number.isInteger(input.correctionBudget) || input.correctionBudget < 0) {
+      throw new Error('invalid review: correctionBudget must be a non-negative integer');
+    }
+    if (input.originalChangedLines === undefined) {
+      throw new Error('invalid review: correctionBudget requires originalChangedLines');
+    }
+    if (input.correctionBudget !== correctionBudgetFor(input.originalChangedLines)) {
+      throw new Error(
+        `invalid review: correctionBudget must equal the ${CORRECTION_BUDGET_POLICY} correction budget for originalChangedLines`,
+      );
+    }
+  }
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -1118,6 +1234,9 @@ export function createReview(input: {
         ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
         ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
         ...(agentEscalation !== undefined ? { agentEscalation: { ...agentEscalation } } : {}),
+        ...(input.originalChangedLines !== undefined ? { originalChangedLines: input.originalChangedLines } : {}),
+        ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
+        ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
       }),
     ],
     status: 'capturing',
@@ -1125,6 +1244,9 @@ export function createReview(input: {
     ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
     ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
     ...(agentEscalation !== undefined ? { agentEscalation: { ...agentEscalation } } : {}),
+    ...(input.originalChangedLines !== undefined ? { originalChangedLines: input.originalChangedLines } : {}),
+    ...(input.correctionBudget !== undefined ? { correctionBudget: input.correctionBudget } : {}),
+    ...(input.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: input.correctionBudgetPolicy } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -1363,7 +1485,7 @@ export function sealReview(review: Review, now: string): Review {
   };
 }
 
-export function startCorrection(review: Review, now: string): Review {
+export function startCorrection(review: Review, now: string, baseline?: Record<string, string>): Review {
   if ((review.evidence ?? []).some((event) => event.kind === 'correction_started')) {
     throw new Error('correction round already applied to this review');
   }
@@ -1382,6 +1504,26 @@ export function startCorrection(review: Review, now: string): Review {
       throw new Error(`blocker finding ${index} cites no frozen path; correction scope cannot be derived`);
     }
   });
+  // A budgeted review measures its fix against the correction-start blob
+  // snapshot (ADR 0024): every blocker-cited path that exists in the frozen
+  // manifest must have a baseline entry, or the actual-lines measurement at
+  // validation would silently undercount. Legacy reviews carry no budget and
+  // keep the baseline optional.
+  if (review.correctionBudget !== undefined) {
+    const cited = new Set<string>();
+    for (const finding of review.findings) {
+      if (finding.severity === 'blocker' && finding.refutedBy === undefined && finding.path !== undefined) {
+        cited.add(finding.path);
+      }
+    }
+    for (const path of cited) {
+      const frozen = (review.frozenFiles ?? []).find((file) => file.path === path);
+      if (frozen === undefined || frozen.deleted === true) continue;
+      if (baseline?.[path] === undefined) {
+        throw new Error(`correction baseline is incomplete: no snapshot for blocker-cited path: ${path}`);
+      }
+    }
+  }
   const evidence = evidenceForTransition(review);
   const event = appendEvidenceEvent(evidence, {
     kind: 'correction_started',
@@ -1391,6 +1533,7 @@ export function startCorrection(review: Review, now: string): Review {
   });
   return {
     ...cloneReview(review),
+    ...(baseline !== undefined ? { correctionBaseline: { ...baseline } } : {}),
     status: 'correcting',
     evidence: [...evidence, event],
     updatedAt: now,
@@ -1492,6 +1635,7 @@ export function validateCorrection(
   review: Review,
   recaptured: { diffSha256: string; frozenFiles: readonly FrozenFile[] },
   now: string,
+  correctionLinesByPath?: Readonly<Record<string, number>>,
 ): Review {
   if (review.status !== 'correcting') {
     throw new Error(`cannot validate correction on a ${review.status} review`);
@@ -1544,6 +1688,31 @@ export function validateCorrection(
     }
   }
 
+  // The frozen correction budget (ADR 0024): the actual fix size, measured
+  // between the correction-start blob snapshot and the validated files, must
+  // fit the budget derived at start. Legacy reviews carry no budget and skip
+  // this entirely; the context-lines guard below still applies to every
+  // review, because it bounds a different thing (what the validator reads).
+  let correctionActualLines: number | undefined;
+  if (review.correctionBudget !== undefined) {
+    // A changed path without a measurement is never counted as zero: the
+    // budget is only meaningful when every changed cited file was measured
+    // against the correction-start snapshot, so absence fails closed here
+    // instead of silently fitting any rewrite inside the budget.
+    let actual = 0;
+    for (const path of changed) {
+      const measured = correctionLinesByPath?.[path];
+      if (measured === undefined) {
+        throw new Error(`correction actual lines were not measured for changed path: ${path}`);
+      }
+      actual += measured;
+    }
+    if (actual > review.correctionBudget) {
+      throw new CorrectionBudgetExceededError(actual, review.correctionBudget, [...changed]);
+    }
+    correctionActualLines = actual;
+  }
+
   // The evidence is never truncated, so the lines the validator would have to
   // read are a hard budget: a deleted file contributes nothing to read.
   let correctionContextLines = 0;
@@ -1579,6 +1748,7 @@ export function validateCorrection(
     evidence: [...evidence, event],
     status: 'verdict_ready',
     verdict,
+    ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
     updatedAt: now,
   };
 }
@@ -1835,6 +2005,18 @@ function validateEvidenceEvents(
     ) {
       throw fail(`${at}.lensSelectionReason must be a string of 1..500 trimmed characters`);
     }
+    for (const field of ['originalChangedLines', 'correctionBudget'] as const) {
+      const fieldValue = entry[field];
+      if (
+        fieldValue !== undefined &&
+        (typeof fieldValue !== 'number' || !Number.isInteger(fieldValue) || fieldValue < 0)
+      ) {
+        throw fail(`${at}.${field} must be a non-negative integer`);
+      }
+    }
+    if (entry.correctionBudgetPolicy !== undefined && entry.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+      throw fail(`${at}.correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+    }
     for (const field of ['artifactDigest', 'refutationDigest'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue))) {
@@ -1889,6 +2071,11 @@ function validateEvidenceEvents(
               (reason) => fail(`${at}.${reason}`),
             ),
           }
+        : {}),
+      ...(entry.originalChangedLines !== undefined ? { originalChangedLines: entry.originalChangedLines as number } : {}),
+      ...(entry.correctionBudget !== undefined ? { correctionBudget: entry.correctionBudget as number } : {}),
+      ...(entry.correctionBudgetPolicy !== undefined
+        ? { correctionBudgetPolicy: entry.correctionBudgetPolicy as string }
         : {}),
       ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
       ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
@@ -2055,6 +2242,67 @@ export function validateReviewShape(value: unknown): Review {
   // is a hand-edited state, and verification would otherwise rebuild the event
   // from that same tier and agree with itself. Legacy reviews carry neither.
   if (risk !== undefined && evidence.length === 0) throw fail('risk requires an evidence chain');
+  // The frozen correction budget triple (ADR 0024), duplicated in
+  // project-state.ts and pinned by tests on both sides: a present budget
+  // requires its original line count, the floor_two policy, and the exact
+  // re-derived value.
+  let originalChangedLines: number | undefined;
+  if (value.originalChangedLines !== undefined) {
+    if (
+      typeof value.originalChangedLines !== 'number' ||
+      !Number.isInteger(value.originalChangedLines) ||
+      value.originalChangedLines < 0
+    ) {
+      throw fail('originalChangedLines must be a non-negative integer');
+    }
+    originalChangedLines = value.originalChangedLines;
+  }
+  let correctionBudget: number | undefined;
+  if (value.correctionBudget !== undefined) {
+    if (typeof value.correctionBudget !== 'number' || !Number.isInteger(value.correctionBudget) || value.correctionBudget < 0) {
+      throw fail('correctionBudget must be a non-negative integer');
+    }
+    correctionBudget = value.correctionBudget;
+  }
+  let correctionBudgetPolicy: string | undefined;
+  if (value.correctionBudgetPolicy !== undefined) {
+    if (value.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+      throw fail(`correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+    }
+    correctionBudgetPolicy = value.correctionBudgetPolicy as string;
+  }
+  if (correctionBudget !== undefined) {
+    if (originalChangedLines === undefined) throw fail('correctionBudget requires originalChangedLines');
+    if (correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+      throw fail(`correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+    }
+    if (correctionBudget !== correctionBudgetFor(originalChangedLines)) {
+      throw fail(`correctionBudget must equal the ${CORRECTION_BUDGET_POLICY} correction budget for originalChangedLines`);
+    }
+    if (evidence.length === 0) throw fail('correctionBudget requires an evidence chain');
+  }
+  let correctionBaseline: Record<string, string> | undefined;
+  if (value.correctionBaseline !== undefined) {
+    if (!isRecord(value.correctionBaseline)) throw fail('correctionBaseline must be a record of string to string');
+    for (const [path, blob] of Object.entries(value.correctionBaseline)) {
+      if (path.length === 0 || path.startsWith('/') || path.split('/').includes('..')) {
+        throw fail('correctionBaseline keys must be relative paths with no leading / and no .. segments');
+      }
+      if (typeof blob !== 'string') throw fail('correctionBaseline must be a record of string to string');
+    }
+    correctionBaseline = { ...(value.correctionBaseline as Record<string, string>) };
+  }
+  let correctionActualLines: number | undefined;
+  if (value.correctionActualLines !== undefined) {
+    if (
+      typeof value.correctionActualLines !== 'number' ||
+      !Number.isInteger(value.correctionActualLines) ||
+      value.correctionActualLines < 0
+    ) {
+      throw fail('correctionActualLines must be a non-negative integer');
+    }
+    correctionActualLines = value.correctionActualLines;
+  }
   let selectedLenses: ReviewLens[] | undefined;
   if (value.selectedLenses !== undefined) {
     if (
@@ -2151,6 +2399,11 @@ export function validateReviewShape(value: unknown): Review {
     ...(selectedLenses !== undefined ? { selectedLenses } : {}),
     ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
     ...(agentEscalation !== undefined ? { agentEscalation } : {}),
+    ...(originalChangedLines !== undefined ? { originalChangedLines } : {}),
+    ...(correctionBudget !== undefined ? { correctionBudget } : {}),
+    ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
+    ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
+    ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),

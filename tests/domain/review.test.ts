@@ -12,6 +12,7 @@ import { initialState, parseProjectState } from '../../src/domain/project-state.
 import { assessRisk, escalateAssessment, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
   ArtifactAdmissionError,
+  CorrectionBudgetExceededError,
   CorrectionContextExceededError,
   MAX_CORRECTION_CONTEXT_LINES,
   REVIEW_EVIDENCE_GENESIS,
@@ -949,6 +950,213 @@ describe('correction round', () => {
     const validated = validateCorrection(twoPathAddressed(), { diffSha256: NEW_SHA, frozenFiles: [other] }, T_VALIDATED);
     assert.equal(validated.status, 'verdict_ready');
     assert.equal(validated.verdict, 'approved');
+  });
+
+  // A sealed blocker review carrying the frozen floor_two budget: 4 original
+  // changed lines derive a budget of 2 (ADR 0024).
+  function budgetBlockerSealed(): Review {
+    let review = createReview({
+      id: 'r-corr-budget',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts', 'src/other.ts'],
+      frozenFiles: [appFrozen, otherFrozen],
+      originalChangedLines: 4,
+      correctionBudget: 2,
+      correctionBudgetPolicy: 'floor_two',
+      now: NOW,
+    });
+    review = captureFinding(review, finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1 }), LATER);
+    for (const lens of ['readability', 'reliability', 'resilience'] as ReviewLens[]) {
+      review = captureFinding(review, finding(lens), LATER);
+    }
+    return sealReview(review, EVEN_LATER);
+  }
+
+  function budgetAddressed(): Review {
+    const correcting = startCorrection(budgetBlockerSealed(), T_CORRECTION, { 'src/app.ts': 'a'.repeat(40) });
+    return markFindingAddressed(correcting, 0, { by: 'fixer', now: T_ADDRESSED });
+  }
+
+  test('createReview freezes the correction budget fields into the review and its started event', () => {
+    const review = createReview({
+      id: 'r-budget-create',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['src/app.ts'],
+      originalChangedLines: 4,
+      correctionBudget: 2,
+      correctionBudgetPolicy: 'floor_two',
+      now: NOW,
+    });
+    assert.equal(review.originalChangedLines, 4);
+    assert.equal(review.correctionBudget, 2);
+    assert.equal(review.correctionBudgetPolicy, 'floor_two');
+    const started = review.evidence[0];
+    assert.equal(started.kind, 'started');
+    assert.equal(started.originalChangedLines, 4);
+    assert.equal(started.correctionBudget, 2);
+    assert.equal(started.correctionBudgetPolicy, 'floor_two');
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.equal(persisted.reviews[0].originalChangedLines, 4);
+    assert.equal(persisted.reviews[0].correctionBudget, 2);
+    assert.equal(persisted.reviews[0].correctionBudgetPolicy, 'floor_two');
+    assert.equal(persisted.reviews[0].evidence[0].correctionBudget, 2);
+  });
+
+  test('createReview refuses a budget that does not equal the floor_two derivation, and a wrong policy', () => {
+    assert.throws(
+      () =>
+        createReview({
+          id: 'r-budget-bad',
+          baseRef: 'HEAD',
+          diffSha256: SHA,
+          filesChanged: ['src/app.ts'],
+          originalChangedLines: 4,
+          correctionBudget: 3,
+          correctionBudgetPolicy: 'floor_two',
+          now: NOW,
+        }),
+      /correctionBudget/,
+    );
+    assert.throws(
+      () =>
+        createReview({
+          id: 'r-budget-bad-policy',
+          baseRef: 'HEAD',
+          diffSha256: SHA,
+          filesChanged: ['src/app.ts'],
+          originalChangedLines: 4,
+          correctionBudget: 2,
+          correctionBudgetPolicy: 'half',
+          now: NOW,
+        }),
+      /floor_two/,
+    );
+  });
+
+  test('tampering the stored correction budget breaks verification and shape validation', () => {
+    const review = budgetBlockerSealed();
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.equal(verifyReviewEvidence({ ...review, correctionBudget: 99 }), false);
+    assert.equal(verifyReviewEvidence({ ...review, correctionBudgetPolicy: 'half' }), false);
+    assert.equal(verifyReviewEvidence({ ...review, originalChangedLines: 100 }), false);
+    assert.throws(() => validateReviewShape({ ...review, correctionBudget: 99 }), /correctionBudget/);
+    assert.throws(() => validateReviewShape({ ...review, correctionBudgetPolicy: 'half' }), /floor_two/);
+  });
+
+  test('a stored budget without originalChangedLines fails verification and shape validation', () => {
+    const review = budgetBlockerSealed();
+    const stripped: Review = { ...review, originalChangedLines: undefined };
+    assert.equal(verifyReviewEvidence(stripped), false);
+    assert.throws(() => validateReviewShape(stripped), /originalChangedLines/);
+    assert.throws(
+      () =>
+        parseProjectState({
+          schemaVersion: 1,
+          project: { rootPath: '/work/p', name: 'p' },
+          createdAt: NOW,
+          setups: {},
+          tasks: [],
+          reviews: [stripped],
+        }),
+      /originalChangedLines/,
+    );
+  });
+
+  test('startCorrection stores the snapshot baseline on the correcting review', () => {
+    const review = budgetAddressed();
+    assert.deepEqual(review.correctionBaseline, { 'src/app.ts': 'a'.repeat(40) });
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+  });
+
+  test('validateCorrection refuses actual lines over the frozen budget naming abandon, leaving the review unchanged', () => {
+    const input = budgetAddressed();
+    const before = JSON.parse(JSON.stringify(input)) as Review;
+    assert.throws(
+      () =>
+        validateCorrection(
+          input,
+          { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] },
+          T_VALIDATED,
+          { 'src/app.ts': 3 },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof CorrectionBudgetExceededError, `expected CorrectionBudgetExceededError, got: ${String(error)}`);
+        assert.equal(error.name, 'CorrectionBudgetExceededError');
+        assert.equal(error.actualLines, 3);
+        assert.equal(error.budget, 2);
+        assert.deepEqual(error.paths, ['src/app.ts']);
+        assert.equal(
+          error.message,
+          'correction exceeds its budget: 3 changed line(s) across 1 file(s) (budget 2) - ' +
+            'abandon this review (review_abandon) and review the change as smaller candidates',
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(input, before, 'a budget refusal must not mutate the review it was given');
+  });
+
+  test('validateCorrection refuses a changed path with no actual-lines measurement instead of counting it as zero', () => {
+    const input = budgetAddressed();
+    const before = JSON.parse(JSON.stringify(input)) as Review;
+    assert.throws(
+      () =>
+        validateCorrection(
+          input,
+          { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] },
+          T_VALIDATED,
+          {},
+        ),
+      /not measured/,
+    );
+    assert.throws(
+      () =>
+        validateCorrection(input, { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] }, T_VALIDATED),
+      /not measured/,
+    );
+    assert.deepEqual(input, before, 'an unmeasured refusal must not mutate the review it was given');
+  });
+
+  test('startCorrection on a budgeted review requires a complete baseline for blocker-cited paths', () => {
+    assert.throws(() => startCorrection(budgetBlockerSealed(), T_CORRECTION, {}), /baseline/);
+    assert.throws(() => startCorrection(budgetBlockerSealed(), T_CORRECTION), /baseline/);
+  });
+
+  test('validateCorrection at exactly the frozen budget passes and records correctionActualLines', () => {
+    const validated = validateCorrection(
+      budgetAddressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] },
+      T_VALIDATED,
+      { 'src/app.ts': 2 },
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.equal(validated.correctionActualLines, 2);
+    assert.equal(verifyReviewEvidence(validated), true);
+  });
+
+  test('a legacy review without a frozen budget ignores correction line counts (context guard only)', () => {
+    const validated = validateCorrection(
+      addressed(),
+      { diffSha256: NEW_SHA, frozenFiles: [appFixed, otherFrozen] },
+      T_VALIDATED,
+      { 'src/app.ts': 999_999 },
+    );
+    assert.equal(validated.status, 'verdict_ready');
+    assert.equal(validated.verdict, 'approved');
+    assert.equal(validated.correctionActualLines, undefined);
   });
 
   test('validateCorrection rejects a malformed recaptured manifest', () => {

@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
-import { captureDiff as captureDiffAdapter, type CaptureDiff } from '../adapters/git-diff.js';
+import {
+  captureDiff as captureDiffAdapter,
+  changedLinesSinceSnapshot,
+  snapshotBlobs,
+  type CaptureDiff,
+  type DiffCapture,
+} from '../adapters/git-diff.js';
 import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
 import { initialState, withReviewMode, withReviews, type ProjectState } from '../domain/project-state.js';
 import { checkConsent, ConsentRequiredError } from '../domain/consent.js';
@@ -12,6 +18,8 @@ import {
 } from '../domain/review-mode.js';
 import {
   assessRisk,
+  correctionBudgetFor,
+  CORRECTION_BUDGET_POLICY,
   escalateAssessment,
   selectAgentReviewLenses,
   selectReviewLenses,
@@ -44,6 +52,7 @@ import {
   REVIEW_LENSES,
   type Finding,
   type FindingSeverity,
+  type FrozenFile,
   type Review,
   type ReviewCoverage,
   type ReviewLens,
@@ -90,6 +99,10 @@ export interface ReviewSummary {
   selectedLenses?: ReviewLens[];
   lensSelectionReason?: string;
   agentEscalation?: AgentEscalation;
+  originalChangedLines?: number;
+  correctionBudget?: number;
+  correctionBudgetPolicy?: string;
+  correctionActualLines?: number;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -136,6 +149,10 @@ export function summarizeReview(review: Review): ReviewSummary {
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
+    ...(review.originalChangedLines !== undefined ? { originalChangedLines: review.originalChangedLines } : {}),
+    ...(review.correctionBudget !== undefined ? { correctionBudget: review.correctionBudget } : {}),
+    ...(review.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: review.correctionBudgetPolicy } : {}),
+    ...(review.correctionActualLines !== undefined ? { correctionActualLines: review.correctionActualLines } : {}),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
@@ -168,6 +185,58 @@ function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
  * is validated untrimmed (the bound applies to the trimmed text) and the
  * frozen copy stored on the review carries it trimmed.
  */
+/**
+ * The original changed lines of a capture (ADR 0024). The real adapter always
+ * reports them; a injected fake capture without the field falls back to the
+ * frozen manifest's non-binary line count so the budget derivation still has
+ * a deterministic input.
+ */
+function originalLinesOf(captured: DiffCapture): number {
+  if (typeof captured.originalChangedLines === 'number') return captured.originalChangedLines;
+  return (captured.frozenFiles ?? [])
+    .filter((file) => !file.binary)
+    .reduce((sum, file) => sum + file.lineCount, 0);
+}
+
+/** Blocker-cited frozen paths, mirroring the domain's correction-scope derivation. */
+function blockerCitedPaths(review: Review): string[] {
+  const paths: string[] = [];
+  for (const finding of review.findings) {
+    if (finding.severity !== 'blocker' || finding.refutedBy !== undefined || finding.path === undefined) continue;
+    if (!paths.includes(finding.path)) paths.push(finding.path);
+  }
+  return paths;
+}
+
+/**
+ * Paths whose frozen entry moved between the stored manifest and a recapture,
+ * duplicating the domain's minimal equality (path, sha256, size, lineCount,
+ * deleted; the binary flag is manifest metadata, not identity).
+ */
+function frozenEntryMoved(left: FrozenFile, right: FrozenFile): boolean {
+  return (
+    left.path !== right.path ||
+    left.sha256 !== right.sha256 ||
+    left.size !== right.size ||
+    left.lineCount !== right.lineCount ||
+    (left.deleted === true) !== (right.deleted === true)
+  );
+}
+
+function changedFrozenPaths(review: Review, recaptured: readonly FrozenFile[]): string[] {
+  const originalByPath = new Map((review.frozenFiles ?? []).map((file) => [file.path, file]));
+  const recapturedByPath = new Map(recaptured.map((file) => [file.path, file]));
+  const changed: string[] = [];
+  for (const file of recaptured) {
+    const original = originalByPath.get(file.path);
+    if (!original || frozenEntryMoved(original, file)) changed.push(file.path);
+  }
+  for (const file of review.frozenFiles ?? []) {
+    if (!recapturedByPath.has(file.path)) changed.push(file.path);
+  }
+  return changed;
+}
+
 function buildEscalation(input: { escalateItem?: number; escalateReason?: string }): AgentEscalation | undefined {
   if (input.escalateItem === undefined && input.escalateReason === undefined) return undefined;
   if (input.escalateItem === undefined || input.escalateReason === undefined) {
@@ -344,6 +413,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           ...(agentSelected || input.focus !== undefined ? { selectedLenses: plan } : {}),
           ...(agentSelected ? { lensSelectionReason: (input.lensesReason as string).trim() } : {}),
           ...(escalation !== undefined ? { agentEscalation: escalation } : {}),
+          // Freeze the correction budget at start (ADR 0024): derived from the
+          // captured original changed lines, never re-derived afterwards.
+          originalChangedLines: originalLinesOf(captured),
+          correctionBudget: correctionBudgetFor(originalLinesOf(captured)),
+          correctionBudgetPolicy: CORRECTION_BUDGET_POLICY,
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));
@@ -355,14 +429,19 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     async assess(
       projectRoot: string,
       input: { baseRef?: string; escalateItem?: number; escalateReason?: string } = {},
-    ): Promise<RiskAssessment & { filesChangedCount: number; diffSha256: string }> {
+    ): Promise<
+      RiskAssessment & { filesChangedCount: number; diffSha256: string; originalChangedLines: number; correctionBudget: number }
+    > {
       const escalation = buildEscalation(input);
       const captured = await captureDiff(projectRoot, input.baseRef);
       const assessment = escalateAssessment(assessRisk(captured.frozenFiles ?? []), escalation);
+      const originalChangedLines = originalLinesOf(captured);
       return {
         ...assessment,
         filesChangedCount: captured.filesChanged.length,
         diffSha256: captured.diffSha256,
+        originalChangedLines,
+        correctionBudget: correctionBudgetFor(originalChangedLines),
       };
     },
 
@@ -486,11 +565,31 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       });
     },
 
-    startCorrection(projectRoot: string, reviewId: string): Review {
+    async startCorrection(projectRoot: string, reviewId: string): Promise<Review> {
+      // Snapshot before the lock, mirroring seal's capture-first flow: the
+      // blocker-cited files are hashed to git blobs now so the correction's
+      // actual changed lines can be measured against exactly this content at
+      // validation (ADR 0024). If a blocker cites no path the domain will
+      // refuse the round; the blobs written here are harmless.
+      const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
+      // The baseline must be the sealed content, not whatever the cited files
+      // became after sealing: recapture and refuse when a cited file moved,
+      // so a rewrite done before correction start cannot become its own
+      // baseline and validate at near-zero actual lines.
+      const recaptured = await captureDiff(projectRoot, before.baseRef);
+      for (const path of blockerCitedPaths(before)) {
+        const frozen = (before.frozenFiles ?? []).find((file) => file.path === path);
+        if (frozen === undefined || frozen.deleted === true) continue;
+        const live = (recaptured.frozenFiles ?? []).find((file) => file.path === path);
+        if (live === undefined || live.sha256 !== frozen.sha256 || live.lineCount !== frozen.lineCount) {
+          throw new Error(`correction baseline refused: ${path} changed since the review was sealed`);
+        }
+      }
+      const baseline = await snapshotBlobs(projectRoot, blockerCitedPaths(before));
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
-        const updated = startCorrectionInDomain(review, now());
+        const updated = startCorrectionInDomain(review, now(), baseline);
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);
       });
@@ -525,6 +624,19 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
       const before = findReview(loadExisting(projectRoot, reviewId), reviewId);
       assertCorrectable(before);
       const recaptured = await captureDiff(projectRoot, before.baseRef);
+      // Measure the actual correction size against the correction-start blob
+      // snapshot before entering the lock (ADR 0024); the domain sums the
+      // changed cited paths and refuses an over-budget correction before the
+      // context-lines guard. Legacy reviews without a baseline pass undefined
+      // and keep context-only enforcement.
+      const correctionLinesByPath =
+        before.correctionBaseline !== undefined
+          ? await changedLinesSinceSnapshot(
+              projectRoot,
+              before.correctionBaseline,
+              changedFrozenPaths(before, recaptured.frozenFiles ?? []),
+            )
+          : undefined;
       return locked(store, projectRoot, () => {
         const state = loadExisting(projectRoot, reviewId);
         const review = findReview(state, reviewId);
@@ -533,6 +645,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           review,
           { diffSha256: recaptured.diffSha256, frozenFiles: recaptured.frozenFiles ?? [] },
           now(),
+          correctionLinesByPath,
         );
         store.save(projectRoot, replaceReview(state, updated));
         return cloneReview(updated);

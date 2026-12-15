@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { FrozenFile } from '../domain/review.js';
@@ -13,6 +14,7 @@ export interface DiffCapture {
   readonly filesChanged: string[];
   readonly frozenFiles: FrozenFile[];
   readonly baseRef: string;
+  readonly originalChangedLines: number;
 }
 
 export type CaptureDiff = (projectRoot: string, baseRef?: string) => Promise<DiffCapture>;
@@ -61,6 +63,48 @@ function parseNameOnly(buffer: Buffer): string[] {
     .toString('utf8')
     .split('\0')
     .filter((rel) => rel.length > 0 && !isExcluded(rel));
+}
+
+interface NumstatEntry {
+  readonly additions: number;
+  readonly deletions: number;
+  readonly path: string;
+}
+
+/**
+ * Parse `git diff --numstat -z` output: NUL-terminated
+ * `<additions>\t<deletions>\t<path>` entries, binary rows carrying `-` for
+ * both counts (they contribute zero changed lines, mirroring gentle-ai's
+ * CountChangedLines). A rename/copy entry has an empty path field followed
+ * by two further NUL tokens (source, then destination); it is counted once,
+ * against the destination. NOTE (ADR 0024): gentle-ai also skips
+ * generated/golden files; that exclusion is deliberately NOT ported here.
+ */
+function parseNumstat(buffer: Buffer): NumstatEntry[] {
+  const tokens = buffer.toString('utf8').split('\0');
+  const entries: NumstatEntry[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(token);
+    if (!match) continue;
+    let path = match[3];
+    if (path.length === 0) {
+      // Rename/copy: the next two tokens are source and destination paths.
+      path = tokens[index + 2] ?? '';
+      index += 2;
+    }
+    const binary = match[1] === '-' || match[2] === '-';
+    entries.push({
+      additions: binary ? 0 : Number.parseInt(match[1], 10),
+      deletions: binary ? 0 : Number.parseInt(match[2], 10),
+      path,
+    });
+  }
+  return entries;
+}
+
+function sumNumstat(entries: readonly NumstatEntry[]): number {
+  return entries.reduce((sum, entry) => sum + entry.additions + entry.deletions, 0);
 }
 
 function tooLarge(detail: string): Error {
@@ -266,5 +310,130 @@ export async function captureDiff(projectRoot: string, baseRef?: string): Promis
   // frozen paths/lines (see freezeFileEntry for the per-file rules).
   const frozenFiles: FrozenFile[] = filesChanged.map((rel) => freezeFileEntry(rootReal, rel));
 
-  return { diffSha256: hash.digest('hex'), filesChanged, frozenFiles, baseRef: label };
+  // Original changed lines (ADR 0024): the count the floor_two correction
+  // budget is derived from at start. Born repos sum additions+deletions over
+  // the tracked numstat (binary rows count zero) plus the line count of every
+  // untracked non-binary frozen file; unborn repos have no base commit to
+  // diff against, so every non-binary frozen file contributes its lines.
+  // gentle-ai's generated/golden-file exclusion is NOT ported (see
+  // parseNumstat).
+  let originalChangedLines: number;
+  if (unborn) {
+    originalChangedLines = frozenFiles
+      .filter((file) => !file.binary)
+      .reduce((sum, file) => sum + file.lineCount, 0);
+  } else {
+    const numstat = parseNumstat(
+      await gitBuffer(rootReal, ['diff', '--numstat', '-z', ...baseArgs, '--', '.', excludeArg]),
+    );
+    const trackedLines = sumNumstat(
+      numstat.filter((entry) => !isExcluded(entry.path) && !isExcluded(stripPrefix(entry.path))),
+    );
+    const untrackedSet = new Set(untracked);
+    const untrackedLines = frozenFiles
+      .filter((file) => untrackedSet.has(file.path) && !file.binary)
+      .reduce((sum, file) => sum + file.lineCount, 0);
+    originalChangedLines = trackedLines + untrackedLines;
+  }
+
+  return { diffSha256: hash.digest('hex'), filesChanged, frozenFiles, baseRef: label, originalChangedLines };
+}
+
+/**
+ * Snapshot existing regular files inside the project to git blobs
+ * (`git hash-object -w`), recording `{path: blobSha}` for each. Missing,
+ * deleted, escaping or non-regular paths are omitted. The blobs are the
+ * content-addressed baseline the correction's actual changed lines are later
+ * measured against (ADR 0024).
+ */
+export async function snapshotBlobs(projectRoot: string, paths: readonly string[]): Promise<Record<string, string>> {
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolve(projectRoot));
+  } catch {
+    throw new Error(`not a git repository: ${projectRoot}`);
+  }
+  const snapshot: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const rel of paths) {
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
+    if (!isInside(candidate, rootReal) || !existsSync(candidate)) continue;
+    let real: string;
+    try {
+      real = realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!isInside(real, rootReal)) continue;
+    if (!statSync(real).isFile()) continue;
+    const sha = (await gitText(rootReal, ['hash-object', '-w', '--', candidate])).trim();
+    if (sha.length > 0) snapshot[rel] = sha;
+  }
+  return snapshot;
+}
+
+/**
+ * Measure, per baseline path, the changed lines between the snapshotted git
+ * blob and the current file content (a missing file diffs against empty, the
+ * /dev/null role): materialize the blob with `git cat-file blob`, then
+ * `git diff --numstat --no-index -z` the pair in a temp directory (binary
+ * rows count zero, mirroring CountChangedLines). Temp files are always
+ * cleaned up. Only baseline paths named in `paths` are measured (all of them
+ * when `paths` is empty).
+ */
+export async function changedLinesSinceSnapshot(
+  projectRoot: string,
+  baseline: Readonly<Record<string, string>>,
+  paths: readonly string[],
+): Promise<Record<string, number>> {
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolve(projectRoot));
+  } catch {
+    throw new Error(`not a git repository: ${projectRoot}`);
+  }
+  const wanted = paths.length > 0 ? new Set(paths) : undefined;
+  const targets = Object.keys(baseline).filter((path) => wanted === undefined || wanted.has(path));
+  const result: Record<string, number> = {};
+  if (targets.length === 0) return result;
+  const tempDir = mkdtempSync(join(tmpdir(), 'gentle-mcp-snapshot-'));
+  const originalTemp = join(tempDir, 'original');
+  const currentTemp = join(tempDir, 'current');
+  try {
+    for (const rel of targets) {
+      const blob = await gitBuffer(rootReal, ['cat-file', 'blob', baseline[rel]]);
+      writeFileSync(originalTemp, blob);
+      const candidate = isAbsolute(rel) ? resolve(rel) : resolve(rootReal, rel);
+      let current: Buffer = Buffer.alloc(0);
+      if (isInside(candidate, rootReal) && existsSync(candidate)) {
+        const real = realpathSync(candidate);
+        if (isInside(real, rootReal) && statSync(real).isFile()) current = readFileSync(real);
+      }
+      writeFileSync(currentTemp, current);
+      let entries: NumstatEntry[] = [];
+      try {
+        const { stdout } = await execFileAsync('git', ['diff', '--numstat', '--no-index', '-z', '--', originalTemp, currentTemp], {
+          cwd: tempDir,
+          encoding: 'buffer',
+          maxBuffer: 32 * 1024 * 1024,
+          timeout: 15_000,
+          killSignal: 'SIGTERM',
+        });
+        entries = parseNumstat(stdout as unknown as Buffer);
+      } catch (error) {
+        // `git diff --no-index` exits 1 when the files differ; that is the
+        // normal case here, and its stdout still carries the numstat row.
+        const code = (error as { code?: unknown }).code;
+        const stdout = (error as { stdout?: unknown }).stdout;
+        if (code !== 1 || typeof stdout !== 'string' && !Buffer.isBuffer(stdout)) throw error;
+        entries = parseNumstat(Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout), 'utf8'));
+      }
+      result[rel] = sumNumstat(entries);
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+  return result;
 }

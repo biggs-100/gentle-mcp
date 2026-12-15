@@ -3,8 +3,11 @@ import { describe, test } from 'node:test';
 
 import {
   AGENT_ESCALATION_REASON_MAX_BYTES,
+  CORRECTION_BUDGET_POLICY,
   LENS_SELECTION_REASON_MAX,
+  MAX_CORRECTION_CHANGED_LINES,
   assessRisk,
+  correctionBudgetFor,
   escalateAssessment,
   requiredLensesForTier,
   selectAgentReviewLenses,
@@ -318,5 +321,35 @@ describe('agent escalation', () => {
     assert.equal(AGENT_ESCALATION_REASON_MAX_BYTES, 500);
     validateAgentEscalation({ item: 2, reason: 'é'.repeat(250) });
     validateAgentEscalation({ item: 1, reason: '  data could be destroyed  ' });
+  });
+});
+
+describe('correctionBudgetFor (floor_two, ADR 0024)', () => {
+  test('the cap and policy constants mirror gentle-ai', () => {
+    assert.equal(MAX_CORRECTION_CHANGED_LINES, 200);
+    assert.equal(CORRECTION_BUDGET_POLICY, 'floor_two');
+  });
+
+  test('matrix: 0->0, positive tiny candidates floor at 2, half rounded up capped at 200', () => {
+    const cases: [number, number][] = [
+      [0, 0],
+      [1, 2],
+      [2, 2],
+      [3, 2],
+      [4, 2],
+      [5, 3],
+      [399, 200],
+      [400, 200],
+      [401, 200],
+    ];
+    for (const [input, expected] of cases) {
+      assert.equal(correctionBudgetFor(input), expected, `correctionBudgetFor(${input})`);
+    }
+  });
+
+  test('negative and non-integer inputs are refused', () => {
+    for (const bad of [-1, -100, 1.5, 0.5, NaN, Infinity]) {
+      assert.throws(() => correctionBudgetFor(bad), /original changed lines cannot be negative/, `for ${bad}`);
+    }
   });
 });

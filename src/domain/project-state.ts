@@ -58,6 +58,7 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
+    ...(review.correctionBaseline !== undefined ? { correctionBaseline: { ...review.correctionBaseline } } : {}),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.abandonedAt !== undefined ? { abandonedAt: review.abandonedAt } : {}),
     ...(review.abandonedBy !== undefined ? { abandonedBy: review.abandonedBy } : {}),
@@ -254,6 +255,19 @@ function expectedLensesForTier(tier: string): string[] {
 }
 
 /**
+ * The floor_two correction budget (ADR 0024), duplicated from risk.ts
+ * `correctionBudgetFor` exactly like the other review rules here: half the
+ * original changed lines rounded up, capped at 200, never below two for a
+ * positive candidate. Tests pin both copies so they cannot drift apart.
+ */
+const CORRECTION_BUDGET_POLICY = 'floor_two';
+
+function expectedCorrectionBudget(originalChangedLines: number): number {
+  const legacy = Math.min(200, Math.ceil(originalChangedLines / 2));
+  return originalChangedLines > 0 && legacy < 2 ? 2 : legacy;
+}
+
+/**
  * The narrow agent-escalation rule, duplicated from risk.ts
  * `validateAgentEscalation` exactly like the other review rules here: an
  * integer item from 1 to 6 and a trimmed non-empty reason of at most 500
@@ -430,6 +444,57 @@ function parseReviews(value: unknown): Review[] {
     }
     if (entry.status === 'invalidated' && (typeof entry.invalidateReason !== 'string' || entry.invalidateReason.trim().length === 0)) {
       throw invalid(`${at}.invalidateReason is required once a review is invalidated`);
+    }
+    // The frozen correction budget triple (ADR 0024), duplicated from
+    // review.ts validateReviewShape: a present budget requires its original
+    // line count, the floor_two policy, and the exact re-derived value.
+    let originalChangedLines: number | undefined;
+    if (entry.originalChangedLines !== undefined) {
+      if (typeof entry.originalChangedLines !== 'number' || !Number.isInteger(entry.originalChangedLines) || entry.originalChangedLines < 0) {
+        throw invalid(`${at}.originalChangedLines must be a non-negative integer`);
+      }
+      originalChangedLines = entry.originalChangedLines;
+    }
+    let correctionBudget: number | undefined;
+    if (entry.correctionBudget !== undefined) {
+      if (typeof entry.correctionBudget !== 'number' || !Number.isInteger(entry.correctionBudget) || entry.correctionBudget < 0) {
+        throw invalid(`${at}.correctionBudget must be a non-negative integer`);
+      }
+      correctionBudget = entry.correctionBudget;
+    }
+    let correctionBudgetPolicy: string | undefined;
+    if (entry.correctionBudgetPolicy !== undefined) {
+      if (entry.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+        throw invalid(`${at}.correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+      }
+      correctionBudgetPolicy = entry.correctionBudgetPolicy as string;
+    }
+    if (correctionBudget !== undefined) {
+      if (originalChangedLines === undefined) throw invalid(`${at}.correctionBudget requires originalChangedLines`);
+      if (correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+        throw invalid(`${at}.correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+      }
+      if (correctionBudget !== expectedCorrectionBudget(originalChangedLines)) {
+        throw invalid(`${at}.correctionBudget must equal the ${CORRECTION_BUDGET_POLICY} correction budget for originalChangedLines`);
+      }
+    }
+    let correctionBaseline: Record<string, string> | undefined;
+    if (entry.correctionBaseline !== undefined) {
+      if (!isRecord(entry.correctionBaseline)) throw invalid(`${at}.correctionBaseline must be a record of string to string`);
+      for (const [path, blob] of Object.entries(entry.correctionBaseline)) {
+        if (path.length === 0 || path.startsWith('/') || path.split('/').includes('..')) {
+          throw invalid(`${at}.correctionBaseline keys must be relative paths with no leading / and no .. segments`);
+        }
+        if (typeof blob !== 'string') throw invalid(`${at}.correctionBaseline must be a record of string to string`);
+      }
+      correctionBaseline = { ...(entry.correctionBaseline as Record<string, string>) };
+    }
+    let correctionActualLines: number | undefined;
+    if (entry.correctionActualLines !== undefined) {
+      if (typeof entry.correctionActualLines !== 'number' || !Number.isInteger(entry.correctionActualLines) || entry.correctionActualLines < 0) {
+        throw invalid(`${at}.correctionActualLines must be a non-negative integer`);
+      }
+      correctionActualLines = entry.correctionActualLines;
     }
     let receipt: Review['receipt'];
     if (entry.receipt !== undefined) {
@@ -676,6 +741,21 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.lensSelectionReason must be a string of 1..500 trimmed characters`);
       }
+      if (
+        item.originalChangedLines !== undefined &&
+        (typeof item.originalChangedLines !== 'number' || !Number.isInteger(item.originalChangedLines) || item.originalChangedLines < 0)
+      ) {
+        throw invalid(`${itemAt}.originalChangedLines must be a non-negative integer`);
+      }
+      if (
+        item.correctionBudget !== undefined &&
+        (typeof item.correctionBudget !== 'number' || !Number.isInteger(item.correctionBudget) || item.correctionBudget < 0)
+      ) {
+        throw invalid(`${itemAt}.correctionBudget must be a non-negative integer`);
+      }
+      if (item.correctionBudgetPolicy !== undefined && item.correctionBudgetPolicy !== CORRECTION_BUDGET_POLICY) {
+        throw invalid(`${itemAt}.correctionBudgetPolicy must be "${CORRECTION_BUDGET_POLICY}"`);
+      }
       const agentEscalation = item.agentEscalation !== undefined ? parseAgentEscalation(item.agentEscalation, `${itemAt}.agentEscalation`) : undefined;
       if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
         throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
@@ -712,6 +792,9 @@ function parseReviews(value: unknown): Review[] {
           ? { lensSelectionReason: (item.lensSelectionReason as string).trim() }
           : {}),
         ...(agentEscalation !== undefined ? { agentEscalation } : {}),
+        ...(item.originalChangedLines !== undefined ? { originalChangedLines: item.originalChangedLines as number } : {}),
+        ...(item.correctionBudget !== undefined ? { correctionBudget: item.correctionBudget as number } : {}),
+        ...(item.correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy: item.correctionBudgetPolicy as string } : {}),
         ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
         ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
         hash: item.hash,
@@ -789,6 +872,11 @@ function parseReviews(value: unknown): Review[] {
       ...(selectedLenses !== undefined ? { selectedLenses } : {}),
       ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
       ...(agentEscalation !== undefined ? { agentEscalation } : {}),
+      ...(originalChangedLines !== undefined ? { originalChangedLines } : {}),
+      ...(correctionBudget !== undefined ? { correctionBudget } : {}),
+      ...(correctionBudgetPolicy !== undefined ? { correctionBudgetPolicy } : {}),
+      ...(correctionBaseline !== undefined ? { correctionBaseline } : {}),
+      ...(correctionActualLines !== undefined ? { correctionActualLines } : {}),
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
       ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),

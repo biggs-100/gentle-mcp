@@ -1226,6 +1226,85 @@ describe('review tools over stdio', () => {
   });
 
 
+  test('correction budget (ADR 0024): 4 original changed lines freeze budget 2; an over-budget fix is refused, a 1-line fix at the budget validates', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      // Untracked 4-line file: originalChangedLines = 4, so floor_two derives 2.
+      const original = '#!/bin/sh\na\nb\nc\n';
+      writeFileSync(join(project, 'app.sh'), original);
+      const assessed = await call('review_assess', { projectPath: project });
+      assert.equal(assessed.parsed?.ok, true, JSON.stringify(assessed.result));
+      assert.equal(assessed.parsed.assessment.originalChangedLines, 4);
+      assert.equal(assessed.parsed.assessment.correctionBudget, 2);
+
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.equal(started.parsed.review.originalChangedLines, 4);
+      assert.equal(started.parsed.review.correctionBudget, 2);
+      assert.equal(started.parsed.review.correctionBudgetPolicy, 'floor_two');
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested', JSON.stringify(sealed.result));
+
+      const correctingStarted = await call('review_correction_start', { projectPath: project, reviewId });
+      assert.equal(correctingStarted.parsed?.ok, true, JSON.stringify(correctingStarted.result));
+      assert.equal(correctingStarted.parsed.review.correctionBaseline, undefined, 'the blob snapshot stays internal and is never exposed');
+      const addressedFinding = await call('review_finding_addressed', { projectPath: project, reviewId, findingIndex: 0, by: 'fixer' });
+      assert.equal(addressedFinding.parsed?.ok, true, JSON.stringify(addressedFinding.result));
+
+      // Three lines rewritten since the correction-start snapshot: 6 actual
+      // changed lines against a budget of 2.
+      writeFileSync(join(project, 'app.sh'), 'x\ny\nz\nc\n');
+      const refused = await call('review_correction_validate', { projectPath: project, reviewId });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /budget/);
+      assert.match(String(refused.parsed?.error), /abandon/);
+      const stillCorrecting = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(stillCorrecting.parsed.review.status, 'correcting');
+
+      // Back to the correction-start content with a single line replaced:
+      // 2 actual changed lines, exactly the frozen budget.
+      writeFileSync(join(project, 'app.sh'), '# fixed\na\nb\nc\n');
+      const validated = await call('review_correction_validate', { projectPath: project, reviewId });
+      assert.equal(validated.parsed?.ok, true, JSON.stringify(validated.result));
+      assert.equal(validated.parsed.review.status, 'verdict_ready');
+      assert.equal(validated.parsed.review.verdict, 'approved');
+      assert.equal(validated.parsed.review.correctionActualLines, 2);
+    });
+  });
+
+  test('correction start refuses when a blocker-cited file changed since the review was sealed', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\na\nb\nc\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const reviewId = started.parsed.review.id as string;
+      await captureAllLenses(call, project, reviewId, 'risk', 'app.sh');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed.review.verdict, 'changes_requested', JSON.stringify(sealed.result));
+
+      // Editing the cited file after seal must not become the correction
+      // baseline: the snapshot would bless the already-edited content.
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\nEDITED\nb\nc\n');
+      const refused = await call('review_correction_start', { projectPath: project, reviewId });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.match(String(refused.parsed?.error), /changed since/);
+      const stillSealed = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(stillSealed.parsed.review.status, 'verdict_ready');
+    });
+  });
+
   test('refutation flow: a cited refutation of the sole blocker seals approved and burns on ack', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {

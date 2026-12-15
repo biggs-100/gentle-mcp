@@ -36,6 +36,28 @@ export function requiredLensesForTier(tier: RiskTier): RiskLens[] {
 export const LENS_SELECTION_REASON_MAX = 500;
 
 /**
+ * Correction budget (ADR 0024), mirroring gentle-ai's compact correction
+ * policy (`MaxCorrectionChangedLines`, `CorrectionBudget` +
+ * `CompactCorrectionBudget`/`floor_two`): half the original changed lines
+ * rounded up, capped at 200, and never below two for a positive candidate —
+ * so a small candidate cannot be rewritten wholesale and a large one is not
+ * strangled. The budget is derived at review start and frozen into the
+ * started evidence event; the policy name travels with it so an unknown
+ * policy is refused on re-derivation.
+ */
+export const MAX_CORRECTION_CHANGED_LINES = 200;
+export const CORRECTION_BUDGET_POLICY = 'floor_two' as const;
+
+/** The floor_two correction budget for a candidate of `originalChangedLines` changed lines. */
+export function correctionBudgetFor(originalChangedLines: number): number {
+  if (!Number.isInteger(originalChangedLines) || originalChangedLines < 0) {
+    throw new Error('original changed lines cannot be negative');
+  }
+  const legacy = Math.min(MAX_CORRECTION_CHANGED_LINES, Math.ceil(originalChangedLines / 2));
+  return originalChangedLines > 0 && legacy < 2 ? 2 : legacy;
+}
+
+/**
  * The default lens plan for a tier, mirroring gentle-ai SelectReviewLenses:
  * passive runs no lenses, medium runs exactly one lens (the focus, reliability
  * when none is named), and high runs all four. Focus is consulted only on
