@@ -8,7 +8,7 @@ R1 · "Release 1.2.0 with mode switch, typed consent, lens selection, escalation
 ## Done when
 
 ## Steps
-- [ ] T1 · Release 1.2.0 with mode switch, typed consent, lens selection, escalation, admission and STATUS   R1
+- [x] T1 · Release 1.2.0 with mode switch, typed consent, lens selection, escalation, admission and STATUS   R1 · tree:6aee32a58ecb55af11768326d6dd1e09973c88d3
 
 ## History
 L1 · "Release 1.2.0 with mode switch, typed consent, lens selection, escalation, admission and STATUS"
