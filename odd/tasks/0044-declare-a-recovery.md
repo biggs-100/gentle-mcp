@@ -8,7 +8,7 @@ R1 · "Declare a recovery disposition when a review supersedes another"
 ## Done when
 
 ## Steps
-- [ ] T1 · Declare a recovery disposition when a review supersedes another   R1
+- [x] T1 · Declare a recovery disposition when a review supersedes another   R1 · tree:b6587a48dc3e5f268c603c38c521a06d4d1c6d9a
 
 ## History
 L1 · "Declare a recovery disposition when a review supersedes another"
