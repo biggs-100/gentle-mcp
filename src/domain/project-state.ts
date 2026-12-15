@@ -459,6 +459,12 @@ function parseReviews(value: unknown): Review[] {
       if (item.attestedBy !== undefined && (typeof item.attestedBy !== 'string' || item.attestedBy.trim().length === 0 || item.attestedBy.trim().length > 200)) {
         throw invalid(`${itemAt}.attestedBy must be at most 200 characters`);
       }
+      if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
+        throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
+      }
+      if (item.refutationDigest !== undefined && (typeof item.refutationDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.refutationDigest))) {
+        throw invalid(`${itemAt}.refutationDigest must be a 64-character hex digest`);
+      }
       if ((item.addressedBy === undefined) !== (item.addressedAt === undefined)) {
         throw invalid(`${itemAt}.addressedBy and addressedAt must appear together`);
       }
@@ -506,6 +512,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.path !== undefined ? { path: item.path as string } : {}),
         ...(item.line !== undefined ? { line: item.line as number } : {}),
         ...(item.attestedBy !== undefined ? { attestedBy: item.attestedBy as string } : {}),
+        ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
         ...(item.addressedAt !== undefined ? { addressedAt: item.addressedAt as string } : {}),
         ...(item.addressedBy !== undefined ? { addressedBy: item.addressedBy as string } : {}),
         ...(item.refutedAt !== undefined ? { refutedAt: item.refutedAt as string } : {}),
@@ -513,6 +520,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.refutedReason !== undefined ? { refutedReason: item.refutedReason as string } : {}),
         ...(item.refutedPath !== undefined ? { refutedPath: item.refutedPath as string } : {}),
         ...(item.refutedLine !== undefined ? { refutedLine: item.refutedLine as number } : {}),
+        ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
         message: item.message,
         recordedAt: item.recordedAt,
       };
@@ -644,6 +652,12 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.lensSelectionReason must be a string of 1..500 trimmed characters`);
       }
+      if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
+        throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
+      }
+      if (item.refutationDigest !== undefined && (typeof item.refutationDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.refutationDigest))) {
+        throw invalid(`${itemAt}.refutationDigest must be a 64-character hex digest`);
+      }
       return {
         seq: item.seq,
         kind: item.kind as Review['evidence'][number]['kind'],
@@ -672,6 +686,8 @@ function parseReviews(value: unknown): Review[] {
         ...(item.lensSelectionReason !== undefined
           ? { lensSelectionReason: (item.lensSelectionReason as string).trim() }
           : {}),
+        ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
+        ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
         hash: item.hash,
       };
     });

@@ -21,6 +21,7 @@ import {
 import {
   abandonReview as abandonReviewInDomain,
   acknowledgeReview as acknowledgeReviewInDomain,
+  artifactSubjectFor,
   captureFinding as captureFindingInDomain,
   capturedLenses,
   cloneReview,
@@ -82,6 +83,7 @@ export interface ReviewSummary {
   riskTier?: RiskTier;
   riskReasons?: string[];
   requiredLenses: ReviewLens[];
+  artifactSubjects: { lens: ReviewLens; capture: string; refute: string }[];
   selectedLenses?: ReviewLens[];
   lensSelectionReason?: string;
   createdAt: string;
@@ -122,6 +124,11 @@ export function summarizeReview(review: Review): ReviewSummary {
     capturedLenses: capturedLenses(review),
     ...(review.risk !== undefined ? { riskTier: review.risk.tier, riskReasons: [...review.risk.reasons] } : {}),
     requiredLenses: [...lensPlanFor(review)],
+    artifactSubjects: lensPlanFor(review).map((lens) => ({
+      lens,
+      capture: artifactSubjectFor(review, lens, 'capture'),
+      refute: artifactSubjectFor(review, lens, 'refute'),
+    })),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
     createdAt: review.createdAt,

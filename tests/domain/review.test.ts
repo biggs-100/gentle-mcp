@@ -11,12 +11,15 @@ import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
 import { assessRisk, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
+  ArtifactAdmissionError,
   CorrectionContextExceededError,
   MAX_CORRECTION_CONTEXT_LINES,
   REVIEW_EVIDENCE_GENESIS,
   abandonReview,
   acknowledgeReview,
+  artifactSubjectFor,
   canonicalFrozenManifest,
+  captureArtifactDigest,
   captureFinding,
   capturedLenses,
   createReview,
@@ -26,6 +29,7 @@ import {
   lensPlanFor,
   markFindingAddressed,
   receiptIdFor,
+  refutationArtifactDigest,
   refuteFinding,
   requiredLensesForTier,
   resolveSupersession,
@@ -1514,6 +1518,165 @@ describe('finding refutation', () => {
     };
     assert.throws(() => validateReviewShape(lineOnly), /refutedLine requires refutedPath/);
     assert.throws(() => parseProjectState({ ...persisted, reviews: [lineOnly] }), /refutedLine requires refutedPath/);
+  });
+});
+
+describe('artifact admission binding', () => {
+  function frozenReview(id = 'r-admit', diffSha256 = SHA): Review {
+    return createReview({
+      id,
+      baseRef: 'HEAD',
+      diffSha256,
+      filesChanged: ['src/app.ts'],
+      frozenFiles: [{ path: 'src/app.ts', sha256: 'b'.repeat(64), size: 100, lineCount: 20 }],
+      now: NOW,
+    });
+  }
+
+  function admissionCode(error: unknown): string {
+    assert.ok(error instanceof ArtifactAdmissionError, `expected ArtifactAdmissionError, got: ${String(error)}`);
+    assert.equal((error as ArtifactAdmissionError).name, 'ArtifactAdmissionError');
+    return (error as ArtifactAdmissionError).code;
+  }
+
+  test('artifactSubjectFor is deterministic per review/lens/role and differs across lens, role, review id and diff', () => {
+    const review = frozenReview();
+    const capture = artifactSubjectFor(review, 'risk', 'capture');
+    assert.match(capture, /^[0-9a-f]{64}$/);
+    assert.equal(artifactSubjectFor(review, 'risk', 'capture'), capture);
+    assert.notEqual(artifactSubjectFor(review, 'readability', 'capture'), capture);
+    assert.notEqual(artifactSubjectFor(review, 'risk', 'refute'), capture);
+    assert.notEqual(artifactSubjectFor(frozenReview('r-other'), 'risk', 'capture'), capture);
+    assert.notEqual(artifactSubjectFor(frozenReview('r-admit', 'c'.repeat(64)), 'risk', 'capture'), capture);
+  });
+
+  test('captureFinding stores a 64-hex artifactDigest equal to captureArtifactDigest and its event carries the same digest', () => {
+    const review = frozenReview();
+    const after = captureFinding(review, finding('risk', { path: 'src/app.ts', line: 3, attestedBy: 'lens-1' }), LATER);
+    const stored = after.findings[0];
+    assert.match(stored.artifactDigest ?? '', /^[0-9a-f]{64}$/);
+    const { artifactDigest: _digest, refutationDigest: _refutationDigest, ...withoutDigests } = stored;
+    assert.equal(stored.artifactDigest, captureArtifactDigest(review, withoutDigests));
+    assert.equal(after.evidence[after.evidence.length - 1].artifactDigest, stored.artifactDigest);
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
+  test('a caller-supplied wrong artifactDigest refuses with binding_mismatch and stores nothing', () => {
+    const review = frozenReview();
+    assert.throws(
+      () =>
+        captureFinding(
+          review,
+          finding('risk', { path: 'src/app.ts', line: 3, artifactDigest: 'd'.repeat(64) }),
+          LATER,
+        ),
+      (error: unknown) =>
+        admissionCode(error) === 'binding_mismatch' &&
+        (error as Error).message ===
+          'artifact digest mismatch for lens "risk": the finding does not bind to this review\'s frozen subject',
+    );
+    assert.equal(review.findings.length, 0);
+  });
+
+  test('an out-of-scope capture path refuses with out_of_scope and keeps the scope message', () => {
+    const review = frozenReview();
+    assert.throws(
+      () => captureFinding(review, finding('risk', { path: 'src/nope.ts', line: 1 }), LATER),
+      (error: unknown) =>
+        admissionCode(error) === 'out_of_scope' &&
+        (error as Error).message === 'finding path is not in frozen candidate: src/nope.ts',
+    );
+  });
+
+  test('a malformed finding refuses with incomplete and keeps the invalid finding message', () => {
+    const review = frozenReview();
+    assert.throws(
+      () => captureFinding(review, finding('risk', { message: '   ' }), LATER),
+      (error: unknown) => admissionCode(error) === 'incomplete' && /invalid finding:/.test((error as Error).message),
+    );
+  });
+
+  test('self-refutation by the capturing identity refuses with binding_mismatch while a different refuter stores refutationDigest', () => {
+    let review = frozenReview();
+    review = captureFinding(
+      review,
+      finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1, attestedBy: 'lens-1' }),
+      LATER,
+    );
+    assert.throws(
+      () => refuteFinding(review, 0, { by: ' lens-1 ', reason: 'not real', now: EVEN_LATER }),
+      (error: unknown) =>
+        admissionCode(error) === 'binding_mismatch' &&
+        (error as Error).message === 'a finding cannot be refuted by the identity that captured it',
+    );
+    assert.equal(review.findings[0].refutedBy, undefined, 'a refused refutation must store nothing');
+    const after = refuteFinding(review, 0, {
+      by: 'refuter-2',
+      reason: 'guarded upstream',
+      path: 'src/app.ts',
+      line: 1,
+      now: EVEN_LATER,
+    });
+    const stored = after.findings[0];
+    assert.match(stored.refutationDigest ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(
+      stored.refutationDigest,
+      refutationArtifactDigest(review, 0, { by: 'refuter-2', reason: 'guarded upstream', path: 'src/app.ts', line: 1 }),
+    );
+    assert.equal(after.evidence[after.evidence.length - 1].refutationDigest, stored.refutationDigest);
+    assert.equal(verifyReviewEvidence(after), true);
+  });
+
+  test('tampering a stored finding message, artifactDigest or refutationDigest breaks verification', () => {
+    let review = frozenReview();
+    review = captureFinding(
+      review,
+      finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1, attestedBy: 'lens-1' }),
+      LATER,
+    );
+    const wrongDigest = (digest: string | undefined) => (digest === '0'.repeat(64) ? '1'.repeat(64) : '0'.repeat(64));
+    const messageTampered: Review = {
+      ...review,
+      findings: review.findings.map((item) => ({ ...item, message: 'tampered message' })),
+    };
+    assert.equal(verifyReviewEvidence(messageTampered), false);
+    const digestTampered: Review = {
+      ...review,
+      findings: review.findings.map((item) => ({ ...item, artifactDigest: wrongDigest(item.artifactDigest) })),
+    };
+    assert.equal(verifyReviewEvidence(digestTampered), false);
+
+    const refuted = refuteFinding(review, 0, { by: 'refuter-2', reason: 'guarded upstream', now: EVEN_LATER });
+    const refutationTampered: Review = {
+      ...refuted,
+      findings: refuted.findings.map((item) => ({ ...item, refutationDigest: wrongDigest(item.refutationDigest) })),
+    };
+    assert.equal(verifyReviewEvidence(refutationTampered), false);
+  });
+
+  test('a legacy finding and events with digests stripped uniformly still verify', () => {
+    let review = frozenReview();
+    review = captureFinding(
+      review,
+      finding('risk', { severity: 'blocker', path: 'src/app.ts', line: 1, attestedBy: 'lens-1' }),
+      LATER,
+    );
+    review = refuteFinding(review, 0, { by: 'refuter-2', reason: 'guarded upstream', now: EVEN_LATER });
+    assert.equal(verifyReviewEvidence(review), true);
+    const strippedFindings = review.findings.map((item) => {
+      const { artifactDigest: _a, refutationDigest: _r, ...rest } = item;
+      return rest;
+    });
+    let prevHash = REVIEW_EVIDENCE_GENESIS;
+    const strippedEvidence = review.evidence.map((event) => {
+      const { artifactDigest: _a, refutationDigest: _r, ...rest } = event;
+      const rechained = { ...rest, prevHash };
+      const hash = hashEvidenceEvent({ ...rechained, hash: event.hash });
+      prevHash = hash;
+      return { ...rechained, hash };
+    });
+    const legacy: Review = { ...review, findings: strippedFindings, evidence: strippedEvidence };
+    assert.equal(verifyReviewEvidence(legacy), true);
   });
 });
 

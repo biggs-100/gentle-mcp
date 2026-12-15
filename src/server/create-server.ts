@@ -155,6 +155,7 @@ const reviewFindingSchema = z.object({
   line: z.number().int().optional(),
   message: z.string(),
   attestedBy: z.string().optional(),
+  artifactDigest: z.string().optional(),
   addressedAt: z.string().optional(),
   addressedBy: z.string().optional(),
   refutedAt: z.string().optional(),
@@ -162,6 +163,7 @@ const reviewFindingSchema = z.object({
   refutedReason: z.string().optional(),
   refutedPath: z.string().optional(),
   refutedLine: z.number().int().optional(),
+  refutationDigest: z.string().optional(),
   recordedAt: z.string(),
 });
 const frozenFileSchema = z.object({
@@ -197,6 +199,13 @@ const reviewEvidenceEventSchema = z.object({
   riskTier: z.enum(['passive', 'medium', 'high']).optional(),
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
+  artifactDigest: z.string().optional(),
+  refutationDigest: z.string().optional(),
+});
+const artifactSubjectSchema = z.object({
+  lens: reviewLensSchema,
+  capture: z.string(),
+  refute: z.string(),
 });
 const reviewRiskSchema = z.object({
   tier: z.enum(['passive', 'medium', 'high']),
@@ -263,6 +272,7 @@ const reviewSummarySchema = z.object({
   riskTier: z.enum(['passive', 'medium', 'high']).optional(),
   riskReasons: z.array(z.string()).optional(),
   requiredLenses: z.array(reviewLensSchema),
+  artifactSubjects: z.array(artifactSubjectSchema),
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
   createdAt: z.string(),
@@ -659,7 +669,7 @@ export function createServer(
   server.registerTool(
     'review_capture',
     {
-      description: 'Capture one review finding for a lens (risk, readability, reliability, resilience), in a separate pass per lens. Only valid while the review is capturing; findings are append-only.',
+      description: 'Capture one review finding for a lens (risk, readability, reliability, resilience), in a separate pass per lens. Only valid while the review is capturing; findings are append-only. Admission binds the finding to the review frozen subject, so the server recomputes its artifact digest and a mismatched supplied digest is refused storing nothing.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,
@@ -694,7 +704,7 @@ export function createServer(
   server.registerTool(
     'review_refute',
     {
-      description: 'Refute one blocker finding while the review is capturing, with a frozen-snapshot citation (path/line) when claimed. Refuted blockers are excluded from the verdict. Only blocker findings can be refuted, at most once.',
+      description: 'Refute one blocker finding while the review is capturing, with a frozen-snapshot citation (path/line) when claimed. Refuted blockers are excluded from the verdict. Only blocker findings can be refuted, at most once. The refuter must differ from the identity that captured the finding, because self-refutation is refused at admission.',
       annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
       inputSchema: z.object({
         projectPath: projectPathField,

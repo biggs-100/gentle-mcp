@@ -1582,6 +1582,50 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('review summary exposes artifactSubjects, capture binds a digest and refutation requires a different identity', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.sh'), '#!/bin/sh\nsecond line\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      const reviewId = started.parsed.review.id as string;
+      const subjects = started.parsed.review.artifactSubjects as Array<{ lens: string; capture: string; refute: string }>;
+      assert.ok(Array.isArray(subjects), `artifactSubjects missing from summary: ${JSON.stringify(started.parsed.review)}`);
+      assert.deepEqual(
+        subjects.map((subject) => subject.lens),
+        started.parsed.review.requiredLenses,
+        'artifactSubjects must cover exactly the frozen lens plan',
+      );
+      for (const subject of subjects) {
+        assert.match(subject.capture, /^[0-9a-f]{64}$/);
+        assert.match(subject.refute, /^[0-9a-f]{64}$/);
+        assert.notEqual(subject.capture, subject.refute);
+      }
+
+      const captured = await call('review_capture', {
+        projectPath: project, reviewId, lens: 'risk', severity: 'blocker', path: 'app.sh', line: 1,
+        message: 'risky call', attestedBy: 'lens-risk-1',
+      });
+      assert.equal(captured.parsed?.ok, true, JSON.stringify(captured.result));
+      assert.match(String(captured.parsed.review.findings[0].artifactDigest), /^[0-9a-f]{64}$/);
+
+      const selfRefuted = await call('review_refute', {
+        projectPath: project, reviewId, findingIndex: 0, by: 'lens-risk-1', reason: 'not real',
+      });
+      assert.equal(selfRefuted.parsed?.ok, false, JSON.stringify(selfRefuted.result));
+      assert.match(String(selfRefuted.parsed?.error), /cannot be refuted by the identity that captured it/);
+
+      const refuted = await call('review_refute', {
+        projectPath: project, reviewId, findingIndex: 0, by: 'independent-refuter', reason: 'guarded upstream',
+      });
+      assert.equal(refuted.parsed?.ok, true, JSON.stringify(refuted.result));
+      assert.match(String(refuted.parsed.review.findings[0].refutationDigest), /^[0-9a-f]{64}$/);
+    });
+  });
+
   test('a legacy review without a frozen manifest still seals on an unchanged diff', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {

@@ -110,10 +110,16 @@ plan, and capturing a lens outside it is refused naming the plan.
 appends one finding (lens: risk/readability/reliability/resilience;
 paths must be relative with no `..` and, when a manifest exists, must
 cite a frozen file/line — the server rejects out-of-snapshot citations).
+At admission the server binds each finding to the review's frozen subject
+(`artifactSubjects` in summaries) and stores its recomputed artifact digest
+on the finding and its evidence event, refusing a mismatched supplied digest
+with nothing stored (ADR 0022).
 While capturing, `review_refute {reviewId, findingIndex, by, reason, path?, line?}`
 refutes one blocker finding with an attested reason (and a frozen
 path/line citation when claimed): refuted blockers are excluded from the
 verdict, so a review whose every blocker was refuted seals `approved`.
+A finding cannot be refuted by the identity that captured it — the refuter
+must differ from the capturer, and self-refutation is refused at admission.
 `review_seal {reviewId}`
 requires at least one finding per lens in the frozen plan (none for
 passive, one focus lens for medium defaulting to `reliability`, all four

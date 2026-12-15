@@ -35,6 +35,7 @@ export interface Finding {
   readonly line?: number;
   readonly message: string;
   readonly attestedBy?: string;
+  readonly artifactDigest?: string;
   readonly addressedAt?: string;
   readonly addressedBy?: string;
   readonly refutedAt?: string;
@@ -42,6 +43,7 @@ export interface Finding {
   readonly refutedReason?: string;
   readonly refutedPath?: string;
   readonly refutedLine?: number;
+  readonly refutationDigest?: string;
   readonly recordedAt: string;
 }
 
@@ -82,6 +84,8 @@ export interface ReviewEvidenceEvent {
   readonly riskTier?: RiskTier;
   readonly selectedLenses?: readonly ReviewLens[];
   readonly lensSelectionReason?: string;
+  readonly artifactDigest?: string;
+  readonly refutationDigest?: string;
 }
 
 export interface ReviewReceipt {
@@ -194,6 +198,86 @@ export class CorrectionContextExceededError extends Error {
   }
 }
 
+export type ArtifactRole = 'capture' | 'refute';
+
+export type ArtifactAdmissionCode = 'binding_mismatch' | 'out_of_scope' | 'incomplete';
+
+/**
+ * A typed artifact-admission refusal (ADR 0022), mirroring gentle-ai's
+ * admission decisions: `binding_mismatch` (the payload does not bind to this
+ * review's frozen subject, or the refuter is the capturing identity),
+ * `out_of_scope` (the citation or lens is outside the frozen candidate/plan)
+ * and `incomplete` (the finding shape itself is invalid). A refusal stores
+ * nothing: admission is checked before any state is applied.
+ */
+export class ArtifactAdmissionError extends Error {
+  readonly code: ArtifactAdmissionCode;
+
+  constructor(code: ArtifactAdmissionCode, message: string) {
+    super(message);
+    this.name = 'ArtifactAdmissionError';
+    this.code = code;
+  }
+}
+
+/**
+ * The frozen artifact subject for one lens and role: sha256 over the
+ * canonical payload binding the review id, the diff fingerprint, the frozen
+ * manifest (the existing canonical manifest string) in frozen order, the
+ * lens and the role. Deterministic for a given review+lens+role, and a
+ * different review id or diff yields a different subject.
+ */
+export function artifactSubjectFor(review: Review, lens: ReviewLens, role: ArtifactRole): string {
+  const payload: Record<string, unknown> = {
+    reviewId: review.id,
+    diffSha256: review.diffSha256,
+    manifest: canonicalFrozenManifest(review.frozenFiles ?? []),
+    lens,
+    role,
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/**
+ * The capture artifact digest: sha256 over the canonical payload binding the
+ * finding to its lens's capture subject, with undefined fields omitted in
+ * fixed order. The message is the validated/trimmed one as stored.
+ */
+export function captureArtifactDigest(review: Review, finding: Finding): string {
+  const payload: Record<string, unknown> = {
+    subject: artifactSubjectFor(review, finding.lens, 'capture'),
+    lens: finding.lens,
+    severity: finding.severity,
+    ...(finding.path !== undefined ? { path: finding.path } : {}),
+    ...(finding.line !== undefined ? { line: finding.line } : {}),
+    message: typeof finding.message === 'string' ? finding.message.trim() : finding.message,
+    ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+/**
+ * The refutation artifact digest: sha256 over the canonical payload binding
+ * the refutation to the finding's lens refute subject, with by/reason
+ * trimmed as stored and undefined fields omitted.
+ */
+export function refutationArtifactDigest(
+  review: Review,
+  findingIndex: number,
+  input: { by: string; reason: string; path?: string; line?: number },
+): string {
+  const finding = review.findings[findingIndex];
+  const payload: Record<string, unknown> = {
+    subject: artifactSubjectFor(review, finding.lens, 'refute'),
+    findingIndex,
+    by: typeof input.by === 'string' ? input.by.trim() : input.by,
+    reason: typeof input.reason === 'string' ? input.reason.trim() : input.reason,
+    ...(input.path !== undefined ? { path: input.path } : {}),
+    ...(input.line !== undefined ? { line: input.line } : {}),
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 /** The default lens plan a tier carries: none, the default focus lens, or all four in canonical order. */
 export function requiredLensesForTier(tier: RiskTier): ReviewLens[] {
   if (tier === 'passive') return [];
@@ -234,6 +318,8 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.riskTier !== undefined) payload.riskTier = event.riskTier;
   if (event.selectedLenses !== undefined) payload.selectedLenses = [...event.selectedLenses];
   if (event.lensSelectionReason !== undefined) payload.lensSelectionReason = event.lensSelectionReason;
+  if (event.artifactDigest !== undefined) payload.artifactDigest = event.artifactDigest;
+  if (event.refutationDigest !== undefined) payload.refutationDigest = event.refutationDigest;
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -271,6 +357,8 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.riskTier !== undefined ? { riskTier: draft.riskTier } : {}),
     ...(draft.selectedLenses !== undefined ? { selectedLenses: [...draft.selectedLenses] } : {}),
     ...(draft.lensSelectionReason !== undefined ? { lensSelectionReason: draft.lensSelectionReason } : {}),
+    ...(draft.artifactDigest !== undefined ? { artifactDigest: draft.artifactDigest } : {}),
+    ...(draft.refutationDigest !== undefined ? { refutationDigest: draft.refutationDigest } : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -398,6 +486,7 @@ export function verifyReviewEvidence(review: Review): boolean {
 
   const findings = review.findings ?? [];
   if (!Array.isArray(findings) || findingEvents.length !== findings.length) return false;
+  const recomputeArtifactBinding = !correctionValidatedEvent && (review.frozenFiles ?? []).length > 0;
   for (let index = 0; index < findingEvents.length; index += 1) {
     const event = findingEvents[index];
     const finding = findings[index];
@@ -409,6 +498,23 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.attestedBy !== finding.attestedBy) return false;
     if (event.message !== finding.message) return false;
     if (event.at !== finding.recordedAt) return false;
+    // Artifact binding (ADR 0022): the digest is present on the finding and
+    // its capturing event together, or on neither (uniform absence is a
+    // legacy chain and replays). When present it must recompute from the
+    // frozen subject. After a validated correction the subject itself has
+    // moved to the corrected diff/manifest by design, and a manifest-less
+    // legacy review (empty frozenFiles, where the diff hash alone governs)
+    // has no manifest to recompute from, so in those cases the binding is
+    // checked against the chain-committed event digest instead of a subject
+    // that no longer exists in the stored review.
+    if ((finding.artifactDigest === undefined) !== (event.artifactDigest === undefined)) return false;
+    if (finding.artifactDigest !== undefined) {
+      if (finding.artifactDigest !== event.artifactDigest) return false;
+      if (recomputeArtifactBinding) {
+        const { artifactDigest: _findingDigest, refutationDigest: _findingRefutationDigest, ...withoutDigests } = finding;
+        if (finding.artifactDigest !== captureArtifactDigest(review, withoutDigests)) return false;
+      }
+    }
   }
 
   if (findings.some((finding) => finding.refutedBy !== undefined && finding.addressedBy !== undefined)) return false;
@@ -428,6 +534,27 @@ export function verifyReviewEvidence(review: Review): boolean {
     if (event.path !== finding.refutedPath) return false;
     if (event.line !== finding.refutedLine) return false;
     if (event.at !== finding.refutedAt) return false;
+  }
+  // Refutation binding mirrors capture binding above: present on the finding
+  // and its refuted event together or on neither (legacy), and recomputed
+  // from the frozen refute subject unless a validated correction moved it.
+  for (let index = 0; index < findings.length; index += 1) {
+    const finding = findings[index];
+    const refutedEvent = refutedEvents.find((candidate) => candidate.findingIndex === index);
+    if ((finding.refutationDigest === undefined) !== (refutedEvent?.refutationDigest === undefined)) return false;
+    if (finding.refutationDigest !== undefined) {
+      if (finding.refutationDigest !== refutedEvent?.refutationDigest) return false;
+      if (recomputeArtifactBinding) {
+        if (finding.refutedBy === undefined || finding.refutedReason === undefined) return false;
+        const expected = refutationArtifactDigest(review, index, {
+          by: finding.refutedBy,
+          reason: finding.refutedReason,
+          ...(finding.refutedPath !== undefined ? { path: finding.refutedPath } : {}),
+          ...(finding.refutedLine !== undefined ? { line: finding.refutedLine } : {}),
+        });
+        if (finding.refutationDigest !== expected) return false;
+      }
+    }
   }
 
   // `started` and `sealed` commit to the review as it was sealed, before any
@@ -550,6 +677,7 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
         ...(finding.line !== undefined ? { line: finding.line } : {}),
         ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
         message: finding.message.trim(),
+        ...(finding.artifactDigest !== undefined ? { artifactDigest: finding.artifactDigest } : {}),
       }),
     );
   });
@@ -564,6 +692,7 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
         message: (finding.refutedReason ?? '').trim(),
         ...(finding.refutedPath !== undefined ? { path: finding.refutedPath } : {}),
         ...(finding.refutedLine !== undefined ? { line: finding.refutedLine } : {}),
+        ...(finding.refutationDigest !== undefined ? { refutationDigest: finding.refutationDigest } : {}),
       }),
     );
   });
@@ -947,23 +1076,44 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
   // recordedAt is discarded and replaced with the capture clock, so the
   // event and the finding share one timestamp.
   const stamped: Finding = { ...finding, recordedAt: now };
-  const { message } = validateFindingFields(stamped, (reason) => new Error(`invalid finding: ${reason}`));
+  const { message } = validateFindingFields(
+    stamped,
+    (reason) => new ArtifactAdmissionError('incomplete', `invalid finding: ${reason}`),
+  );
   if (finding.path !== undefined) {
     const frozen = review.frozenFiles.find((file) => file.path === finding.path);
     if (!frozen) {
-      throw new Error(`finding path is not in frozen candidate: ${finding.path}`);
+      throw new ArtifactAdmissionError('out_of_scope', `finding path is not in frozen candidate: ${finding.path}`);
     }
     if (frozen.deleted) {
-      throw new Error(`finding cites a deleted frozen file: ${finding.path}`);
+      throw new ArtifactAdmissionError('out_of_scope', `finding cites a deleted frozen file: ${finding.path}`);
     }
     if (finding.line !== undefined && finding.line > frozen.lineCount) {
-      throw new Error(`finding line exceeds frozen candidate: ${finding.path}:${finding.line}`);
+      throw new ArtifactAdmissionError(
+        'out_of_scope',
+        `finding line exceeds frozen candidate: ${finding.path}:${finding.line}`,
+      );
     }
   }
   const evidence = evidenceForTransition(review);
   const plan = lensPlanFor(review);
   if (!plan.includes(finding.lens)) {
-    throw new Error(`lens "${finding.lens}" is not in this review's selected lens plan (${plan.join(', ')})`);
+    throw new ArtifactAdmissionError(
+      'out_of_scope',
+      `lens "${finding.lens}" is not in this review's selected lens plan (${plan.join(', ')})`,
+    );
+  }
+  // Provider-owned admission (ADR 0022): the server recomputes the digest
+  // over this review's frozen capture subject and the stored finding. A
+  // caller-supplied digest that differs refuses the capture and stores
+  // nothing; no digest supplied binds to the recomputed one.
+  const candidate: Finding = { ...stamped, message };
+  const artifactDigest = captureArtifactDigest(review, candidate);
+  if (finding.artifactDigest !== undefined && finding.artifactDigest !== artifactDigest) {
+    throw new ArtifactAdmissionError(
+      'binding_mismatch',
+      `artifact digest mismatch for lens "${finding.lens}": the finding does not bind to this review's frozen subject`,
+    );
   }
   const event = appendEvidenceEvent(evidence, {
     kind: 'finding_captured',
@@ -975,12 +1125,13 @@ export function captureFinding(review: Review, finding: Finding, now: string): R
     ...(finding.line !== undefined ? { line: finding.line } : {}),
     ...(finding.attestedBy !== undefined ? { attestedBy: finding.attestedBy } : {}),
     message,
+    artifactDigest,
   });
   return {
     ...review,
     filesChanged: [...review.filesChanged],
     frozenFiles: review.frozenFiles.map((file) => ({ ...file })),
-    findings: [...review.findings.map(cloneFinding), { ...stamped, message }],
+    findings: [...review.findings.map(cloneFinding), { ...candidate, artifactDigest }],
     evidence: [...evidence, event],
     updatedAt: now,
   };
@@ -1041,6 +1192,21 @@ export function refuteFinding(
       throw new Error(`finding line exceeds frozen candidate: ${input.path}:${input.line}`);
     }
   }
+  // Refuter independence (ADR 0022): the identity that captured the finding
+  // cannot refute it, so self-refutation is refused at admission and stores
+  // nothing. Checked after every other validation, before anything applies.
+  if (target.attestedBy !== undefined && target.attestedBy.trim() === by) {
+    throw new ArtifactAdmissionError(
+      'binding_mismatch',
+      'a finding cannot be refuted by the identity that captured it',
+    );
+  }
+  const refutationDigest = refutationArtifactDigest(review, findingIndex, {
+    by,
+    reason,
+    ...(input.path !== undefined ? { path: input.path } : {}),
+    ...(input.line !== undefined ? { line: input.line } : {}),
+  });
   const evidence = evidenceForTransition(review);
   const event = appendEvidenceEvent(evidence, {
     kind: 'finding_refuted',
@@ -1050,6 +1216,7 @@ export function refuteFinding(
     message: reason,
     ...(input.path !== undefined ? { path: input.path } : {}),
     ...(input.line !== undefined ? { line: input.line } : {}),
+    refutationDigest,
   });
   return {
     ...review,
@@ -1064,6 +1231,7 @@ export function refuteFinding(
             refutedReason: reason,
             ...(input.path !== undefined ? { refutedPath: input.path } : {}),
             ...(input.line !== undefined ? { refutedLine: input.line } : {}),
+            refutationDigest,
           }
         : { ...finding },
     ),
@@ -1602,6 +1770,12 @@ function validateEvidenceEvents(
     ) {
       throw fail(`${at}.lensSelectionReason must be a string of 1..500 trimmed characters`);
     }
+    for (const field of ['artifactDigest', 'refutationDigest'] as const) {
+      const fieldValue = entry[field];
+      if (fieldValue !== undefined && (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue))) {
+        throw fail(`${at}.${field} must be a 64-character hex digest`);
+      }
+    }
     for (const field of ['attestedBy', 'ackBy', 'abandonBy', 'invalidateBy'] as const) {
       const fieldValue = entry[field];
       if (fieldValue !== undefined && (typeof fieldValue !== 'string' || fieldValue.trim().length > 200)) {
@@ -1643,6 +1817,8 @@ function validateEvidenceEvents(
       ...(entry.lensSelectionReason !== undefined
         ? { lensSelectionReason: (entry.lensSelectionReason as string).trim() }
         : {}),
+      ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
+      ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
       hash: entry.hash,
     };
   });
@@ -1774,12 +1950,19 @@ export function validateReviewShape(value: unknown): Review {
   if (!Array.isArray(value.findings)) throw fail('findings must be an array');
   const findings = value.findings.map((entry, index) => {
     if (!isRecord(entry)) throw fail(`findings[${index}] must be an object`);
+    for (const field of ['artifactDigest', 'refutationDigest'] as const) {
+      const fieldValue = entry[field];
+      if (fieldValue !== undefined && (typeof fieldValue !== 'string' || !/^[0-9a-f]{64}$/.test(fieldValue))) {
+        throw fail(`findings[${index}].${field} must be a 64-character hex digest`);
+      }
+    }
     const finding: Finding = {
       lens: entry.lens as ReviewLens,
       severity: entry.severity as FindingSeverity,
       ...(entry.path !== undefined ? { path: entry.path as string } : {}),
       ...(entry.line !== undefined ? { line: entry.line as number } : {}),
       ...(entry.attestedBy !== undefined ? { attestedBy: entry.attestedBy as string } : {}),
+      ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
       ...(entry.addressedAt !== undefined ? { addressedAt: entry.addressedAt as string } : {}),
       ...(entry.addressedBy !== undefined ? { addressedBy: entry.addressedBy as string } : {}),
       ...(entry.refutedAt !== undefined ? { refutedAt: entry.refutedAt as string } : {}),
@@ -1787,6 +1970,7 @@ export function validateReviewShape(value: unknown): Review {
       ...(entry.refutedReason !== undefined ? { refutedReason: entry.refutedReason as string } : {}),
       ...(entry.refutedPath !== undefined ? { refutedPath: entry.refutedPath as string } : {}),
       ...(entry.refutedLine !== undefined ? { refutedLine: entry.refutedLine as number } : {}),
+      ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
       message: entry.message as string,
       recordedAt: entry.recordedAt as string,
     };
