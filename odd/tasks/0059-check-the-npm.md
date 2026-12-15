@@ -9,7 +9,7 @@ R1 · "Check the npm registry for a newer gentle-mcp-server behind a cooldown an
 ## Done when
 
 ## Steps
-- [ ] T1 · Check the npm registry for a newer gentle-mcp-server behind a cooldown and apply it only on explicit request   R1 · S1
+- [x] T1 · Check the npm registry for a newer gentle-mcp-server behind a cooldown and apply it only on explicit request   R1 · S1 · tree:b42263d7fee7961a0444bcf666568a22de6c5990
 
 ## History
 L1 · "Check the npm registry for a newer gentle-mcp-server behind a cooldown and apply it only on explicit request"
