@@ -9,7 +9,7 @@ R1 · "Execute the whole frozen lens plan in one call, concurrently on the comma
 ## Done when
 
 ## Steps
-- [ ] T1 · Execute the whole frozen lens plan in one call, concurrently on the command route and batched on the relay   R1 · S1
+- [x] T1 · Execute the whole frozen lens plan in one call, concurrently on the command route and batched on the relay   R1 · S1 · tree:759c8e906d65ef0c4412ca6cbacfe45d574b6555
 
 ## History
 L1 · "Execute the whole frozen lens plan in one call, concurrently on the command route and batched on the relay"
