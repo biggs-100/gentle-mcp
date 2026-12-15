@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import { LensExecutionRefusedError } from '../domain/review-execution.js';
@@ -48,7 +49,7 @@ const LENS_INSTRUCTIONS: Record<ReviewLens, string> = {
 /** The attested identity bound in review.ts: a finding's attestedBy is at most 200 characters. */
 const ATTESTED_BY_MAX_CHARS = 200;
 
-/** The environment variable that names the executable one lens execution spawns. */
+/** The environment variable that names the command line one lens execution spawns. */
 export const LENS_EXECUTOR_ENV = 'GENTLE_MCP_LENS_EXECUTOR';
 
 export interface CommandExecutorOptions {
@@ -252,14 +253,70 @@ export function createCommandExecutor(options: CommandExecutorOptions): ExecuteL
 }
 
 /**
- * Resolve the configured lens executor from the environment. The named
- * executable is spawned with no arguments and receives the prompt on stdin.
- * Unset or blank means no executor is configured: `review_execute` then
- * reports `executor_unavailable` instead of guessing a host binary and
- * spawning something nobody asked for.
+ * Split a configured command line into tokens: whitespace separates tokens
+ * outside double quotes, double quotes group a token and are stripped, and
+ * `\"` is a literal quote. Backslashes are otherwise literal, so Windows
+ * paths pass through untouched. An unterminated quote groups to the end of
+ * the value rather than refusing — the spawn then reports the bad path.
+ */
+function splitCommandLine(value: string): string[] {
+  const tokens: string[] = [];
+  let token = '';
+  let hasToken = false;
+  let inQuotes = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '\\' && value[i + 1] === '"') {
+      token += '"';
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      hasToken = true;
+      continue;
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(token);
+        token = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(token);
+  return tokens;
+}
+
+/**
+ * Resolve the configured lens executor from the environment. The value is
+ * a command line: the first token is the command, the rest are its
+ * arguments, and the prompt reaches it on stdin. For back-compat, a value
+ * that exists wholesale as a path on disk is treated as the command with
+ * no arguments — checked before splitting, with one pair of surrounding
+ * quotes stripped for that check — so a bare executable path containing
+ * spaces (for example under `C:\Program Files`) keeps working unquoted.
+ * The remaining spaces limitation: an unquoted path containing spaces
+ * splits at the spaces unless it exists wholesale, so quote such a path;
+ * the quoted wholesale check resolves a quoted existing path as one
+ * command. Unset, blank, or a value yielding no command (quotes-only)
+ * means no executor is configured: `review_execute` then reports
+ * `executor_unavailable` instead of guessing a host binary and spawning
+ * something nobody asked for.
  */
 export function commandExecutorFromEnv(env: NodeJS.ProcessEnv = process.env): ExecuteLens | undefined {
-  const command = env[LENS_EXECUTOR_ENV]?.trim();
-  if (command === undefined || command.length === 0) return undefined;
-  return createCommandExecutor({ command });
+  const raw = env[LENS_EXECUTOR_ENV]?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (existsSync(raw)) return createCommandExecutor({ command: raw });
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    const unquoted = raw.slice(1, -1);
+    if (existsSync(unquoted)) return createCommandExecutor({ command: unquoted });
+  }
+  const [command, ...args] = splitCommandLine(raw);
+  if (command === undefined || command.trim().length === 0) return undefined;
+  return createCommandExecutor({ command, args });
 }

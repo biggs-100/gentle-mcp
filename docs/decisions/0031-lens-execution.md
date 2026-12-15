@@ -67,10 +67,15 @@ same before/after candidate check and all-or-nothing admission.
   `malformed_result`. A success envelope therefore always means the lens left
   a trace the seal can count.
 - **The binding is named at the process edge.**
-  `commandExecutorFromEnv` reads `GENTLE_MCP_LENS_EXECUTOR`: the named
-  executable is spawned with no extra arguments and receives the prompt on
-  stdin. `src/index.ts` binds it once at startup; a server built in-process
-  injects an executor through `createServer`'s third argument. Unset or blank
+  `commandExecutorFromEnv` reads `GENTLE_MCP_LENS_EXECUTOR`: the value is a
+  command line (a quote-aware split: whitespace separates tokens, double
+  quotes group a token and are stripped), its first token is the command and
+  the rest are its arguments, and the prompt arrives on stdin. A value that
+  exists wholesale as a path on disk is instead treated as a bare command
+  with no arguments, for back-compat with configurations that name a single
+  executable, including paths containing spaces. `src/index.ts` binds it once
+  at startup; a server built in-process injects an executor through
+  `createServer`'s third argument. Unset or blank
   configures nothing, so the tool refuses with `executor_unavailable` instead
   of guessing a host binary and spawning something nobody named.
 

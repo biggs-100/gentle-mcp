@@ -895,8 +895,19 @@ async function tempGitProject(): Promise<string> {
 
 // Interactive review session: unlike runGenericSession, each call is issued
 // after the caller has read the previous parsed result (the review id).
-async function withReviewSession<T>(fn: (call: (name: string, args: Record<string, unknown>) => Promise<any>) => Promise<T>): Promise<T> {
-  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+async function withReviewSession<T>(
+  fn: (call: (name: string, args: Record<string, unknown>) => Promise<any>) => Promise<T>,
+  env?: Record<string, string>,
+): Promise<T> {
+  // Per-spawn env, mirroring runGenericSession: when env is given it layers
+  // over process.env, except GENTLE_MCP_LENS_EXECUTOR which is removed first
+  // so a host shell that happens to define it cannot leak into a session
+  // that means to run unconfigured.
+  const childEnv = env === undefined ? process.env : { ...process.env, ...env };
+  if (env !== undefined && env.GENTLE_MCP_LENS_EXECUTOR === undefined) {
+    delete childEnv.GENTLE_MCP_LENS_EXECUTOR;
+  }
+  const child = spawn(process.execPath, [join(root, 'dist/index.js')], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: childEnv });
   let nextId = 1;
   try {
     const pending = new Map<number, (msg: RpcResponse) => void>();
@@ -2988,6 +2999,174 @@ describe('command review executor adapter', () => {
     // so this pins the resolution (set, padded, blank) without spawning.
     assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: process.execPath }), 'function');
     assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: `  ${process.execPath}  ` }), 'function');
+  });
+
+  test('a command-line GENTLE_MCP_LENS_EXECUTOR runs the named script and returns its findings', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const file = executorScript(
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        "  const sawLens = input.includes('reliability');",
+        "  const sawPatch = input.includes('+const x = 1;');",
+        "  process.stdout.write(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'warning', message: `lens:${sawLens} patch:${sawPatch}` }] }));",
+        '});',
+      ].join('\n'),
+    );
+    // Both tokens are quoted: process.execPath itself may contain spaces
+    // (C:\Program Files\nodejs\node.exe on Windows), and the env value is a
+    // command line whose first token is the command and the rest are args.
+    const execute = commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: `"${process.execPath}" "${file}"` });
+    assert.equal(typeof execute, 'function');
+    const result = await execute(REQUEST);
+    assert.match(result.attestedBy, /^command:/);
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].lens, 'reliability');
+    assert.equal(result.findings[0].severity, 'warning');
+    assert.equal(result.findings[0].message, 'lens:true patch:true');
+  });
+
+  test('a quoted script path containing a space in GENTLE_MCP_LENS_EXECUTOR still resolves and runs', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    const spacedDir = join(mkdtempSync(join(tmpdir(), 'gentle-mcp-executor-')), 'executor dir');
+    mkdirSync(spacedDir, { recursive: true });
+    const file = join(spacedDir, 'executor.mjs');
+    writeFileSync(
+      file,
+      "process.stdout.write(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'spaced script ran' }] }));\n",
+    );
+    const execute = commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: `"${process.execPath}" "${file}"` });
+    assert.equal(typeof execute, 'function');
+    const result = await execute(REQUEST);
+    assert.equal(result.findings[0].message, 'spaced script ran');
+  });
+
+  test('a bare existing executable path in GENTLE_MCP_LENS_EXECUTOR still resolves as one command', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    // Back-compat: a value that exists wholesale as a path is the command
+    // with no arguments, even when the path contains spaces. Resolution
+    // only: spawning node with no args would read stdin as JS.
+    assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: process.execPath }), 'function');
+    // One pair of surrounding quotes around such a wholesale path is
+    // stripped before the exists check, so the quoted form resolves too.
+    assert.equal(typeof commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: `"${process.execPath}"` }), 'function');
+  });
+
+  test('a quotes-only GENTLE_MCP_LENS_EXECUTOR configures no executor', async () => {
+    const { commandExecutorFromEnv } = (await import('../../dist/adapters/command-executor.js')) as any;
+    assert.equal(commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: '""' }), undefined);
+    assert.equal(commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: '"   "' }), undefined);
+    assert.equal(commandExecutorFromEnv({ GENTLE_MCP_LENS_EXECUTOR: '  ""  ' }), undefined);
+  });
+});
+
+describe('review_execute over stdio with GENTLE_MCP_LENS_EXECUTOR configured', () => {
+  // A fake lens executor: reads the composed prompt, pulls the lens out of
+  // the `You are executing one review lens: <lens>.` line, refuses (exit 2)
+  // unless the prompt names the changed file, and prints one warning
+  // finding for that lens. This is the composition index.ts binds at the
+  // process edge; dropping that binding must turn the positive test red.
+  function fakeLensExecutorScript(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-fake-lens-'));
+    const file = join(dir, 'fake-lens.mjs');
+    writeFileSync(
+      file,
+      [
+        "let input = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (chunk) => { input += chunk; });",
+        "process.stdin.on('end', () => {",
+        "  const match = input.match(/You are executing one review lens: ([a-z]+)\\./);",
+        '  const lens = match?.[1];',
+        "  if (!lens || !input.includes('app.ts')) {",
+        "    process.stderr.write('fake lens executor: prompt missing the lens or app.ts');",
+        '    process.exit(2);',
+        '  }',
+        "  process.stdout.write(JSON.stringify({ findings: [{ lens, severity: 'warning', message: `fake ${lens} execution over app.ts` }] }) + '\\n');",
+        '});',
+        '',
+      ].join('\n'),
+    );
+    return file;
+  }
+
+  // One medium candidate (a new source file) whose only planned lens is
+  // reliability, started over the session with assess consent.
+  async function startMediumReview(
+    call: (name: string, args: Record<string, unknown>) => Promise<any>,
+    project: string,
+  ): Promise<{ reviewId: string; revision: number; evidenceLength: number }> {
+    writeFileSync(join(project, 'app.ts'), 'export const x = 1;\n');
+    const assessed = await call('review_assess', { projectPath: project });
+    assert.equal(assessed.parsed?.assessment?.tier, 'medium', JSON.stringify(assessed.result));
+    assert.deepEqual(assessed.parsed.assessment.requiredLenses, ['reliability']);
+    const started = await call('review_start', {
+      projectPath: project,
+      consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+    });
+    assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+    assert.deepEqual(started.parsed.review.requiredLenses, ['reliability']);
+    return {
+      reviewId: started.parsed.review.id as string,
+      revision: started.parsed.review.revision as number,
+      // review_start returns a summary (evidenceCount, no evidence array);
+      // full payloads (execute/get) carry the evidence chain itself.
+      evidenceLength: (started.parsed.review.evidenceCount ?? started.parsed.review.evidence?.length) as number,
+    };
+  }
+
+  test('review_execute admits the configured executor finding over stdio and the review seals approved', async () => {
+    const project = await tempGitProject();
+    const script = fakeLensExecutorScript();
+    // Both tokens quoted: process.execPath may itself contain spaces on
+    // Windows (C:\Program Files\nodejs\node.exe).
+    const env = { GENTLE_MCP_LENS_EXECUTOR: `"${process.execPath}" "${script}"` };
+    await withReviewSession(async (call) => {
+      const { reviewId, revision, evidenceLength } = await startMediumReview(call, project);
+      const executed = await call('review_execute', {
+        projectPath: project,
+        reviewId,
+        lens: 'reliability',
+        expectedRevision: revision,
+      });
+      assert.equal(executed.parsed?.ok, true, JSON.stringify(executed.result));
+      assert.equal(executed.parsed.review.evidence.length, evidenceLength + 1, 'the capture appends exactly one evidence event');
+      assert.equal(executed.parsed.review.findings.length, 1);
+      const finding = executed.parsed.review.findings[0];
+      assert.equal(finding.lens, 'reliability');
+      assert.equal(finding.severity, 'warning');
+      assert.match(String(finding.attestedBy), /^command:/, JSON.stringify(finding));
+      assert.equal(finding.message, 'fake reliability execution over app.ts');
+      const sealed = await call('review_seal', { projectPath: project, reviewId });
+      assert.equal(sealed.parsed?.ok, true, JSON.stringify(sealed.result));
+      assert.equal(sealed.parsed.review.verdict, 'approved');
+    }, env);
+  });
+
+  test('review_execute without GENTLE_MCP_LENS_EXECUTOR configured refuses executor_unavailable over stdio and stores no finding', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      const { reviewId, revision, evidenceLength } = await startMediumReview(call, project);
+      const executed = await call('review_execute', {
+        projectPath: project,
+        reviewId,
+        lens: 'reliability',
+        expectedRevision: revision,
+      });
+      assert.equal(executed.result?.isError, true, JSON.stringify(executed.result));
+      assert.equal(executed.parsed?.ok, false);
+      assert.match(String(executed.parsed?.error), /executor_unavailable/, JSON.stringify(executed.result));
+      const got = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(got.parsed?.ok, true, JSON.stringify(got.result));
+      assert.equal(got.parsed.review.findings.length, 0, 'a refused execution stores no finding');
+      assert.equal(
+        got.parsed.review.evidence?.length ?? got.parsed.review.evidenceCount,
+        evidenceLength,
+        'a refused execution appends no evidence',
+      );
+    }, {});
   });
 });
 
