@@ -8,7 +8,7 @@ R1 · "Require the expected revision on every review mutation"
 ## Done when
 
 ## Steps
-- [ ] T1 · Require the expected revision on every review mutation   R1
+- [x] T1 · Require the expected revision on every review mutation   R1 · tree:341589a10c82b365a1f8ac8bd8b70517c8d32518
 
 ## History
 L1 · "Require the expected revision on every review mutation"
