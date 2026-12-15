@@ -8,7 +8,7 @@ R1 · "Relay one blocker refutation to the host agent and admit its submitted re
 ## Done when
 
 ## Steps
-- [ ] T1 · Relay one blocker refutation to the host agent and admit its submitted result   R1
+- [x] T1 · Relay one blocker refutation to the host agent and admit its submitted result   R1 · tree:2c194add69fb00dea348eb9957312c7510f4538d
 
 ## History
 L1 · "Relay one blocker refutation to the host agent and admit its submitted result"
