@@ -146,6 +146,17 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+/**
+ * The STATUS copy of review.ts `hashEvidenceEvent` (see the purity note
+ * above): the canonical evidence hash over the named payload fields,
+ * ignoring the stored `.hash`. Duplicated because a runtime sibling import
+ * cannot be resolved by Node's type stripping in the src-level tests;
+ * tests/domain/verifier-parity.test.ts pins this copy to the original.
+ */
+export function hashStatusEvidenceEvent(event: ReviewEvidenceEvent): string {
+  return canonicalEvidenceHash(event);
+}
+
 function canonicalFrozenManifest(files: readonly FrozenFile[]): string {
   return JSON.stringify(
     files.map((file) => ({

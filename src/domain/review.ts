@@ -596,6 +596,47 @@ export function validateRecoveryProvenance(
   normalizeRecoveryProvenance(recovery, ownLineageId, successorBudget, (reason) => new Error(reason));
 }
 
+/**
+ * Every field name the canonical evidence payload commits to, in commitment
+ * order (ADR 0029). Adding a canonical field requires adding its name here
+ * and mirroring it in status.ts; tests/domain/verifier-parity.test.ts
+ * enforces both.
+ */
+export const EVIDENCE_CANONICAL_FIELDS = [
+  'seq',
+  'kind',
+  'at',
+  'prevHash',
+  'findingIndex',
+  'lens',
+  'severity',
+  'path',
+  'line',
+  'attestedBy',
+  'message',
+  'verdict',
+  'findingsCount',
+  'diffSha256',
+  'ackBy',
+  'abandonBy',
+  'abandonReason',
+  'invalidateBy',
+  'invalidateReason',
+  'addressedCount',
+  'riskTier',
+  'selectedLenses',
+  'lensSelectionReason',
+  'artifactDigest',
+  'refutationDigest',
+  'agentEscalation',
+  'originalChangedLines',
+  'correctionBudget',
+  'correctionBudgetPolicy',
+  'recovery',
+  'policyHash',
+  'frozenPolicyContent',
+] as const;
+
 function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string {
   const payload: Record<string, unknown> = {
     seq: event.seq,
