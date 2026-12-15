@@ -174,6 +174,10 @@ const frozenFileSchema = z.object({
   deleted: z.boolean().optional(),
   binary: z.boolean().optional(),
 });
+const agentEscalationSchema = z.object({
+  item: z.number(),
+  reason: z.string(),
+});
 const reviewEvidenceEventSchema = z.object({
   seq: z.number().int(),
   kind: z.enum(['started', 'finding_captured', 'finding_refuted', 'sealed', 'correction_started', 'finding_addressed', 'correction_validated', 'acknowledged', 'abandoned', 'invalidated']),
@@ -201,6 +205,7 @@ const reviewEvidenceEventSchema = z.object({
   lensSelectionReason: z.string().optional(),
   artifactDigest: z.string().optional(),
   refutationDigest: z.string().optional(),
+  agentEscalation: agentEscalationSchema.optional(),
 });
 const artifactSubjectSchema = z.object({
   lens: reviewLensSchema,
@@ -228,6 +233,7 @@ const reviewSchema = z.object({
   risk: reviewRiskSchema.optional(),
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
+  agentEscalation: agentEscalationSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -275,6 +281,7 @@ const reviewSummarySchema = z.object({
   artifactSubjects: z.array(artifactSubjectSchema),
   selectedLenses: z.array(reviewLensSchema).optional(),
   lensSelectionReason: z.string().optional(),
+  agentEscalation: agentEscalationSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   acknowledgedAt: z.string().optional(),
@@ -577,10 +584,26 @@ export function createServer(
           .enum(['risk', 'readability', 'reliability', 'resilience'])
           .optional()
           .describe('The single lens a medium candidate runs; defaults to reliability. Ignored on passive and high candidates.'),
+        escalateItem: z
+          .number()
+          .int()
+          .min(1)
+          .max(6)
+          .optional()
+          .describe(
+            'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, so an escalated candidate requires consent and runs all four lenses.',
+          ),
+        escalateReason: z
+          .string()
+          .max(500)
+          .optional()
+          .describe(
+            'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem and is frozen trimmed with the review.',
+          ),
       }),
       outputSchema: reviewStartOutputSchema,
     },
-    async ({ projectPath, taskId, baseRef, consent, supersedes, lenses, lensesReason, focus }) => {
+    async ({ projectPath, taskId, baseRef, consent, supersedes, lenses, lensesReason, focus, escalateItem, escalateReason }) => {
       try {
         return success({
           review: await reviews.start(resolve(projectPath ?? process.cwd()), {
@@ -591,6 +614,8 @@ export function createServer(
             lenses,
             lensesReason,
             focus,
+            escalateItem,
+            escalateReason,
           }),
         });
       } catch (error) {
@@ -615,12 +640,28 @@ export function createServer(
       inputSchema: z.object({
         projectPath: projectPathField,
         baseRef: z.string().optional(),
+        escalateItem: z
+          .number()
+          .int()
+          .min(1)
+          .max(6)
+          .optional()
+          .describe(
+            'Agent escalation to high risk, citing one item: 1 data or irreversible effects, 2 security, 3 contracts others consume, 4 concurrency, 5 delivery or environment, 6 no test catches it. Must come together with escalateReason; raises the tier before lens selection and consent, exactly as review_start would assess it.',
+          ),
+        escalateReason: z
+          .string()
+          .max(500)
+          .optional()
+          .describe(
+            'Why this candidate is high risk despite the classifier tier (required with escalateItem, at most 500 characters); must come together with escalateItem.',
+          ),
       }),
       outputSchema: reviewAssessOutputSchema,
     },
-    async ({ projectPath, baseRef }) => {
+    async ({ projectPath, baseRef, escalateItem, escalateReason }) => {
       try {
-        return success({ assessment: await reviews.assess(resolve(projectPath ?? process.cwd()), { baseRef }) });
+        return success({ assessment: await reviews.assess(resolve(projectPath ?? process.cwd()), { baseRef, escalateItem, escalateReason }) });
       } catch (error) {
         return failure(error);
       }

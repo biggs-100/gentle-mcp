@@ -53,9 +53,11 @@ function cloneReviews(reviews: readonly Review[]): Review[] {
     evidence: (review.evidence ?? []).map((event) => ({
       ...event,
       ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
+      ...(event.agentEscalation !== undefined ? { agentEscalation: { ...event.agentEscalation } } : {}),
     })),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
+    ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.abandonedAt !== undefined ? { abandonedAt: review.abandonedAt } : {}),
     ...(review.abandonedBy !== undefined ? { abandonedBy: review.abandonedBy } : {}),
@@ -249,6 +251,28 @@ function expectedLensesForTier(tier: string): string[] {
   if (tier === 'passive') return [];
   if (tier === 'medium') return ['reliability'];
   return [...REVIEW_LENS_ORDER];
+}
+
+/**
+ * The narrow agent-escalation rule, duplicated from risk.ts
+ * `validateAgentEscalation` exactly like the other review rules here: an
+ * integer item from 1 to 6 and a trimmed non-empty reason of at most 500
+ * UTF-8 bytes. Returns the trimmed frozen copy.
+ */
+function parseAgentEscalation(value: unknown, at: string): NonNullable<Review['agentEscalation']> {
+  if (!isRecord(value)) throw invalid(`${at} must be an object`);
+  const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
+  if (
+    typeof value.item !== 'number' ||
+    !Number.isInteger(value.item) ||
+    value.item < 1 ||
+    value.item > 6 ||
+    reason.length === 0 ||
+    new TextEncoder().encode(reason).length > 500
+  ) {
+    throw invalid(`${at} requires an item from 1 to 6 and a non-empty bounded reason`);
+  }
+  return { item: value.item, reason };
 }
 
 function parseRisk(value: unknown, at: string): Review['risk'] {
@@ -652,6 +676,7 @@ function parseReviews(value: unknown): Review[] {
       ) {
         throw invalid(`${itemAt}.lensSelectionReason must be a string of 1..500 trimmed characters`);
       }
+      const agentEscalation = item.agentEscalation !== undefined ? parseAgentEscalation(item.agentEscalation, `${itemAt}.agentEscalation`) : undefined;
       if (item.artifactDigest !== undefined && (typeof item.artifactDigest !== 'string' || !/^[0-9a-f]{64}$/.test(item.artifactDigest))) {
         throw invalid(`${itemAt}.artifactDigest must be a 64-character hex digest`);
       }
@@ -686,6 +711,7 @@ function parseReviews(value: unknown): Review[] {
         ...(item.lensSelectionReason !== undefined
           ? { lensSelectionReason: (item.lensSelectionReason as string).trim() }
           : {}),
+        ...(agentEscalation !== undefined ? { agentEscalation } : {}),
         ...(item.artifactDigest !== undefined ? { artifactDigest: item.artifactDigest as string } : {}),
         ...(item.refutationDigest !== undefined ? { refutationDigest: item.refutationDigest as string } : {}),
         hash: item.hash,
@@ -724,6 +750,12 @@ function parseReviews(value: unknown): Review[] {
       }
       lensSelectionReason = entry.lensSelectionReason.trim();
     }
+    let agentEscalation: Review['agentEscalation'];
+    if (entry.agentEscalation !== undefined) {
+      agentEscalation = parseAgentEscalation(entry.agentEscalation, `${at}.agentEscalation`);
+      if (risk?.tier !== 'high') throw invalid(`${at}.agentEscalation requires a high risk tier`);
+      if (evidence.length === 0) throw invalid(`${at}.agentEscalation requires an evidence chain`);
+    }
     if (selectedLenses !== undefined) {
       const tier = risk?.tier;
       if (tier === 'passive' && selectedLenses.length !== 0) {
@@ -756,6 +788,7 @@ function parseReviews(value: unknown): Review[] {
       ...(risk !== undefined ? { risk } : {}),
       ...(selectedLenses !== undefined ? { selectedLenses } : {}),
       ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
+      ...(agentEscalation !== undefined ? { agentEscalation } : {}),
       createdAt: entry.createdAt,
       updatedAt: entry.updatedAt,
       ...(entry.acknowledgedAt !== undefined ? { acknowledgedAt: entry.acknowledgedAt as string } : {}),

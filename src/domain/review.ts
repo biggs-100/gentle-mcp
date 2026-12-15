@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { RiskAssessment, RiskLens, RiskTier } from './risk.js';
+import type { AgentEscalation, RiskAssessment, RiskLens, RiskTier } from './risk.js';
 
 // The lens union is owned by risk.ts (declared once, there); review.ts only
 // aliases the type. The runtime list and plan stay here because review.ts is
@@ -86,6 +86,7 @@ export interface ReviewEvidenceEvent {
   readonly lensSelectionReason?: string;
   readonly artifactDigest?: string;
   readonly refutationDigest?: string;
+  readonly agentEscalation?: AgentEscalation;
 }
 
 export interface ReviewReceipt {
@@ -112,6 +113,7 @@ export interface Review {
   readonly risk?: ReviewRisk;
   readonly selectedLenses?: readonly ReviewLens[];
   readonly lensSelectionReason?: string;
+  readonly agentEscalation?: AgentEscalation;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly acknowledgedAt?: string;
@@ -288,6 +290,30 @@ export function requiredLensesForTier(tier: RiskTier): ReviewLens[] {
 /** Duplicated from risk.ts (see the note on the lens union above); a domain test pins the two copies together. */
 export const LENS_SELECTION_REASON_MAX = 500;
 
+/** Duplicated from risk.ts (see the note above): the escalation reason bound in UTF-8 bytes. */
+export const AGENT_ESCALATION_REASON_MAX_BYTES = 500;
+
+/**
+ * The narrow escalation rule, duplicated from risk.ts `validateAgentEscalation`
+ * (see the note above): an integer item from 1 to 6 and a trimmed non-empty
+ * reason of at most 500 UTF-8 bytes. Returns the trimmed frozen copy.
+ */
+function normalizeAgentEscalation(value: AgentEscalation, fail: (reason: string) => Error): AgentEscalation {
+  if (!isRecord(value)) throw fail('agentEscalation must be an object');
+  const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
+  if (
+    typeof value.item !== 'number' ||
+    !Number.isInteger(value.item) ||
+    value.item < 1 ||
+    value.item > 6 ||
+    reason.length === 0 ||
+    new TextEncoder().encode(reason).length > AGENT_ESCALATION_REASON_MAX_BYTES
+  ) {
+    throw fail('agentEscalation requires an item from 1 to 6 and a non-empty bounded reason');
+  }
+  return { item: value.item, reason };
+}
+
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 type EvidenceDraft = Omit<ReviewEvidenceEvent, 'seq' | 'prevHash' | 'hash'>;
@@ -320,6 +346,9 @@ function canonicalEvidenceHash(event: Omit<ReviewEvidenceEvent, 'hash'>): string
   if (event.lensSelectionReason !== undefined) payload.lensSelectionReason = event.lensSelectionReason;
   if (event.artifactDigest !== undefined) payload.artifactDigest = event.artifactDigest;
   if (event.refutationDigest !== undefined) payload.refutationDigest = event.refutationDigest;
+  if (event.agentEscalation !== undefined) {
+    payload.agentEscalation = { item: event.agentEscalation.item, reason: event.agentEscalation.reason };
+  }
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
@@ -359,6 +388,9 @@ function makeEvidenceEvent(seq: number, prevHash: string, draft: EvidenceDraft):
     ...(draft.lensSelectionReason !== undefined ? { lensSelectionReason: draft.lensSelectionReason } : {}),
     ...(draft.artifactDigest !== undefined ? { artifactDigest: draft.artifactDigest } : {}),
     ...(draft.refutationDigest !== undefined ? { refutationDigest: draft.refutationDigest } : {}),
+    ...(draft.agentEscalation !== undefined
+      ? { agentEscalation: { item: draft.agentEscalation.item, reason: draft.agentEscalation.reason } }
+      : {}),
   };
   return { ...withoutHash, hash: canonicalEvidenceHash(withoutHash) };
 }
@@ -394,7 +426,8 @@ export function verifyReviewEvidence(review: Review): boolean {
       review.status !== 'invalidated' &&
       review.risk === undefined &&
       review.selectedLenses === undefined &&
-      review.lensSelectionReason === undefined
+      review.lensSelectionReason === undefined &&
+      review.agentEscalation === undefined
     );
   }
   for (let index = 0; index < evidence.length; index += 1) {
@@ -434,6 +467,20 @@ export function verifyReviewEvidence(review: Review): boolean {
     startedEvent.lensSelectionReason !== review.lensSelectionReason
   ) {
     return false;
+  }
+  // The frozen agent escalation agrees with the started event in both
+  // directions, and an escalation only ever sits beside the high tier it
+  // raised: a hand edit to the stored item or reason, or a downgraded tier,
+  // breaks verification.
+  if (startedEvent.agentEscalation !== undefined || review.agentEscalation !== undefined) {
+    if (startedEvent.agentEscalation === undefined || review.agentEscalation === undefined) return false;
+    if (
+      startedEvent.agentEscalation.item !== review.agentEscalation.item ||
+      startedEvent.agentEscalation.reason !== review.agentEscalation.reason
+    ) {
+      return false;
+    }
+    if (review.risk?.tier !== 'high') return false;
   }
 
   let cursor = 1;
@@ -663,6 +710,9 @@ function rebuildEvidence(review: Review): ReviewEvidenceEvent[] {
       ...(review.risk !== undefined ? { riskTier: review.risk.tier } : {}),
       ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
       ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
+      ...(review.agentEscalation !== undefined
+        ? { agentEscalation: { item: review.agentEscalation.item, reason: review.agentEscalation.reason } }
+        : {}),
     }),
   );
   review.findings.forEach((finding, index) => {
@@ -755,9 +805,11 @@ export function cloneReview(review: Review): Review {
     evidence: (review.evidence ?? []).map((event) => ({
       ...event,
       ...(event.selectedLenses !== undefined ? { selectedLenses: [...event.selectedLenses] } : {}),
+      ...(event.agentEscalation !== undefined ? { agentEscalation: { ...event.agentEscalation } } : {}),
     })),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
+    ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
     ...(review.receipt !== undefined ? { receipt: { ...review.receipt } } : {}),
     ...(review.risk !== undefined
       ? {
@@ -978,6 +1030,7 @@ export function createReview(input: {
   risk?: RiskAssessment;
   selectedLenses?: readonly ReviewLens[];
   lensSelectionReason?: string;
+  agentEscalation?: AgentEscalation;
   now: string;
 }): Review {
   if (typeof input.id !== 'string' || input.id.trim().length === 0) {
@@ -1033,6 +1086,16 @@ export function createReview(input: {
     }
     lensSelectionReason = input.lensSelectionReason.trim();
   }
+  let agentEscalation: AgentEscalation | undefined;
+  if (input.agentEscalation !== undefined) {
+    agentEscalation = normalizeAgentEscalation(
+      input.agentEscalation,
+      (reason) => new Error(`invalid review: ${reason}`),
+    );
+    if (risk?.tier !== 'high') {
+      throw new Error('invalid review: agentEscalation requires a high risk tier');
+    }
+  }
   if (typeof input.now !== 'string' || input.now.length === 0) {
     throw new Error('invalid review: now is required');
   }
@@ -1054,12 +1117,14 @@ export function createReview(input: {
         ...(risk !== undefined ? { riskTier: risk.tier } : {}),
         ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
         ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
+        ...(agentEscalation !== undefined ? { agentEscalation: { ...agentEscalation } } : {}),
       }),
     ],
     status: 'capturing',
     ...(risk !== undefined ? { risk } : {}),
     ...(selectedLenses !== undefined ? { selectedLenses: [...selectedLenses] } : {}),
     ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
+    ...(agentEscalation !== undefined ? { agentEscalation: { ...agentEscalation } } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   };
@@ -1817,6 +1882,14 @@ function validateEvidenceEvents(
       ...(entry.lensSelectionReason !== undefined
         ? { lensSelectionReason: (entry.lensSelectionReason as string).trim() }
         : {}),
+      ...(entry.agentEscalation !== undefined
+        ? {
+            agentEscalation: normalizeAgentEscalation(
+              entry.agentEscalation as AgentEscalation,
+              (reason) => fail(`${at}.${reason}`),
+            ),
+          }
+        : {}),
       ...(entry.artifactDigest !== undefined ? { artifactDigest: entry.artifactDigest as string } : {}),
       ...(entry.refutationDigest !== undefined ? { refutationDigest: entry.refutationDigest as string } : {}),
       hash: entry.hash,
@@ -2011,6 +2084,14 @@ export function validateReviewShape(value: unknown): Review {
     }
     lensSelectionReason = value.lensSelectionReason.trim();
   }
+  let agentEscalation: AgentEscalation | undefined;
+  if (value.agentEscalation !== undefined) {
+    agentEscalation = normalizeAgentEscalation(value.agentEscalation as AgentEscalation, (reason) => fail(reason));
+    if (risk?.tier !== 'high') {
+      throw fail('agentEscalation requires a high risk tier');
+    }
+    if (evidence.length === 0) throw fail('agentEscalation requires an evidence chain');
+  }
   if (selectedLenses !== undefined) {
     const tier = risk?.tier;
     if (tier === 'passive' && selectedLenses.length !== 0) {
@@ -2069,6 +2150,7 @@ export function validateReviewShape(value: unknown): Review {
     ...(risk !== undefined ? { risk } : {}),
     ...(selectedLenses !== undefined ? { selectedLenses } : {}),
     ...(lensSelectionReason !== undefined ? { lensSelectionReason } : {}),
+    ...(agentEscalation !== undefined ? { agentEscalation } : {}),
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.acknowledgedAt !== undefined ? { acknowledgedAt: value.acknowledgedAt as string } : {}),

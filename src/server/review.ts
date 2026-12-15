@@ -12,9 +12,12 @@ import {
 } from '../domain/review-mode.js';
 import {
   assessRisk,
+  escalateAssessment,
   selectAgentReviewLenses,
   selectReviewLenses,
+  validateAgentEscalation,
   validateLensSelectionReason,
+  type AgentEscalation,
   type RiskAssessment,
   type RiskTier,
 } from '../domain/risk.js';
@@ -86,6 +89,7 @@ export interface ReviewSummary {
   artifactSubjects: { lens: ReviewLens; capture: string; refute: string }[];
   selectedLenses?: ReviewLens[];
   lensSelectionReason?: string;
+  agentEscalation?: AgentEscalation;
   createdAt: string;
   updatedAt: string;
   acknowledgedAt?: string;
@@ -131,6 +135,7 @@ export function summarizeReview(review: Review): ReviewSummary {
     })),
     ...(review.selectedLenses !== undefined ? { selectedLenses: [...review.selectedLenses] } : {}),
     ...(review.lensSelectionReason !== undefined ? { lensSelectionReason: review.lensSelectionReason } : {}),
+    ...(review.agentEscalation !== undefined ? { agentEscalation: { ...review.agentEscalation } } : {}),
     createdAt: review.createdAt,
     updatedAt: review.updatedAt,
     ...(review.acknowledgedAt !== undefined ? { acknowledgedAt: review.acknowledgedAt } : {}),
@@ -155,6 +160,22 @@ export interface CaptureFindingInput {
 
 function locked<T>(store: StateStore, projectRoot: string, fn: () => T): T {
   return store.withLock ? store.withLock(projectRoot, fn) : fn();
+}
+
+/**
+ * Build an agent escalation from the paired start/assess inputs: the item
+ * and the reason must come together, mirroring gentle-ai's flags. The reason
+ * is validated untrimmed (the bound applies to the trimmed text) and the
+ * frozen copy stored on the review carries it trimmed.
+ */
+function buildEscalation(input: { escalateItem?: number; escalateReason?: string }): AgentEscalation | undefined {
+  if (input.escalateItem === undefined && input.escalateReason === undefined) return undefined;
+  if (input.escalateItem === undefined || input.escalateReason === undefined) {
+    throw new Error('pass escalateItem and escalateReason together');
+  }
+  const escalation: AgentEscalation = { item: input.escalateItem, reason: input.escalateReason };
+  validateAgentEscalation(escalation);
+  return { item: escalation.item, reason: escalation.reason.trim() };
 }
 
 /**
@@ -253,6 +274,8 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
         lenses?: readonly string[];
         lensesReason?: string;
         focus?: string;
+        escalateItem?: number;
+        escalateReason?: string;
       },
     ): Promise<ReviewSummary> {
       // The user-owned review mode switch (ADR 0016) is checked FIRST,
@@ -264,10 +287,14 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           'review mode is disabled for this project (receipt-driven development is off): run `gentle-mcp review-mode enable` to re-enable it',
         );
       }
+      const escalation = buildEscalation(input);
       // Capture before loading: no snapshot is held across the git await, so
       // a task created meanwhile is read fresh below and cannot be erased.
       const captured = await captureDiff(projectRoot, input.baseRef);
-      const assessment = assessRisk(captured.frozenFiles ?? []);
+      // Escalation raises the tier BEFORE lens selection and consent,
+      // mirroring gentle-ai START: the frozen plan and the consent envelope
+      // always name the escalated high tier, and assess reports the same.
+      const assessment = escalateAssessment(assessRisk(captured.frozenFiles ?? []), escalation);
       // Lens selection comes before consent, mirroring the facade flow: the
       // consent envelope must name the final frozen plan, not the tier default.
       let plan: ReviewLens[];
@@ -316,6 +343,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           // plan in risk.requiredLenses, exactly like a legacy review.
           ...(agentSelected || input.focus !== undefined ? { selectedLenses: plan } : {}),
           ...(agentSelected ? { lensSelectionReason: (input.lensesReason as string).trim() } : {}),
+          ...(escalation !== undefined ? { agentEscalation: escalation } : {}),
           now: now(),
         });
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));
@@ -326,10 +354,11 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
     /** Assess the candidate without writing anything: the consent envelope's preview. */
     async assess(
       projectRoot: string,
-      input: { baseRef?: string } = {},
+      input: { baseRef?: string; escalateItem?: number; escalateReason?: string } = {},
     ): Promise<RiskAssessment & { filesChangedCount: number; diffSha256: string }> {
+      const escalation = buildEscalation(input);
       const captured = await captureDiff(projectRoot, input.baseRef);
-      const assessment = assessRisk(captured.frozenFiles ?? []);
+      const assessment = escalateAssessment(assessRisk(captured.frozenFiles ?? []), escalation);
       return {
         ...assessment,
         filesChangedCount: captured.filesChanged.length,

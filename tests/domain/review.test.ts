@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 import { MAX_DIFF_BYTES, captureDiff, freezeFileEntry } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState } from '../../src/domain/project-state.ts';
-import { assessRisk, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
+import { assessRisk, escalateAssessment, requiredLensesForTier as requiredLensesForTierFromRisk } from '../../src/domain/risk.ts';
 import {
   ArtifactAdmissionError,
   CorrectionContextExceededError,
@@ -1939,6 +1939,60 @@ describe('risk plan and consent', () => {
     assert.equal(verifyReviewEvidence({ ...review, selectedLenses: ['risk', 'reliability'] }), false);
     assert.equal(verifyReviewEvidence({ ...review, lensSelectionReason: 'a different story' }), false);
     assert.equal(verifyReviewEvidence({ ...review, selectedLenses: undefined }), false);
+  });
+
+  test('an agent escalation is frozen trimmed in the started event and the stored review, and survives verification and persistence', () => {
+    const reason = 'no test would catch a regression here';
+    const review = createReview({
+      id: 'r-escalated',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['README.md'],
+      risk: escalateAssessment(passiveRisk, { item: 6, reason: `  ${reason}  ` }),
+      agentEscalation: { item: 6, reason: `  ${reason}  ` },
+      now: NOW,
+    });
+    assert.deepEqual(review.agentEscalation, { item: 6, reason });
+    assert.deepEqual(review.evidence[0].agentEscalation, { item: 6, reason });
+    assert.equal(review.risk?.tier, 'high');
+    assert.equal(verifyReviewEvidence(review), true);
+    assert.deepEqual(validateReviewShape(review), review);
+    const persisted = parseProjectState({
+      schemaVersion: 1,
+      project: { rootPath: '/work/p', name: 'p' },
+      createdAt: NOW,
+      setups: {},
+      tasks: [],
+      reviews: [review],
+    });
+    assert.deepEqual(persisted.reviews[0].agentEscalation, { item: 6, reason });
+    assert.deepEqual(persisted.reviews[0].evidence[0].agentEscalation, { item: 6, reason });
+  });
+
+  test('a tampered stored agent escalation breaks verification in both directions', () => {
+    const review = createReview({
+      id: 'r-escalated-tamper',
+      baseRef: 'HEAD',
+      diffSha256: SHA,
+      filesChanged: ['README.md'],
+      risk: escalateAssessment(passiveRisk, { item: 6, reason: 'no test would catch a regression here' }),
+      agentEscalation: { item: 6, reason: 'no test would catch a regression here' },
+      now: NOW,
+    });
+    assert.equal(
+      verifyReviewEvidence({ ...review, agentEscalation: { item: 2, reason: 'no test would catch a regression here' } }),
+      false,
+    );
+    assert.equal(verifyReviewEvidence({ ...review, agentEscalation: undefined }), false);
+  });
+
+  test('an agent escalation on a non-high review fails verification and shape', () => {
+    const tampered: Review = {
+      ...reviewWithRisk(mediumRisk),
+      agentEscalation: { item: 1, reason: 'data could be destroyed' },
+    };
+    assert.equal(verifyReviewEvidence(tampered), false);
+    assert.throws(() => validateReviewShape(tampered), /agentEscalation/);
   });
 
   test('a legacy review without a selected plan seals against its frozen risk requiredLenses', () => {

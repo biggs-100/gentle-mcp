@@ -106,6 +106,16 @@ instead select 1-4 lenses with `lenses` + `lensesReason` (a bounded
 reason of at most 500 characters, frozen with the selection in the
 `started` evidence event). The consent envelope names the final frozen
 plan, and capturing a lens outside it is refused naming the plan.
+An agent may also escalate any candidate to high (ADR 0023) by passing
+`escalateItem` + `escalateReason` (together, never one alone) to
+`review_assess` or `review_start`: the item cites 1 data/irreversible
+effects, 2 security, 3 contracts others consume, 4 concurrency,
+5 delivery/environment, or 6 no test would catch a regression, and the
+reason is at most 500 UTF-8 bytes. Escalation applies before lens
+selection and consent — an escalated passive candidate now requires
+consent and runs all four lenses — and the `{item, reason}` pair is frozen
+trimmed into the `started` evidence event and the stored review, surfacing
+as `agentEscalation` in summaries and `review_get`.
 `review_capture {reviewId, lens, severity, path?, line?, message, attestedBy?}`
 appends one finding (lens: risk/readability/reliability/resilience;
 paths must be relative with no `..` and, when a manifest exists, must

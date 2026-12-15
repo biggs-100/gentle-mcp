@@ -32,7 +32,11 @@ The server enforces the state machine; the findings are yours.
    required lens (the frozen plan: none for passive, one focus lens for
    medium - `reliability` by default, or the lens named by `focus` - all
    four for high; an agent may instead select 1-4 lenses at start with
-   `lenses` + `lensesReason` on a medium or high candidate), in canonical
+   `lenses` + `lensesReason` on a medium or high candidate, or escalate any
+   candidate to high by citing `escalateItem` (1 data/irreversible,
+   2 security, 3 contracts, 4 concurrency, 5 delivery/environment,
+   6 no test catches it) together with `escalateReason` — applied before
+   lens selection and consent and frozen into the started review), in canonical
    order risk, readability, reliability, resilience. Capturing a lens
    outside the frozen plan is refused.
    Work each lens on its own before moving on; when the host supports

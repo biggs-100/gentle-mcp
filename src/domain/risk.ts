@@ -82,6 +82,53 @@ export function validateLensSelectionReason(reason: string): void {
   }
 }
 
+/**
+ * An agent's own escalation of a review to high risk, mirroring gentle-ai's
+ * CompactAgentEscalation: one cited item of the shared high-risk list
+ * (1 data or irreversible effects, 2 security, 3 contracts others consume,
+ * 4 concurrency, 5 delivery or environment, 6 no test would catch a
+ * regression) and a one-line reason. It can only raise a tier, never lower
+ * one, and it is applied before lens selection and consent so the envelope
+ * and plan always see the escalated tier.
+ */
+export interface AgentEscalation {
+  item: number;
+  reason: string;
+}
+
+/** The escalation reason bound in UTF-8 bytes, mirroring gentle-ai's AgentEscalationReasonMax. */
+export const AGENT_ESCALATION_REASON_MAX_BYTES = 500;
+
+/** An escalation needs an integer item from 1 to 6 and a trimmed non-empty reason of at most 500 UTF-8 bytes. */
+export function validateAgentEscalation(escalation: AgentEscalation): void {
+  const reason = typeof escalation?.reason === 'string' ? escalation.reason.trim() : '';
+  if (
+    !Number.isInteger(escalation?.item) ||
+    escalation.item < 1 ||
+    escalation.item > 6 ||
+    reason.length === 0 ||
+    new TextEncoder().encode(reason).length > AGENT_ESCALATION_REASON_MAX_BYTES
+  ) {
+    throw new Error('an agent escalation requires an item from 1 to 6 and a non-empty bounded reason');
+  }
+}
+
+/**
+ * Raise an assessment to high under an agent escalation, mirroring gentle-ai's
+ * escalateReviewStartAssessment: `agent_escalation` is prepended (deduped)
+ * ahead of the classifier's reasons and the plan becomes the high plan.
+ * Without an escalation the assessment is returned unchanged.
+ */
+export function escalateAssessment(assessment: RiskAssessment, escalation?: AgentEscalation): RiskAssessment {
+  if (escalation === undefined) return assessment;
+  validateAgentEscalation(escalation);
+  return {
+    tier: 'high',
+    reasons: [...new Set(['agent_escalation', ...assessment.reasons])],
+    requiredLenses: requiredLensesForTier('high'),
+  };
+}
+
 const PASSIVE_EXTENSIONS = new Set(['.md', '.mdx', '.txt']);
 const AUTH_SEGMENTS = new Set(['auth', 'security', 'webhook', 'payment', 'oauth', 'session', 'token']);
 const TEST_SEGMENTS = new Set(['test', 'tests', 'spec']);

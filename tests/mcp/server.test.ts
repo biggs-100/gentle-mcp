@@ -1440,6 +1440,85 @@ describe('review tools over stdio', () => {
     });
   });
 
+  test('an agent escalation raises a passive candidate to high before consent and freezes into the started review', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'notes.md'), 'notes\n');
+      const assessed = await call('review_assess', {
+        projectPath: project,
+        escalateItem: 6,
+        escalateReason: 'no test would catch a regression here',
+      });
+      assert.equal(assessed.parsed?.ok, true, JSON.stringify(assessed.result));
+      assert.equal(assessed.parsed.assessment.tier, 'high');
+      assert.deepEqual(assessed.parsed.assessment.reasons, ['agent_escalation']);
+      assert.deepEqual(assessed.parsed.assessment.requiredLenses, ['risk', 'readability', 'reliability', 'resilience']);
+
+      // The escalated tier requires consent even though the classifier alone
+      // rated the doc-only diff passive: the envelope names the high tier.
+      const refused = await call('review_start', {
+        projectPath: project,
+        escalateItem: 6,
+        escalateReason: 'no test would catch a regression here',
+      });
+      assert.equal(refused.result?.isError, true, JSON.stringify(refused.result));
+      assert.equal(refused.parsed?.ok, false);
+      assert.equal(refused.result?.structuredContent?.consent?.tier, 'high');
+      assert.deepEqual(refused.result?.structuredContent?.consent?.reasons, ['agent_escalation']);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'a refused escalated start must create no review');
+
+      const started = await call('review_start', {
+        projectPath: project,
+        escalateItem: 6,
+        escalateReason: 'no test would catch a regression here',
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      assert.equal(started.parsed.review.riskTier, 'high');
+      assert.deepEqual(started.parsed.review.agentEscalation, {
+        item: 6,
+        reason: 'no test would catch a regression here',
+      });
+      const reviewId = started.parsed.review.id as string;
+      const fetched = await call('review_get', { projectPath: project, reviewId });
+      assert.equal(fetched.parsed?.ok, true, JSON.stringify(fetched.result));
+      assert.deepEqual(fetched.parsed.review.agentEscalation, {
+        item: 6,
+        reason: 'no test would catch a regression here',
+      });
+      assert.deepEqual(fetched.parsed.review.evidence[0].agentEscalation, {
+        item: 6,
+        reason: 'no test would catch a regression here',
+      });
+    });
+  });
+
+  test('escalation flags must come together and the reason is schema-bounded', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'notes.md'), 'notes\n');
+      const unpairedStart = await call('review_start', { projectPath: project, escalateItem: 6 });
+      assert.equal(unpairedStart.result?.isError, true, JSON.stringify(unpairedStart.result));
+      assert.match(String(unpairedStart.parsed?.error), /pass escalateItem and escalateReason together/);
+      const unpairedAssess = await call('review_assess', { projectPath: project, escalateReason: 'security' });
+      assert.equal(unpairedAssess.result?.isError, true, JSON.stringify(unpairedAssess.result));
+      assert.match(String(unpairedAssess.parsed?.error), /pass escalateItem and escalateReason together/);
+      const listed = await call('review_list', { projectPath: project });
+      assert.deepEqual(listed.parsed.reviews, [], 'an unpaired escalation must create no review');
+
+      const oversized = await call('review_start', {
+        projectPath: project,
+        escalateItem: 6,
+        escalateReason: 'x'.repeat(501),
+      });
+      assert.equal(oversized.result?.isError, true, JSON.stringify(oversized.result));
+      assert.match(String(oversized.result?.content?.[0]?.text), /Invalid arguments for tool review_start/);
+      const afterOversized = await call('review_list', { projectPath: project });
+      assert.deepEqual(afterOversized.parsed.reviews, [], 'an oversized escalation must create no review');
+    });
+  });
+
   test('an agent-selected lens subset on a high candidate seals with only the selected lens captured', async () => {
     const project = await tempGitProject();
     await withReviewSession(async (call) => {

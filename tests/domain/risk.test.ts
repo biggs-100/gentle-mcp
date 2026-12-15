@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
+  AGENT_ESCALATION_REASON_MAX_BYTES,
   LENS_SELECTION_REASON_MAX,
   assessRisk,
+  escalateAssessment,
   requiredLensesForTier,
   selectAgentReviewLenses,
   selectReviewLenses,
+  validateAgentEscalation,
   validateLensSelectionReason,
   type RiskAssessment,
   type RiskInput,
@@ -260,5 +263,60 @@ describe('validateLensSelectionReason', () => {
     assert.throws(() => validateLensSelectionReason(''), expected);
     assert.throws(() => validateLensSelectionReason('   '), expected);
     assert.throws(() => validateLensSelectionReason('x'.repeat(501)), expected);
+  });
+});
+
+describe('agent escalation', () => {
+  const escalation = { item: 6, reason: 'no test would catch a regression here' };
+
+  test('escalating a passive assessment raises it to high with agent_escalation first and all four lenses', () => {
+    const escalated = escalateAssessment(assessRisk([file('README.md')]), escalation);
+    assert.equal(escalated.tier, 'high');
+    assert.deepEqual(escalated.reasons, ['agent_escalation']);
+    assert.deepEqual(escalated.requiredLenses, [...CANONICAL_LENSES]);
+  });
+
+  test('escalating a medium assessment raises it to high and prepends agent_escalation to the original reasons', () => {
+    const escalated = escalateAssessment(assessRisk([file('src/app.ts')]), escalation);
+    assert.equal(escalated.tier, 'high');
+    assert.deepEqual(escalated.reasons, ['agent_escalation', 'source code']);
+    assert.deepEqual(escalated.requiredLenses, [...CANONICAL_LENSES]);
+  });
+
+  test('a high assessment stays high with agent_escalation first and never duplicated', () => {
+    const high = assessRisk([file('.env')]);
+    const escalated = escalateAssessment(high, escalation);
+    assert.equal(escalated.tier, 'high');
+    assert.deepEqual(escalated.reasons, ['agent_escalation', 'secrets path']);
+    const again = escalateAssessment({ tier: 'high', reasons: ['agent_escalation', 'secrets path'], requiredLenses: [...CANONICAL_LENSES] }, escalation);
+    assert.deepEqual(again.reasons, ['agent_escalation', 'secrets path']);
+  });
+
+  test('no escalation returns the assessment unchanged', () => {
+    const assessment = assessRisk([file('src/app.ts')]);
+    assert.equal(escalateAssessment(assessment), assessment);
+    assert.equal(escalateAssessment(assessment, undefined).tier, 'medium');
+  });
+
+  test('validateAgentEscalation refuses items outside 1..6 and non-integer items', () => {
+    const expected = /an agent escalation requires an item from 1 to 6 and a non-empty bounded reason/;
+    assert.throws(() => validateAgentEscalation({ item: 0, reason: 'security' }), expected);
+    assert.throws(() => validateAgentEscalation({ item: 7, reason: 'security' }), expected);
+    assert.throws(() => validateAgentEscalation({ item: 1.5, reason: 'security' }), expected);
+  });
+
+  test('validateAgentEscalation refuses a blank reason and a reason over 500 UTF-8 bytes', () => {
+    const expected = /an agent escalation requires an item from 1 to 6 and a non-empty bounded reason/;
+    assert.throws(() => validateAgentEscalation({ item: 2, reason: '   ' }), expected);
+    // 'é' is two UTF-8 bytes: 251 of them are 502 bytes in only 251 characters.
+    assert.equal('é'.repeat(251).length, 251);
+    assert.throws(() => validateAgentEscalation({ item: 2, reason: 'é'.repeat(251) }), expected);
+    assert.throws(() => validateAgentEscalation({ item: 2, reason: 'x'.repeat(501) }), expected);
+  });
+
+  test('validateAgentEscalation accepts a reason of exactly 500 UTF-8 bytes', () => {
+    assert.equal(AGENT_ESCALATION_REASON_MAX_BYTES, 500);
+    validateAgentEscalation({ item: 2, reason: 'é'.repeat(250) });
+    validateAgentEscalation({ item: 1, reason: '  data could be destroyed  ' });
   });
 });
