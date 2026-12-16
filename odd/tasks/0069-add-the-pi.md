@@ -9,7 +9,7 @@ R1 · "Add the Pi host adapter: native mcp.json setup, uninstall and backups for
 ## Done when
 
 ## Steps
-- [ ] T1 · Add the Pi host adapter: native mcp.json setup, uninstall and backups for pi   R1 · S1
+- [x] T1 · Add the Pi host adapter: native mcp.json setup, uninstall and backups for pi   R1 · S1 · tree:1ab321c20b854148ded5ab432fb6392b2dd09e8d
 
 ## History
 L1 · "Add the Pi host adapter: native mcp.json setup, uninstall and backups for pi"
