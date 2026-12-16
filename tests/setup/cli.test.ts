@@ -3772,6 +3772,33 @@ describe('skills registry generation and host residuals', () => {
     assert.match(res.stderr, /expected host claude\|opencode\|pi, got bogus-host/);
   });
 
+  test('usage with no command names pi among the host and --host choices', () => {
+    const res = runCli([]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /usage: gentle-mcp .*\[claude\|opencode\|pi\|/);
+    assert.match(res.stderr, /\[--host claude\|opencode\|pi\]/);
+  });
+
+  test('backup without --host names pi in the required-host error', () => {
+    const { project } = sandbox();
+    const res = runCli(['backup', 'list', '--project', project]);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /backup requires --host <claude\|opencode\|pi>/);
+  });
+
+  test('backup list --host pi surfaces the pi backups created by setup pi', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
+    const setup = runCli(['setup', 'pi', '--project', project, '--config', config]);
+    assert.equal(setup.status, 0, setup.stderr);
+    const backupId = JSON.parse(setup.stdout).backupId;
+    assert.ok(backupId, 'setup pi JSON result must carry the managed backup id');
+    const listed = runCli(['backup', 'list', '--host', 'pi', '--project', project, '--config', config, '--json']);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout).map((b: any) => b.id), [backupId]);
+  });
+
   test('host setups in project context derive from the adapter registry for the shipped hosts', async () => {
     const { buildContext } = (await import('../../dist/server/skills.js')) as any;
     const store = {

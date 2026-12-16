@@ -24,11 +24,12 @@ const EXIT_INDEX = MENU_ITEMS.length - 1;
 const CONTEXT_WINDOW = 20;
 
 /** Hosts the setup and uninstall flows can target: the value they take and its display name. */
-export type SetupHostChoice = 'claude' | 'opencode';
+export type SetupHostChoice = 'claude' | 'opencode' | 'pi';
 
 const HOSTS: Array<{ value: SetupHostChoice; label: string }> = [
   { value: 'claude', label: 'Claude Code' },
   { value: 'opencode', label: 'OpenCode' },
+  { value: 'pi', label: 'Pi' },
 ];
 
 /**

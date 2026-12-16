@@ -23,6 +23,10 @@ import {
 import { summarizeStatus } from './server/status.js';
 import { createUpdateService } from './server/update.js';
 
+/** Valid host ids, derived from the adapter registry (ADR 0043/0044). */
+const HOST_ID_LIST = Object.keys(HOST_ADAPTERS);
+const HOST_IDS = HOST_ID_LIST.join('|');
+
 /** The delivery gates a hook or CI job names, mirroring gentle-ai (ADR 0019). */
 const GATE_NAMES = ['post-apply', 'pre-commit', 'pre-push', 'pre-pr', 'release'] as const;
 type GateName = (typeof GATE_NAMES)[number];
@@ -119,7 +123,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin|registry] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error(`usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills> [${HOST_IDS}|status|enable|disable|list|restore|delete|pin|unpin|registry] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host ${HOST_IDS}] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]`);
   return { command, host, flags };
 }
 
@@ -220,9 +224,8 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
 function requireHost(host: string | undefined): HostKind {
   // Valid host ids derive from the adapter registry (ADR 0043/0044):
   // registering a host makes it valid here with no second edit site.
-  const hostIds = Object.keys(HOST_ADAPTERS);
-  if (host !== undefined && hostIds.includes(host)) return host as HostKind;
-  throw new Error(`expected host ${hostIds.join('|')}, got ${host ?? '(none)'}`);
+  if (host !== undefined && HOST_ID_LIST.includes(host)) return host as HostKind;
+  throw new Error(`expected host ${HOST_IDS}, got ${host ?? '(none)'}`);
 }
 
 async function main(): Promise<void> {
@@ -442,7 +445,7 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'backup') {
-    // `backup <list|restore|delete|pin|unpin> --host <claude|opencode> [--id ID]`.
+    // `backup <list|restore|delete|pin|unpin> --host <${HOST_IDS}> [--id ID]`.
     // The host is a flag here, never the second positional (that slot names the
     // subcommand), and it is required: backups are per-host roots.
     const action = host;
@@ -450,7 +453,7 @@ async function main(): Promise<void> {
       throw new Error(`expected backup action list|restore|delete|pin|unpin, got ${action ?? '(none)'}`);
     }
     if (flags.hostFlag === undefined) {
-      throw new Error('backup requires --host <claude|opencode>');
+      throw new Error(`backup requires --host <${HOST_IDS}>`);
     }
     const kind = requireHost(flags.hostFlag);
     const backupOpts: BackupServiceOptions = {

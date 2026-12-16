@@ -1,7 +1,7 @@
 # gentle-mcp
 
 An engineering environment — memory, workflow, and evidence — built MCP-first
-for Claude Code and OpenCode from day one.
+for Claude Code, OpenCode, and Pi.
 
 This repository holds **v1.0.0 (Slice 5)**: the registration/setup core,
 the workflow surface, skills served over MCP, lite review, Engram
@@ -340,6 +340,15 @@ model always knows the `health` tool is available — and, once the `config`
 hook has run, that tool genuinely exists. The instructions also name
 `skills_list` and `context_get`.
 
+### Pi
+
+There is no Pi plugin envelope: `gentle-mcp setup pi` registers the MCP
+server directly in Pi's user config (`~/.pi/agent/mcp.json`, or
+`mcp.json` inside the `$PI_CODING_AGENT_DIR` agent directory when that
+directory env var is set) under `mcpServers`, and copies every canonical
+skill wholesale into the agent directory's `skills/` root, where Pi
+discovers them natively.
+
 ## Setup CLI
 
 After `npm run build`, `node dist/cli.js` manages the registration:
@@ -348,8 +357,11 @@ After `npm run build`, `node dist/cli.js` manages the registration:
 node dist/cli.js setup claude      # merge our MCP entry into the Claude user config
 node dist/cli.js setup claude --register-engram   # same, plus register Engram for memory
 node dist/cli.js setup opencode    # merge into the OpenCode config + copy the plugin
+node dist/cli.js setup pi          # merge into the Pi config + copy the skills
 node dist/cli.js uninstall claude  # remove only our entry
 node dist/cli.js uninstall opencode
+node dist/cli.js uninstall pi
+node dist/cli.js backup list --host pi   # list the managed backups for a host
 node dist/cli.js status            # report project initialization + host records
 node dist/cli.js context           # print project context text (open tasks, skills)
 node dist/cli.js context --json    # same, as structured JSON; --max-tasks N caps open tasks
@@ -368,12 +380,14 @@ implies `--register-engram`). With `--register-engram` and no template,
 cannot be resolved, setup fails before any write with `gentle-mcp: engram
 binary not found on PATH; install Engram or pass --engram-bin`. The defaults are `~/.claude.json` (or
 `$CLAUDE_CONFIG_PATH`) for Claude and `~/.config/opencode/opencode.json` (or
-`$OPENCODE_CONFIG`) plus `~/.config/opencode/plugins` for OpenCode.
+`$OPENCODE_CONFIG`) plus `~/.config/opencode/plugins` for OpenCode, and
+`~/.pi/agent/mcp.json` (or `mcp.json` inside `$PI_CODING_AGENT_DIR`) plus
+`<agent-dir>/skills` for Pi.
 
 Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
 
 - **Idempotent.** Setup merges only our key (`mcpServers.gentle-mcp` for
-  Claude, `mcp.gentle-mcp` for OpenCode); unrelated keys and other servers
+  Claude and Pi, `mcp.gentle-mcp` for OpenCode); unrelated keys and other servers
   survive. A second identical setup writes nothing and creates no new backup.
 - **Backup.** Before rewriting a changed config, the previous bytes are
   copied to `<config>.bak-<timestamp>`. Writes are atomic (temp file +
@@ -406,7 +420,7 @@ Behavior, all covered by `tests/setup/cli.test.ts` with explicit temp paths:
   plan — one backup, one atomic write. After gentle-mcp verifies, Engram is
   spawned over stdio and must answer `initialize` and list `mem_save`; any
   failure restores the original config bytes. Then Engram's own host setup
-  (`engram setup claude-code|opencode`) installs its plugin, so the
+  (`engram setup claude-code|opencode|pi`) installs its plugin, so the
   always-on memory protocol lands in the host too; its failure rolls the
   whole transaction back. `--skip-engram-plugin` registers only the MCP
   entry. Only then is `setups.<host>.engram` recorded in state (including
@@ -496,7 +510,7 @@ the variable is unset); the clone preference lives in project state.
 [Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
 menu with Setup, Status, Context, Tasks, Reviews, Backups, Uninstall and Exit, moved with the arrow keys or
 `k`/`j`, selected with Enter, and left with `q` or Escape. Setup runs a
-five-screen flow: pick the host (Claude Code or OpenCode), tick the components
+five-screen flow: pick the host (Claude Code, OpenCode or Pi), tick the components
 to register (Engram, CodeGraph, Context7) and optionally a dry run, review the
 complete request, confirm, and read the result. The review screen is the only
 place that executes: nothing is written before its explicit confirm, and the
@@ -525,7 +539,7 @@ the Claude Code bundle does not grow because of it.
 ## Distribution
 
 **Build from this repo (today).** Clone, `npm install && npm run build`,
-then either `node dist/cli.js setup claude|opencode` (optionally
+then either `node dist/cli.js setup claude|opencode|pi` (optionally
 `--register-engram`) or load the host plugin from the checkout (Claude Code
 plugin at `plugins/claude-code/`, OpenCode plugin at
 `plugins/opencode/gentle-mcp.ts`).
@@ -549,7 +563,7 @@ in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
 **npm.** Only v1.0.0 is published as [`gentle-mcp-server`](https://www.npmjs.com/package/gentle-mcp-server)
 so far (`bin`: `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`,
 `skills`, `contracts`, `README.md`, `LICENSE`).
-`npx -p gentle-mcp-server gentle-mcp setup claude --register-engram` (or `setup opencode`)
+`npx -p gentle-mcp-server gentle-mcp setup claude --register-engram` (or `setup opencode` / `setup pi`)
 registers both servers without a checkout. Later releases publish when
 their tag is pushed: v1.3.0's npm publication happens when the `v1.3.0`
 tag is pushed; releases publish through GitHub Actions trusted
@@ -562,7 +576,7 @@ where each is satisfied and how it is proven:
 
 | Criterion | Satisfied by | Proven by |
 | --- | --- | --- |
-| Setup works on Claude Code and OpenCode | `setup`/`uninstall` CLI, host plugin envelopes | `tests/setup/cli.test.ts`, `tests/mcp/server.test.ts` |
+| Setup works on Claude Code, OpenCode and Pi | `setup`/`uninstall` CLI, host plugin envelopes | `tests/setup/cli.test.ts`, `tests/mcp/server.test.ts` |
 | Memory via registered Engram | `setup --register-engram` (single transaction, `mem_save` verified, recorded in state) | Fake-Engram CLI tests in `tests/setup/cli.test.ts`; state tests in `tests/domain/project-state.test.ts` |
 | Workflow tasks with verifiable evidence | `task_*` tools, evidence gate, `workflow` skill | `tests/domain/task.test.ts`, stdio flow in `tests/mcp/server.test.ts` |
 | Server-side lite review | `review_*` tools, four lenses, deterministic verdict, `review` skill | `tests/domain/review.test.ts`, stdio flow in `tests/mcp/server.test.ts` |

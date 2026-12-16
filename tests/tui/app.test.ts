@@ -55,18 +55,23 @@ const FAKE_RESULT = {
 /** Enter the Setup flow from the menu and stop on the host picker. */
 async function openHostPicker(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
   stdin.write('\r');
-  await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode'));
+  await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode') && frame.includes('Pi'));
 }
 
 /** From the host picker: pick the host and stop on the components screen. */
 async function pickHost(
   stdin: { write: (data: string) => void },
   waitFor: (predicate: (frame: string) => boolean) => Promise<string>,
-  host: 'Claude Code' | 'OpenCode',
+  host: 'Claude Code' | 'OpenCode' | 'Pi',
 ) {
   if (host === 'OpenCode') {
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+  } else if (host === 'Pi') {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Pi') !== undefined);
   }
   stdin.write('\r');
   await waitFor((frame) => frame.includes('Register Engram'));
@@ -181,6 +186,28 @@ describe('Setup flow', () => {
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Uninstall'));
     assert.ok(lastFrame().includes('Setup'), 'the menu must be back');
+  });
+
+  test('picking Pi as the third host reaches runSetup with host pi, and up from Claude wraps to Pi', async () => {
+    const calls: SetupDraft[] = [];
+    const { stdin, waitFor } = await renderApp({
+      runSetup: async (draft) => {
+        calls.push(draft);
+        return { ...FAKE_RESULT, host: 'pi' };
+      },
+    });
+    await openHostPicker(stdin, waitFor);
+    // Wrap-around now spans three rows: up from the first row lands on Pi.
+    stdin.write('\u001B[A');
+    await waitFor((frame) => pointerLine(frame, 'Pi') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Register Engram'));
+    stdin.write('\r');
+    const review = await waitFor((frame) => frame.includes('Host: Pi'));
+    assert.ok(review.includes('Host: Pi'), `review must show the Pi host; frame:\n${review}`);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Setup complete'));
+    assert.deepEqual(calls, [{ host: 'pi', engram: false, codegraph: false, context7: false, dryRun: false }], 'picking Pi must reach runSetup as host pi');
   });
 
   test('a rejected runSetup shows the error and what to do next', async () => {
@@ -527,7 +554,7 @@ describe('Uninstall flow', () => {
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
     stdin.write('\r');
-    await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode'));
+    await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode') && frame.includes('Pi'));
   }
 
   test('menu -> host -> confirm -> running -> done -> menu, calling runUninstall once', async () => {
@@ -570,6 +597,26 @@ describe('Uninstall flow', () => {
 
     stdin.write('\r');
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
+  });
+
+  test('picking Pi (third row) reaches runUninstall with host pi', async () => {
+    const calls: string[] = [];
+    const { stdin, waitFor } = await renderApp({
+      runUninstall: async (host) => {
+        calls.push(host);
+        return { ...FAKE_UNINSTALL, host: 'pi' };
+      },
+    });
+    await openUninstallHostPicker(stdin, waitFor);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Pi') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('This removes gentle-mcp from Pi'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Uninstall complete'));
+    assert.deepEqual(calls, ['pi'], 'picking Pi must reach runUninstall as host pi');
   });
 
   test('the plugin suffix says removed, kept or nothing per the result', async () => {
@@ -1047,7 +1094,7 @@ describe('Backups screen', () => {
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Backups') !== undefined);
     stdin.write('\r');
-    await waitFor((frame) => frame.includes('Backups · host') && frame.includes('Claude Code') && frame.includes('OpenCode'));
+    await waitFor((frame) => frame.includes('Backups · host') && frame.includes('Claude Code') && frame.includes('OpenCode') && frame.includes('Pi'));
   }
 
   /** Open Backups, pick Claude Code (first row) and wait for `marker` on the list screen. */
@@ -1080,6 +1127,24 @@ describe('Backups screen', () => {
     assert.ok(pinnedLine?.includes('· pinned ·'), `a pinned backup must carry the pinned marker; frame:\n${list}`);
     assert.deepEqual(listCalls, ['claude'], 'picking Claude Code loads its backups once');
     assert.ok(list.includes('esc back'), `the list footer must list its keys; frame:\n${list}`);
+  });
+
+  test('picking Pi (third row) loads Pi backups with host pi', async () => {
+    const listCalls: string[] = [];
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: (host: string) => {
+        listCalls.push(host);
+        return FAKE_BACKUPS;
+      },
+    });
+    await openBackupsHostPicker(stdin, waitFor);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'OpenCode') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Pi') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('2026-01-02-000001'));
+    assert.deepEqual(listCalls, ['pi'], 'picking Pi must load its backups once');
   });
 
   test('no managed backups shows the explicit empty state', async () => {
