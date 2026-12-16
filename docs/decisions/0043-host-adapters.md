@@ -132,6 +132,10 @@ Residual boundaries, named rather than hidden:
   deliberately. The runtime enum for `detectedHosts` is derived from the
   registry keys, so it moves with registration instead of duplicating
   the ids; the persisted union and capability unions still gate it.
+  Erratum (feature 0062, ADR 0044): the two remaining runtime
+  enumeration sites — `requireHost` in `src/cli.ts` and the context
+  setups list in `src/server/skills.ts` — now derive from the same
+  registry keys; help-text literals remain enumerated text.
   Changing the *behaviour* of an existing host is adapter-plus-manifest
   work: entry construction executes from the manifest style tags, and
   owned-file enumeration executes from the delivery tags, so flipping a

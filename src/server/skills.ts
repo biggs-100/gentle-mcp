@@ -2,6 +2,7 @@ import type { Skill, SkillSource } from '@modelcontextprotocol/server/ext/skills
 
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import type { SkillEntry } from '../domain/skill-registry.js';
+import { HOST_ADAPTERS } from './setup.js';
 import { isTerminalStatus, type TaskStatus } from '../domain/task.js';
 import type { StateStore } from '../ports/state-store.js';
 
@@ -161,7 +162,9 @@ export function buildContext(
     filesChangedCount: review.filesChanged.length,
   }));
   const setups = state
-    ? (['claude', 'opencode'] as const).filter((host) => state.setups[host] !== undefined)
+    ? (Object.keys(HOST_ADAPTERS) as Array<keyof typeof HOST_ADAPTERS>).filter(
+        (host) => state.setups[host] !== undefined,
+      )
     : [];
   const skills = loader(opts.projectRoot).entries.map((entry) => ({
     name: entry.name,

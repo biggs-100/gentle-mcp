@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,12 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
+import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
+import {
+  hasSkillRegistryMarker,
+  renderSkillRegistryIndex,
+  type SkillRegistryEntryInput,
+} from '../domain/skill-registry.js';
 import type { ConfigObject } from '../domain/setup-plan.js';
 import { claudeAdapter } from '../adapters/hosts/claude.js';
 import { opencodeAdapter } from '../adapters/hosts/opencode.js';
@@ -79,6 +85,8 @@ export interface SetupResult {
   backupsPruned?: string[];
   /** Non-fatal problems after a successful setup (e.g. retention pruning failed). */
   warnings?: string[];
+  /** Project skill registry index generated after setup (ADR 0044); absent on dry-run or when generation was refused/failed (see warnings). */
+  skillRegistryPath?: string;
   pluginPath?: string;
   pluginRemoved?: boolean;
   pluginKept?: boolean;
@@ -171,6 +179,126 @@ export function defaultPluginsDir(): string {
   const pluginsDir = getHostAdapter('opencode').resolveLayout().pluginsDir;
   if (pluginsDir === undefined) throw new Error('opencode layout does not define a plugins directory');
   return pluginsDir;
+}
+
+/* ------------------------------------------------------------------ *
+ * Project skill registry generation (feature 0062, ADR 0044).
+ *
+ * Renders the live catalog (the same loader `skills_list` uses) into
+ * `<projectRoot>/.atl/skill-registry.md` and ensures the generated
+ * file is gitignored. Write-side orchestration lives here with the
+ * rest of setup's project writes; `src/server/skills.ts` stays the
+ * read-only catalog/context surface, so this import edge stays
+ * one-way (skills.ts already imports HOST_ADAPTERS from here).
+ *
+ * Skip guard, mirroring the ownership-proof idea of the reference
+ * registry (gentle-ai `internal/skillregistry`): a pre-existing file
+ * WITHOUT our generated marker is hand-written/user-owned and is
+ * refused — never overwritten. A marker-bearing file is ours and
+ * refreshes. The reference's startup-hook skip guard (filesystem
+ * root / home / no-project-marker) is deliberately not mirrored:
+ * generation runs only from explicit setup or the explicit CLI
+ * verb with a resolved project path, never from a host-resolved
+ * working directory at session start.
+ * ------------------------------------------------------------------ */
+
+export interface SkillRegistryResult {
+  status: 'written' | 'unchanged' | 'refused';
+  registryPath: string;
+  gitignorePath: string;
+  skillCount: number;
+  /** Present only when `status` is `refused`: names the file and the reason. */
+  reason?: string;
+}
+
+export interface GenerateSkillRegistryOptions {
+  /** Catalog loader override (tests); defaults to the disk loader `skills_list` uses. */
+  loader?: (projectRoot: string) => LoadedCatalog;
+}
+
+const SKILL_REGISTRY_GITIGNORE_LINE = '.atl/skill-registry.md';
+
+/** Patterns that already ignore the registry: the file itself, `.atl`, `.atl/`, `.atl/*` (leading `/` tolerated). */
+function gitignoreCoversSkillRegistry(content: string): boolean {
+  return content.split(/\r\n|\r|\n/).some((line) => {
+    const trimmed = line.trim().replace(/^\//, '');
+    return (
+      trimmed === SKILL_REGISTRY_GITIGNORE_LINE ||
+      trimmed === '.atl' ||
+      trimmed === '.atl/' ||
+      trimmed === '.atl/*'
+    );
+  });
+}
+
+/**
+ * Append-only gitignore ensure: create `.gitignore` when absent, else
+ * append the registry line exactly once (behind a one-line comment)
+ * without ever rewriting existing bytes. No-op when an existing
+ * pattern already covers `.atl/`.
+ */
+function ensureSkillRegistryIgnored(projectRoot: string): void {
+  const gitignorePath = join(projectRoot, '.gitignore');
+  const existing = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : '';
+  if (gitignoreCoversSkillRegistry(existing)) return;
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  const header = existing.includes('# gentle-mcp skill registry') ? '' : '# gentle-mcp skill registry\n';
+  appendFileSync(gitignorePath, `${prefix}${header}${SKILL_REGISTRY_GITIGNORE_LINE}\n`, 'utf8');
+}
+
+/**
+ * Generate (or refresh) `<projectRoot>/.atl/skill-registry.md` from the
+ * live catalog and ensure it is gitignored. Origin is enriched here —
+ * the catalog entry itself carries no origin: a skill present under
+ * the project's `.agents/skills/<name>/SKILL.md` is `project`, every
+ * other catalogued skill is `bundled` (the catalog rejects duplicate
+ * names, so the split is unambiguous). Location renders as the
+ * catalog reports it (the `skill://` URI).
+ */
+export function generateSkillRegistry(
+  projectRootInput: string,
+  opts: GenerateSkillRegistryOptions = {},
+): SkillRegistryResult {
+  const projectRoot = resolve(projectRootInput);
+  const registryPath = join(projectRoot, '.atl', 'skill-registry.md');
+  const gitignorePath = join(projectRoot, '.gitignore');
+
+  let existing: string | undefined;
+  if (existsSync(registryPath)) {
+    existing = readFileSync(registryPath, 'utf8');
+    if (!hasSkillRegistryMarker(existing)) {
+      return {
+        status: 'refused',
+        registryPath,
+        gitignorePath,
+        skillCount: 0,
+        reason: `refusing to overwrite ${registryPath}: existing file has no gentle-mcp generated marker and looks hand-written/user-owned`,
+      };
+    }
+  }
+
+  const loader = opts.loader ?? ((root: string) => loadCatalog({ projectRoot: root }));
+  const loaded = loader(projectRoot);
+  const entries: SkillRegistryEntryInput[] = loaded.entries.map((entry) => {
+    const isProject = existsSync(join(projectRoot, '.agents', 'skills', entry.name, 'SKILL.md'));
+    return {
+      name: entry.name,
+      description: entry.description,
+      uri: entry.uri,
+      origin: isProject ? 'project' : 'bundled',
+    };
+  });
+  const rendered = renderSkillRegistryIndex(entries);
+
+  let status: SkillRegistryResult['status'];
+  if (existing === rendered) {
+    status = 'unchanged';
+  } else {
+    atomicWrite(registryPath, rendered);
+    status = 'written';
+  }
+  ensureSkillRegistryIgnored(projectRoot);
+  return { status, registryPath, gitignorePath, skillCount: loaded.entries.length };
 }
 
 /** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
@@ -1077,6 +1205,22 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     }
   }
 
+  // Skill registry generation (ADR 0044) runs only after the setup
+  // transaction succeeded and likewise never fails it: a refused
+  // (hand-written, markerless) or otherwise failed generation is a
+  // warning on an already-successful setup, like retention pruning.
+  let skillRegistryPath: string | undefined;
+  try {
+    const registry = generateSkillRegistry(projectRoot);
+    if (registry.status === 'refused') {
+      warnings.push(`skill registry generation refused: ${registry.reason ?? registry.registryPath}`);
+    } else {
+      skillRegistryPath = registry.registryPath;
+    }
+  } catch (error) {
+    warnings.push(`skill registry generation failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   return {
     host,
     configPath,
@@ -1087,6 +1231,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     ...(managedBackup !== undefined ? { backupId: managedBackup.id } : {}),
     ...(backupsPruned !== undefined && backupsPruned.length > 0 ? { backupsPruned } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
+    ...(skillRegistryPath !== undefined ? { skillRegistryPath } : {}),
     pluginPath: plugin?.path,
     ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),

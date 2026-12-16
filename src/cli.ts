@@ -7,9 +7,11 @@ import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
+  HOST_ADAPTERS,
   defaultCodegraphCommand,
   defaultEngramCommand,
   deleteBackup,
+  generateSkillRegistry,
   listBackups,
   restoreBackup,
   setBackupPinned,
@@ -117,7 +119,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]');
+  if (command === undefined) throw new Error('usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills> [claude|opencode|status|enable|disable|list|restore|delete|pin|unpin|registry] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host claude|opencode] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]');
   return { command, host, flags };
 }
 
@@ -216,8 +218,11 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
 }
 
 function requireHost(host: string | undefined): HostKind {
-  if (host === 'claude' || host === 'opencode') return host;
-  throw new Error(`expected host claude|opencode, got ${host ?? '(none)'}`);
+  // Valid host ids derive from the adapter registry (ADR 0043/0044):
+  // registering a host makes it valid here with no second edit site.
+  const hostIds = Object.keys(HOST_ADAPTERS);
+  if (host !== undefined && hostIds.includes(host)) return host as HostKind;
+  throw new Error(`expected host ${hostIds.join('|')}, got ${host ?? '(none)'}`);
 }
 
 async function main(): Promise<void> {
@@ -271,6 +276,25 @@ async function main(): Promise<void> {
     }
     const result = command === 'setup' ? await setupHost(kind, opts) : await uninstallHost(kind, opts);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+  if (command === 'skills') {
+    // `skills registry [--project DIR] [--json]`: explicit refresh of the
+    // generated `.atl/skill-registry.md` index (ADR 0044). A refused
+    // generation (hand-written, markerless file) still prints its result
+    // but exits 1, so scripts never read a refusal as success.
+    if (host !== 'registry') {
+      throw new Error(`expected skills action registry, got ${host ?? '(none)'}`);
+    }
+    const result = generateSkillRegistry(projectPath);
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (result.status === 'refused') {
+      process.stdout.write(`skill registry refused: ${result.reason ?? result.registryPath}\n`);
+    } else {
+      process.stdout.write(`skill registry ${result.status}: ${result.registryPath} (${result.skillCount} skills)\n`);
+    }
+    if (result.status === 'refused') process.exitCode = 1;
     return;
   }
   if (command === 'context') {
@@ -497,7 +521,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup|update)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills)`);
 }
 
 main().catch((error: unknown) => {
