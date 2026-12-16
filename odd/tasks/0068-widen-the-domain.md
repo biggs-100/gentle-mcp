@@ -9,7 +9,7 @@ R1 · "Widen the domain for a pi host and record ADR 0048 from live Pi evidence"
 ## Done when
 
 ## Steps
-- [ ] T1 · Widen the domain for a pi host and record ADR 0048 from live Pi evidence   R1 · S1
+- [x] T1 · Widen the domain for a pi host and record ADR 0048 from live Pi evidence   R1 · S1 · tree:9de4192267c1702729d386509f2f37a9bdf78cad
 
 ## History
 L1 · "Widen the domain for a pi host and record ADR 0048 from live Pi evidence"
