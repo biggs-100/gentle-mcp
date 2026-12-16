@@ -9,7 +9,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
-import { deleteBackup, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
+import { HOST_ADAPTERS, defaultPluginsDir, deleteBackup, detectInstalledHosts, getHostAdapter, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
 import { JsonUpdateCheckStore } from '../../dist/adapters/json-update-check-store.js';
@@ -18,7 +18,8 @@ import { createUpdateService } from '../../dist/server/update.js';
 import { captureDiff } from '../../src/adapters/git-diff.ts';
 import { initialState, parseProjectState, withReviews, withTasks } from '../../src/domain/project-state.ts';
 import { REVIEW_LENSES, acknowledgeReview, captureFinding, createReview, sealReview } from '../../src/domain/review.ts';
-import { mergeServerEntry, removeServerEntry } from '../../src/domain/setup-plan.ts';
+import { claudeAdapter } from '../../dist/adapters/hosts/claude.js';
+import { opencodeAdapter } from '../../dist/adapters/hosts/opencode.js';
 import { createTask } from '../../src/domain/task.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -829,6 +830,13 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
   });
 });
 
+// Named-entry merge/remove moved to the per-host adapters (feature 0061);
+// the bodies below are unchanged, they now call adapter methods.
+const mergeServerEntry = (config: any, host: 'claude' | 'opencode', name: string, entry: any) =>
+  getHostAdapter(host).mergeNamedEntry(config, name, entry);
+const removeServerEntry = (config: any, host: 'claude' | 'opencode', name: string) =>
+  getHostAdapter(host).removeNamedEntry(config, name);
+
 describe('generic setup-plan merge/remove (engram-ready, gentle-mcp wrappers stay green above)', () => {
   test('mergeServerEntry for claude preserves others, never mutates input, and is idempotent', () => {
     const input = { theme: 'dark', mcpServers: { other: { command: 'other', args: [] }, 'gentle-mcp': { command: 'node' } } };
@@ -860,6 +868,96 @@ describe('generic setup-plan merge/remove (engram-ready, gentle-mcp wrappers sta
     const claudeRemoved = removeServerEntry({ mcpServers: { engram: entry, keep: { command: 'k' } } }, 'claude', 'engram');
     assert.equal(claudeRemoved.changed, true);
     assert.deepEqual((claudeRemoved.config.mcpServers as any).keep, { command: 'k' });
+  });
+});
+
+describe('per-host adapters (feature 0061)', () => {
+  test('layout resolution honors home dir, env config overrides, and explicit overrides', () => {
+    const home = join(sandbox().base, 'home');
+    mkdirSync(home, { recursive: true });
+    assert.equal(claudeAdapter.resolveLayout({ homeDir: home }).configPath, join(home, '.claude.json'));
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json') } }).configPath,
+      join(home, 'alt.json'),
+    );
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json') }, configPath: join(home, 'explicit.json') }).configPath,
+      join(home, 'explicit.json'),
+    );
+    const oc = opencodeAdapter.resolveLayout({ homeDir: home });
+    assert.equal(oc.configPath, join(home, '.config', 'opencode', 'opencode.json'));
+    assert.equal(oc.pluginsDir, join(home, '.config', 'opencode', 'plugins'));
+    assert.equal(oc.skillsDir, join(home, '.config', 'opencode', 'skills'));
+    assert.equal(
+      opencodeAdapter.resolveLayout({ homeDir: home, env: { OPENCODE_CONFIG: join(home, 'oc.json') } }).configPath,
+      join(home, 'oc.json'),
+    );
+    const custom = opencodeAdapter.resolveLayout({ homeDir: home, pluginsDir: join(home, 'p'), skillsDir: join(home, 's') });
+    assert.equal(custom.pluginsDir, join(home, 'p'));
+    assert.equal(custom.skillsDir, join(home, 's'));
+  });
+
+  test('backups root sits beside the config per host and honors the backupsDir override', () => {
+    const home = join(sandbox().base, 'home2');
+    mkdirSync(home, { recursive: true });
+    const layout = claudeAdapter.resolveLayout({ homeDir: home });
+    assert.equal(layout.backupsRoot, join(home, '.gentle-mcp-backups', 'claude'));
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, backupsDir: join(home, 'bk') }).backupsRoot,
+      join(home, 'bk', 'claude'),
+    );
+  });
+
+  test('merge then remove round-trips per host without touching other entries', () => {
+    const claudeMerged = claudeAdapter.mergeOwnEntry({ mcpServers: { other: { command: 'x' } } }, '/repo/dist/index.js');
+    assert.deepEqual(claudeAdapter.removeOwnEntry(claudeMerged.config).config, { mcpServers: { other: { command: 'x' } } });
+    assert.deepEqual(claudeAdapter.stdioEntry(['engram', 'mcp']), { type: 'stdio', command: 'engram', args: ['mcp'] });
+    assert.deepEqual(claudeAdapter.remoteEntry('https://example.test/mcp'), { type: 'http', url: 'https://example.test/mcp' });
+    assert.deepEqual(claudeAdapter.engramPluginSetupTokens(['engram', 'mcp']), ['engram', 'setup', 'claude-code']);
+    const ocMerged = opencodeAdapter.mergeOwnEntry({ mcp: { other: { type: 'local', command: ['x'], enabled: true } } }, '/repo/dist/index.js');
+    assert.deepEqual(opencodeAdapter.removeOwnEntry(ocMerged.config).config, { mcp: { other: { type: 'local', command: ['x'], enabled: true } } });
+    assert.deepEqual(opencodeAdapter.stdioEntry(['engram', 'mcp']), { type: 'local', command: ['engram', 'mcp'], enabled: true });
+    assert.deepEqual(opencodeAdapter.remoteEntry('https://example.test/mcp'), { type: 'remote', url: 'https://example.test/mcp', enabled: true });
+    assert.deepEqual(opencodeAdapter.engramPluginSetupTokens(['engram', 'mcp']), ['engram', 'setup', 'opencode']);
+  });
+
+  test('owned-file enumeration equals the ledger set setup actually writes, and claude owns nothing wholesale', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    writeFileSync(config, '{"mcp":{}}\n');
+    await setupHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    const ledgerPaths = (state.setups.opencode.installedFiles as Array<{ path: string }>).map((f) => f.path).sort();
+    const layout = opencodeAdapter.resolveLayout({ configPath: config, pluginsDir });
+    const owned = opencodeAdapter.ownedFilePaths(layout, root).sort();
+    assert.deepEqual(owned, ledgerPaths);
+    assert.ok(owned.includes(join(pluginsDir, 'gentle-mcp.ts')));
+    assert.deepEqual(claudeAdapter.ownedFilePaths(claudeAdapter.resolveLayout({ configPath: config }), root), []);
+    assert.deepEqual(claudeAdapter.planOwnedFiles(layout, join(root, 'dist', 'index.js'), root), []);
+  });
+
+  test('detectInstalledHosts reads probes without throwing on weird or failing probes', () => {
+    const home = join(sandbox().base, 'detect-home');
+    const ocDir = join(home, '.config', 'opencode');
+    const withOc = {
+      homeDir: () => home,
+      exists: (p: string) => p === ocDir,
+      env: {} as Record<string, string | undefined>,
+      resolveBinary: () => null,
+    };
+    assert.deepEqual(detectInstalledHosts(withOc), ['opencode']);
+    const empty = { ...withOc, exists: () => false };
+    assert.deepEqual(detectInstalledHosts(empty), []);
+    const hostile = { ...withOc, exists: () => { throw new Error('boom'); } };
+    assert.deepEqual(detectInstalledHosts(hostile), []);
   });
 });
 
@@ -2112,6 +2210,19 @@ describe('managed setup backups: retention and restore', () => {
     writeFileSync(config, text);
     return text;
   }
+
+  test('backup host validation accepts exactly the registry host ids and rejects others', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    for (const host of Object.keys(HOST_ADAPTERS) as Array<keyof typeof HOST_ADAPTERS>) {
+      assert.deepEqual(await listBackups(host, { projectPath: project, configPath: config }), []);
+    }
+    await assert.rejects(
+      () => listBackups('bogus-host' as never, { projectPath: project, configPath: config }),
+      /unknown host bogus-host \(expected claude\|opencode\)/,
+    );
+    assert.equal(defaultPluginsDir(), opencodeAdapter.resolveLayout().pluginsDir);
+  });
 
   test('backup: two setups list both managed backups with hashes matching the backed-up bytes on disk', async () => {
     const { base, project } = sandbox();

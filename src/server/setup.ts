@@ -25,18 +25,12 @@ import {
   type BackupManifest,
   type BackupRecord,
 } from '../domain/backup-policy.js';
-import {
-  mergeClaudeConfig,
-  mergeOpenCodeConfig,
-  mergeServerEntry,
-  removeClaudeEntry,
-  removeOpenCodeEntry,
-  removeServerEntry,
-  type ConfigObject,
-} from '../domain/setup-plan.js';
+import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
+import type { ConfigObject } from '../domain/setup-plan.js';
+import { claudeAdapter } from '../adapters/hosts/claude.js';
+import { opencodeAdapter } from '../adapters/hosts/opencode.js';
+import type { HostAdapter, HostProbe } from '../ports/host-adapter.js';
 import type { StateStore } from '../ports/state-store.js';
-
-export type SetupHost = HostKind;
 
 export interface SetupOptions {
   projectPath: string;
@@ -73,7 +67,7 @@ export interface SetupOptions {
 }
 
 export interface SetupResult {
-  host: SetupHost;
+  host: HostKind;
   configPath: string;
   entrypoint: string;
   changed: boolean;
@@ -114,16 +108,69 @@ export interface SetupResult {
   ledgerAlreadyAbsent?: string[];
 }
 
-const PLUGIN_TOKEN = '__GENTLE_MCP_ENTRYPOINT__';
 const DEFAULT_CONTEXT7_URL = 'https://mcp.context7.com/mcp';
 
-export function defaultConfigPath(host: SetupHost): string {
-  if (host === 'claude') return process.env.CLAUDE_CONFIG_PATH ?? join(homedir(), '.claude.json');
-  return process.env.OPENCODE_CONFIG ?? join(homedir(), '.config', 'opencode', 'opencode.json');
+/**
+ * The per-host adapter registry (feature 0061, ADR 0043). Setup
+ * orchestration resolves every host-shaped decision — layout, entry
+ * shapes, wholesale-owned files, detection — through these adapters;
+ * the manifests they execute on are validated once at startup so a
+ * drifted adapter fails fast instead of writing the wrong host's bytes.
+ */
+export const HOST_ADAPTERS: Readonly<Record<HostId, HostAdapter>> = {
+  claude: claudeAdapter,
+  opencode: opencodeAdapter,
+};
+validateHostManifests(Object.values(HOST_ADAPTERS).map((adapter) => adapter.manifest));
+
+export function getHostAdapter(host: HostKind): HostAdapter {
+  const adapter = HOST_ADAPTERS[host];
+  if (adapter === undefined) {
+    throw new Error(`unknown host ${host} (expected ${Object.keys(HOST_ADAPTERS).join('|')})`);
+  }
+  return adapter;
+}
+
+function defaultHostProbe(): HostProbe {
+  return {
+    homeDir: () => homedir(),
+    exists: (path: string) => {
+      try {
+        return existsSync(path);
+      } catch {
+        return false;
+      }
+    },
+    env: { ...process.env },
+    resolveBinary: (name: string) => resolveOnPath(name),
+  };
+}
+
+/**
+ * Which supported hosts are present on this machine, per each adapter's
+ * detection descriptors. Pure read: never throws, never fetches — a probe
+ * that fails simply reports the host absent.
+ */
+export function detectInstalledHosts(probe: HostProbe = defaultHostProbe()): HostId[] {
+  const detected: HostId[] = [];
+  for (const adapter of Object.values(HOST_ADAPTERS)) {
+    try {
+      if (adapter.detect(probe)) detected.push(adapter.id);
+    } catch {
+      // Detection is advisory surface, never a failure mode.
+    }
+  }
+  return detected;
+}
+
+export function defaultConfigPath(host: HostKind): string {
+  return getHostAdapter(host).resolveLayout().configPath;
 }
 
 export function defaultPluginsDir(): string {
-  return join(homedir(), '.config', 'opencode', 'plugins');
+  const pluginsDir = getHostAdapter('opencode').resolveLayout().pluginsDir;
+  if (pluginsDir === undefined) throw new Error('opencode layout does not define a plugins directory');
+  return pluginsDir;
 }
 
 /** Default engram template: the `engram` binary resolved on PATH, plus `mcp`. Throws before any write when absent. */
@@ -190,12 +237,6 @@ function assertEngramCommandResolvable(tokens: string[] | undefined): string[] {
   return [...tokens];
 }
 
-function engramEntryFor(host: SetupHost, tokens: readonly string[]): ConfigObject {
-  return host === 'claude'
-    ? { type: 'stdio', command: tokens[0], args: [...tokens.slice(1)] }
-    : { type: 'local', command: [...tokens], enabled: true };
-}
-
 function assertCodegraphCommandResolvable(tokens: string[] | undefined): string[] {
   if (!tokens || tokens.length === 0 || tokens.some((t) => typeof t !== 'string' || t.length === 0)) {
     throw new Error('codegraph command must be a non-empty command template; pass --register-codegraph with a resolvable codegraph binary');
@@ -204,10 +245,6 @@ function assertCodegraphCommandResolvable(tokens: string[] | undefined): string[
     throw new Error(`codegraph binary not found: ${tokens[0]}`);
   }
   return [...tokens];
-}
-
-function context7EntryFor(host: SetupHost, url: string): ConfigObject {
-  return host === 'claude' ? { type: 'http', url } : { type: 'remote', url, enabled: true };
 }
 
 function assertContext7Url(value: string | undefined): string {
@@ -265,7 +302,7 @@ export interface BackupServiceOptions {
 }
 
 export interface BackupSummary {
-  host: SetupHost;
+  host: HostKind;
   id: string;
   createdAt: string;
   pinned: boolean;
@@ -279,7 +316,7 @@ export interface RestoreBackupOptions extends BackupServiceOptions {
 }
 
 export interface RestoreResult {
-  host: SetupHost;
+  host: HostKind;
   backupId: string;
   dryRun: boolean;
   /** Destinations written (or, on dry-run, that would be written) from backup bytes. */
@@ -301,16 +338,23 @@ export interface RestoreResult {
 
 const BACKUP_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-function assertBackupHost(host: string): SetupHost {
-  if (host === 'claude' || host === 'opencode') return host;
-  throw new Error(`unknown host ${host} (expected claude|opencode)`);
+function assertBackupHost(host: string): HostKind {
+  if ((Object.keys(HOST_ADAPTERS) as string[]).includes(host)) return host as HostKind;
+  throw new Error(`unknown host ${host} (expected ${Object.keys(HOST_ADAPTERS).join('|')})`);
 }
 
 /** The per-host managed-backups root: beside the host config, like the legacy `.bak` snapshots. */
-function backupsRootFor(host: SetupHost, opts: BackupServiceOptions): string {
-  if (opts.backupsDir !== undefined) return join(resolve(opts.backupsDir), host);
-  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
-  return join(dirname(configPath), '.gentle-mcp-backups', host);
+function backupsRootFor(host: HostKind, opts: BackupServiceOptions): string {
+  return getHostAdapter(host).resolveLayout({ configPath: opts.configPath, backupsDir: opts.backupsDir }).backupsRoot;
+}
+
+function layoutFor(host: HostKind, opts: BackupServiceOptions) {
+  return getHostAdapter(host).resolveLayout({
+    configPath: opts.configPath,
+    pluginsDir: opts.pluginsDir,
+    skillsDir: opts.skillsDir,
+    backupsDir: opts.backupsDir,
+  });
 }
 
 function isRecordValue(value: unknown): value is Record<string, unknown> {
@@ -385,19 +429,16 @@ function isPathInside(root: string, candidate: string): boolean {
  * self-consistent bytes and hash must not be able to steer restore writes
  * or deletions to arbitrary absolute paths outside those roots.
  */
-function isAllowedBackupDestination(host: SetupHost, opts: BackupServiceOptions, destination: string): boolean {
-  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+function isAllowedBackupDestination(host: HostKind, opts: BackupServiceOptions, destination: string): boolean {
+  const roots = getHostAdapter(host).ownedRoots(layoutFor(host, opts));
   const resolved = resolve(destination);
   const samePath = (a: string, b: string): boolean =>
     normalizePathForComparison(a) === normalizePathForComparison(b);
-  if (samePath(resolved, configPath)) return true;
-  if (host === 'opencode') {
-    const pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
-    if (samePath(resolved, pluginPath)) return true;
-    const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
-    if (isPathInside(skillsRoot, resolved) && !samePath(resolved, skillsRoot)) return true;
-  }
-  return false;
+  if (roots.exactFiles.some((file) => samePath(resolved, file))) return true;
+  return roots.subtrees.some((root) => {
+    const subtree = resolve(root);
+    return isPathInside(subtree, resolved) && !samePath(resolved, subtree);
+  });
 }
 
 /**
@@ -433,7 +474,7 @@ function physicalLocation(path: string): string {
  * (macOS `/var` -> `/private/var` style) passing.
  */
 function assertBackupDestinationPhysicallyConfined(
-  host: SetupHost,
+  host: HostKind,
   opts: BackupServiceOptions,
   backupId: string,
   destination: string,
@@ -443,25 +484,21 @@ function assertBackupDestinationPhysicallyConfined(
       `backup verification failed: destination for backup ${backupId} is outside the owned roots for host ${host}: ${destination}`,
     );
   try {
-    const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+    const roots = getHostAdapter(host).ownedRoots(layoutFor(host, opts));
     const physicalDestination = physicalLocation(destination);
     const samePath = (a: string, b: string): boolean =>
       normalizePathForComparison(a) === normalizePathForComparison(b);
     const expectedFileLocation = (filePath: string): string =>
       join(physicalLocation(dirname(filePath)), basename(filePath));
-    if (samePath(destination, configPath)) {
-      if (!samePath(physicalDestination, expectedFileLocation(configPath))) throw outside();
-      return;
-    }
-    if (host === 'opencode') {
-      const pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
-      if (samePath(destination, pluginPath)) {
-        if (!samePath(physicalDestination, expectedFileLocation(pluginPath))) throw outside();
+    for (const exactFile of roots.exactFiles) {
+      if (samePath(destination, exactFile)) {
+        if (!samePath(physicalDestination, expectedFileLocation(exactFile))) throw outside();
         return;
       }
-      const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
-      const realSkillsRoot = physicalLocation(skillsRoot);
-      if (isPathInside(realSkillsRoot, physicalDestination) && !samePath(physicalDestination, realSkillsRoot)) return;
+    }
+    for (const subtree of roots.subtrees) {
+      const realSubtree = physicalLocation(subtree);
+      if (isPathInside(realSubtree, physicalDestination) && !samePath(physicalDestination, realSubtree)) return;
     }
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('backup verification failed:')) throw error;
@@ -508,7 +545,7 @@ interface SnapshotDestination {
 }
 
 /** Snapshot the given destinations (taken BEFORE any write) and record them in the host manifest. */
-function createManagedBackup(host: SetupHost, root: string, destinations: readonly SnapshotDestination[], nowIso: string): BackupRecord {
+function createManagedBackup(host: HostKind, root: string, destinations: readonly SnapshotDestination[], nowIso: string): BackupRecord {
   const manifest = loadManifest(root);
   const id = nextBackupId(root, manifest, nowIso);
   const dir = join(root, id);
@@ -566,7 +603,7 @@ function pruneManagedBackups(root: string, keep: number, protectedBackupId?: str
   return pruneIds;
 }
 
-function summaryOf(host: SetupHost, record: BackupRecord): BackupSummary {
+function summaryOf(host: HostKind, record: BackupRecord): BackupSummary {
   return {
     host,
     id: record.id,
@@ -577,7 +614,7 @@ function summaryOf(host: SetupHost, record: BackupRecord): BackupSummary {
   };
 }
 
-function findBackup(manifest: BackupManifest, host: SetupHost, backupId: string | undefined): BackupRecord {
+function findBackup(manifest: BackupManifest, host: HostKind, backupId: string | undefined): BackupRecord {
   if (backupId === undefined) {
     const newest = sortBackupsNewestFirst(manifest.backups)[0];
     if (newest === undefined) throw new Error(`no managed backups for host ${host}`);
@@ -589,7 +626,7 @@ function findBackup(manifest: BackupManifest, host: SetupHost, backupId: string 
 }
 
 /** Managed backups retained for a host, newest first. Legacy `.bak` files are never listed. */
-export async function listBackups(host: SetupHost, opts: BackupServiceOptions = {}): Promise<BackupSummary[]> {
+export async function listBackups(host: HostKind, opts: BackupServiceOptions = {}): Promise<BackupSummary[]> {
   const kind = assertBackupHost(host);
   const manifest = loadManifest(backupsRootFor(kind, opts));
   return sortBackupsNewestFirst(manifest.backups).map((record) => summaryOf(kind, record));
@@ -618,7 +655,7 @@ function writeBytesAtomic(path: string, bytes: Buffer) {
  * for ledgered destinations the user has modified since setup — those are
  * preserved byte-identical and reported kept-modified, never overwritten.
  */
-export async function restoreBackup(host: SetupHost, opts: RestoreBackupOptions = {}): Promise<RestoreResult> {
+export async function restoreBackup(host: HostKind, opts: RestoreBackupOptions = {}): Promise<RestoreResult> {
   const kind = assertBackupHost(host);
   const root = backupsRootFor(kind, opts);
   const manifest = loadManifest(root);
@@ -735,9 +772,9 @@ export async function restoreBackup(host: SetupHost, opts: RestoreBackupOptions 
 
 /** Delete one managed backup: directory plus manifest entry. Pinned backups refuse. */
 export async function deleteBackup(
-  host: SetupHost,
+  host: HostKind,
   opts: BackupServiceOptions & { backupId: string },
-): Promise<{ host: SetupHost; backupId: string; deleted: true }> {
+): Promise<{ host: HostKind; backupId: string; deleted: true }> {
   const kind = assertBackupHost(host);
   if (!opts.backupId) throw new Error('deleteBackup requires a backupId');
   const root = backupsRootFor(kind, opts);
@@ -750,7 +787,7 @@ export async function deleteBackup(
 
 /** Pin or unpin one managed backup; pinned backups are exempt from retention pruning. */
 export async function setBackupPinned(
-  host: SetupHost,
+  host: HostKind,
   opts: BackupServiceOptions & { backupId: string; pinned: boolean },
 ): Promise<BackupSummary> {
   const kind = assertBackupHost(host);
@@ -807,89 +844,6 @@ function readConfig(path: string): ExistingConfig {
   return { exists: true, raw, config: parsed as ConfigObject };
 }
 
-interface PluginPlan {
-  pluginPath: string;
-  desired: string;
-  previous?: string;
-  changed: boolean;
-}
-
-interface SkillFilePlan {
-  skill: string;
-  destPath: string;
-  desired: string;
-  previous?: string;
-  changed: boolean;
-}
-
-function referenceRelPaths(skillDir: string): string[] {
-  const referencesDir = join(skillDir, 'references');
-  if (!existsSync(referencesDir)) return [];
-  const out: string[] = [];
-  const walk = (dir: string): void => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    for (const entry of entries) {
-      if (entry.isDirectory()) walk(join(dir, entry.name));
-      else if (entry.isFile()) out.push(join('references', dir.slice(referencesDir.length + 1), entry.name));
-    }
-  };
-  walk(referencesDir);
-  return out.sort();
-}
-
-/**
- * Every canonical skill under the package `skills/` directory, copied
- * byte-for-byte by `setup opencode` into `<skillsRoot>/<name>/`, where the
- * skills root is `<configDir>/skills` by default or the explicit `skillsDir`
- * override (which keeps meaning the skills root, with one subdir per skill).
- * Each skill contributes its `SKILL.md` plus every file under `references/`.
- * Repo root is two levels up from dist/server/setup.js (or src/server/setup.ts).
- */
-function planSkills(opts: SetupOptions, configPath: string): SkillFilePlan[] {
-  const skillsRoot = resolve(opts.skillsDir ?? join(dirname(configPath), 'skills'));
-  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-  const canonicalRoot = join(repoRoot, 'skills');
-  const names = existsSync(canonicalRoot)
-    ? readdirSync(canonicalRoot, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-        .map((entry) => entry.name)
-        .sort()
-    : [];
-  const plans: SkillFilePlan[] = [];
-  for (const skill of names) {
-    const skillDir = join(canonicalRoot, skill);
-    for (const rel of ['SKILL.md', ...referenceRelPaths(skillDir)]) {
-      const desired = readFileSync(join(skillDir, rel), 'utf8');
-      const destPath = join(skillsRoot, skill, rel);
-      const previous = existsSync(destPath) ? readFileSync(destPath, 'utf8') : undefined;
-      plans.push({ skill, destPath, desired, previous, changed: previous !== desired });
-    }
-  }
-  return plans;
-}
-
-function planPlugin(opts: SetupOptions, entrypoint: string): PluginPlan {
-  const pluginsDir = resolve(opts.pluginsDir ?? defaultPluginsDir());
-  const pluginPath = join(pluginsDir, 'gentle-mcp.ts');
-  // From dist/server/setup.js or src/server/setup.ts, two levels up is the repo root.
-  const sourcePath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'plugins', 'opencode', 'gentle-mcp.ts');
-  // The token sits inside a single-quoted JS string in the plugin source, so the
-  // replacement must be JS-escaped: on Windows a raw path would be mangled by
-  // backslash escapes (\U, \d, \t...) when the copied plugin is parsed. A replacer
-  // function keeps `$` sequences in the path literal.
-  const escaped = entrypoint.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
-  const desired = readFileSync(sourcePath, 'utf8').replaceAll(PLUGIN_TOKEN, () => escaped);
-  const previous = existsSync(pluginPath) ? readFileSync(pluginPath, 'utf8') : undefined;
-  return { pluginPath, desired, previous, changed: previous !== desired };
-}
-
-/** Tokens for `engram setup <agent>` derived from the MCP command template. */
-function engramSetupTokens(engramCommand: readonly string[], host: SetupHost): string[] {
-  const base = engramCommand[engramCommand.length - 1] === 'mcp' ? engramCommand.slice(0, -1) : [...engramCommand];
-  return [...base, 'setup', host === 'claude' ? 'claude-code' : 'opencode'];
-}
 
 /**
  * Run Engram's own host setup so its plugin (always-on memory protocol)
@@ -932,12 +886,24 @@ async function runEngramPluginSetup(tokens: readonly string[], projectRoot: stri
   }
 }
 
-export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<SetupResult> {
+/** Repo root: two levels up from dist/server/setup.js (or src/server/setup.ts). */
+function repoRootDir(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+export async function setupHost(host: HostKind, opts: SetupOptions): Promise<SetupResult> {
   const store = opts.store ?? new JsonStateStore();
   const nowIso = (opts.now ?? new Date()).toISOString();
   const projectRoot = resolve(opts.projectPath);
   const entrypoint = resolve(opts.entrypoint);
-  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+  const adapter = getHostAdapter(host);
+  const layout = adapter.resolveLayout({
+    configPath: opts.configPath,
+    pluginsDir: opts.pluginsDir,
+    skillsDir: opts.skillsDir,
+    backupsDir: opts.backupsDir,
+  });
+  const configPath = layout.configPath;
 
   // Engram preflight happens before any backup/write/state: an unresolvable
   // binary must leave the machine exactly as it was.
@@ -945,38 +911,37 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
   const codegraphCommand = opts.registerCodegraph ? assertCodegraphCommandResolvable(opts.codegraphCommand) : undefined;
   const context7Url = opts.registerContext7 ? assertContext7Url(opts.context7Url) : undefined;
   const runPluginSetup = engramCommand !== undefined && opts.engramPluginSetup !== false;
-  const pluginSetupTokens = runPluginSetup ? engramSetupTokens(engramCommand, host) : undefined;
+  const pluginSetupTokens = runPluginSetup ? adapter.engramPluginSetupTokens(engramCommand) : undefined;
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot); // validates the project root before any write
-  const gentlePlan = host === 'claude' ? mergeClaudeConfig(existing.config, entrypoint) : mergeOpenCodeConfig(existing.config, entrypoint);
+  const gentlePlan = adapter.mergeOwnEntry(existing.config, entrypoint);
   // Both entries merge into ONE plan, so setup takes one backup and one
   // atomic write for the whole transaction.
   let plan = gentlePlan;
   let configChanged = gentlePlan.changed;
   if (engramCommand !== undefined) {
-    plan = mergeServerEntry(plan.config, host, 'engram', engramEntryFor(host, engramCommand));
+    plan = adapter.mergeNamedEntry(plan.config, 'engram', adapter.stdioEntry(engramCommand));
     configChanged ||= plan.changed;
   }
   if (codegraphCommand !== undefined) {
-    plan = mergeServerEntry(plan.config, host, 'codegraph', engramEntryFor(host, codegraphCommand));
+    plan = adapter.mergeNamedEntry(plan.config, 'codegraph', adapter.stdioEntry(codegraphCommand));
     configChanged ||= plan.changed;
   }
   if (context7Url !== undefined) {
-    plan = mergeServerEntry(plan.config, host, 'context7', context7EntryFor(host, context7Url));
+    plan = adapter.mergeNamedEntry(plan.config, 'context7', adapter.remoteEntry(context7Url));
     configChanged ||= plan.changed;
   }
-  const plugin = host === 'opencode' ? planPlugin(opts, entrypoint) : undefined;
-  const skillPlan = host === 'opencode' ? planSkills(opts, configPath) : [];
+  const ownedPlans = adapter.planOwnedFiles(layout, entrypoint, repoRootDir());
+  const plugin = ownedPlans.find((file) => file.kind === 'plugin');
+  const skillPlan = ownedPlans.filter((file) => file.kind === 'skill');
   // Files setup owns wholesale — copied whole, never merged into shared
-  // state: the OpenCode plugin copy and every copied skill file. For the
-  // claude host this list is empty: claude setup writes only a merged entry
-  // into the shared config, and merged bytes are never ledgered.
-  const ledgerPaths: string[] = [
-    ...(plugin ? [plugin.pluginPath] : []),
-    ...skillPlan.map((file) => file.destPath),
-  ];
-  const changed = configChanged || (plugin?.changed ?? false) || skillPlan.some((file) => file.changed);
+  // state: the plugin copy and every copied skill file on hosts that
+  // deliver them. For hosts with no wholesale delivery this list is empty:
+  // setup writes only a merged entry into the shared config, and merged
+  // bytes are never ledgered.
+  const ledgerPaths: string[] = ownedPlans.map((file) => file.path);
+  const changed = configChanged || ownedPlans.some((file) => file.changed);
 
   if (opts.dryRun) {
     return {
@@ -985,14 +950,14 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       entrypoint,
       changed,
       dryRun: true,
-      pluginPath: plugin?.pluginPath,
+      pluginPath: plugin?.path,
       ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
     ...(context7Url !== undefined ? { context7Url } : {}),
-      ...(host === 'opencode'
+      ...(skillPlan.length > 0
         ? {
-            workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
-            skillPaths: skillPlan.map((file) => file.destPath),
+            workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path),
+            skillPaths: skillPlan.map((file) => file.path),
           }
         : {}),
     };
@@ -1047,8 +1012,8 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     // legacy `<config>.bak-<ts>` copy below is kept untouched alongside it.
     const snapshotDestinations: SnapshotDestination[] = [
       ...(configChanged ? [{ path: configPath, existed: existing.exists }] : []),
-      ...(plugin?.changed ? [{ path: plugin.pluginPath, existed: plugin.previous !== undefined }] : []),
-      ...skillPlan.filter((file) => file.changed).map((file) => ({ path: file.destPath, existed: file.previous !== undefined })),
+      ...(plugin?.changed ? [{ path: plugin.path, existed: plugin.previous !== undefined }] : []),
+      ...skillPlan.filter((file) => file.changed).map((file) => ({ path: file.path, existed: file.previous !== undefined })),
     ];
     if (snapshotDestinations.length > 0) {
       managedBackup = createManagedBackup(host, managedBackupsRoot, snapshotDestinations, nowIso);
@@ -1060,9 +1025,9 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       }
       atomicWrite(configPath, serialize(plan.config));
     }
-    if (plugin?.changed) atomicWrite(plugin.pluginPath, plugin.desired);
+    if (plugin?.changed) atomicWrite(plugin.path, plugin.desired);
     for (const file of skillPlan) {
-      if (file.changed) atomicWrite(file.destPath, file.desired);
+      if (file.changed) atomicWrite(file.path, file.desired);
     }
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
@@ -1085,13 +1050,13 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
       else if (existsSync(configPath)) unlinkSync(configPath);
     }
     if (plugin?.changed) {
-      if (plugin.previous !== undefined) atomicWrite(plugin.pluginPath, plugin.previous);
-      else if (existsSync(plugin.pluginPath)) unlinkSync(plugin.pluginPath);
+      if (plugin.previous !== undefined) atomicWrite(plugin.path, plugin.previous);
+      else if (existsSync(plugin.path)) unlinkSync(plugin.path);
     }
     for (const file of skillPlan) {
       if (!file.changed) continue;
-      if (file.previous !== undefined) atomicWrite(file.destPath, file.previous);
-      else if (existsSync(file.destPath)) unlinkSync(file.destPath);
+      if (file.previous !== undefined) atomicWrite(file.path, file.previous);
+      else if (existsSync(file.path)) unlinkSync(file.path);
     }
     throw error;
   }
@@ -1122,29 +1087,36 @@ export async function setupHost(host: SetupHost, opts: SetupOptions): Promise<Se
     ...(managedBackup !== undefined ? { backupId: managedBackup.id } : {}),
     ...(backupsPruned !== undefined && backupsPruned.length > 0 ? { backupsPruned } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
-    pluginPath: plugin?.pluginPath,
+    pluginPath: plugin?.path,
     ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
     ...(context7Url !== undefined ? { context7Url } : {}),
-    ...(host === 'opencode'
+    ...(skillPlan.length > 0
       ? {
-          workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath),
-          skillPaths: skillPlan.map((file) => file.destPath),
+          workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path),
+          skillPaths: skillPlan.map((file) => file.path),
         }
       : {}),
   };
 }
 
-export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promise<SetupResult> {
+export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise<SetupResult> {
   const store = opts.store ?? new JsonStateStore();
   const nowIso = (opts.now ?? new Date()).toISOString();
   const projectRoot = resolve(opts.projectPath);
   const entrypoint = resolve(opts.entrypoint);
-  const configPath = resolve(opts.configPath ?? defaultConfigPath(host));
+  const adapter = getHostAdapter(host);
+  const layout = adapter.resolveLayout({
+    configPath: opts.configPath,
+    pluginsDir: opts.pluginsDir,
+    skillsDir: opts.skillsDir,
+    backupsDir: opts.backupsDir,
+  });
+  const configPath = layout.configPath;
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot);
-  const gentleRemoval = host === 'claude' ? removeClaudeEntry(existing.config) : removeOpenCodeEntry(existing.config);
+  const gentleRemoval = adapter.removeOwnEntry(existing.config);
   // External entries come out only when state recorded that WE registered
   // them for this host; a hand-added entry is someone else's config. Each
   // removal chains onto the previous plan so one write removes them all.
@@ -1156,7 +1128,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   for (const name of ['engram', 'codegraph', 'context7'] as const) {
     const recorded = currentState?.setups[host]?.[name] !== undefined;
     if (!recorded) continue;
-    const removal = removeServerEntry(plan.config, host, name);
+    const removal = adapter.removeNamedEntry(plan.config, name);
     plan = removal;
     configChanged ||= removal.changed;
     // Single meaning in every mode: true only when a recorded entry was
@@ -1187,13 +1159,15 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     ledgerPlan?.keepModified.map((file) => normalizePathForComparison(file.path)) ?? [],
   );
 
+  const ownedPlans = adapter.planOwnedFiles(layout, entrypoint, repoRootDir());
   let pluginPath: string | undefined;
   let pluginRemoved = false;
   let pluginKept = false;
   let pluginContent: string | undefined;
-  let skillPlans: SkillFilePlan[] = [];
-  if (host === 'opencode') {
-    pluginPath = join(resolve(opts.pluginsDir ?? defaultPluginsDir()), 'gentle-mcp.ts');
+  let skillPlans = ownedPlans.filter((file) => file.kind === 'skill');
+  const pluginPlan = ownedPlans.find((file) => file.kind === 'plugin');
+  if (pluginPlan !== undefined) {
+    pluginPath = pluginPlan.path;
     if (existsSync(pluginPath)) {
       // Only remove a copy that is verifiably ours (it embeds our entrypoint,
       // in raw form or JS-escaped as written into the copied plugin file) —
@@ -1217,28 +1191,28 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
   let skillsRemoved: string[] = [];
   let skillsKept: string[] = [];
   const skillRemovals: string[] = [];
-  if (host === 'opencode') {
-    const skillPlan = planSkills(opts, configPath);
-    skillPlans = skillPlan;
-    workflowSkillPaths = skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.destPath);
-    const bySkill = new Map<string, SkillFilePlan[]>();
+  if (skillPlans.length > 0) {
+    const skillPlan = skillPlans;
+    workflowSkillPaths = skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path);
+    const bySkill = new Map<string, typeof skillPlan>();
     for (const file of skillPlan) {
-      const group = bySkill.get(file.skill) ?? [];
+      const skill = file.skill ?? '';
+      const group = bySkill.get(skill) ?? [];
       group.push(file);
-      bySkill.set(file.skill, group);
+      bySkill.set(skill, group);
     }
     for (const [skill, files] of bySkill) {
-      const existingFiles = files.filter((file) => existsSync(file.destPath));
+      const existingFiles = files.filter((file) => existsSync(file.path));
       if (existingFiles.length === 0) continue;
-      const allIdentical = existingFiles.every((file) => readFileSync(file.destPath, 'utf8') === file.desired);
+      const allIdentical = existingFiles.every((file) => readFileSync(file.path, 'utf8') === file.desired);
       if (allIdentical) {
         // The ledger vetoes individual files inside an otherwise removable
         // skill; a skill with any surviving file is reported kept, never
         // half-removed-and-reported-removed.
         const removable = existingFiles.filter(
-          (file) => !ledgerKeepModified.has(normalizePathForComparison(file.destPath)),
+          (file) => !ledgerKeepModified.has(normalizePathForComparison(file.path)),
         );
-        skillRemovals.push(...removable.map((file) => file.destPath));
+        skillRemovals.push(...removable.map((file) => file.path));
         if (removable.length === existingFiles.length) skillsRemoved.push(skill);
         else skillsKept.push(skill);
       } else {
@@ -1289,7 +1263,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
       engramRemoved: false,
       codegraphRemoved: false,
       context7Removed: false,
-      ...(host === 'opencode'
+      ...(workflowSkillPaths !== undefined
         ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
       ...ledgerGroups([]),
@@ -1327,7 +1301,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     }
     if (pluginRemoved && pluginPath && pluginContent !== undefined) atomicWrite(pluginPath, pluginContent);
     for (const file of skillPlans) {
-      if (skillRemovals.includes(file.destPath)) atomicWrite(file.destPath, file.previous ?? file.desired);
+      if (skillRemovals.includes(file.path)) atomicWrite(file.path, file.previous ?? file.desired);
     }
     throw error;
   }
@@ -1344,7 +1318,7 @@ export async function uninstallHost(host: SetupHost, opts: SetupOptions): Promis
     engramRemoved,
     codegraphRemoved,
     context7Removed,
-    ...(host === 'opencode' ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
+    ...(workflowSkillPaths !== undefined ? { workflowSkillPaths, workflowSkillRemoved, workflowSkillKept, skillsRemoved, skillsKept } : {}),
     ...ledgerGroups(ledgerRemoved ?? []),
   };
 }

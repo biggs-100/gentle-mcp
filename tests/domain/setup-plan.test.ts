@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import {
-  mergeClaudeConfig,
-  mergeOpenCodeConfig,
-  removeClaudeEntry,
-  removeOpenCodeEntry,
-} from '../../src/domain/setup-plan.ts';
+import { claudeAdapter } from '../../dist/adapters/hosts/claude.js';
+import { opencodeAdapter } from '../../dist/adapters/hosts/opencode.js';
+
+// Host-shaped wrappers moved to the per-host adapters (feature 0061); the
+// bodies below are unchanged, only the import source moved.
+const mergeClaudeConfig = (config: Parameters<typeof claudeAdapter.mergeOwnEntry>[0], entrypoint: string) =>
+  claudeAdapter.mergeOwnEntry(config, entrypoint);
+const mergeOpenCodeConfig = (config: Parameters<typeof opencodeAdapter.mergeOwnEntry>[0], entrypoint: string) =>
+  opencodeAdapter.mergeOwnEntry(config, entrypoint);
+const removeClaudeEntry = (config: Parameters<typeof claudeAdapter.removeOwnEntry>[0]) =>
+  claudeAdapter.removeOwnEntry(config);
+const removeOpenCodeEntry = (config: Parameters<typeof opencodeAdapter.removeOwnEntry>[0]) =>
+  opencodeAdapter.removeOwnEntry(config);
 
 const ENTRYPOINT = '/repo/dist/index.js';
 const snapshot = (value: unknown) => JSON.stringify(value);

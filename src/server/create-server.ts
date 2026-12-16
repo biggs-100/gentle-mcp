@@ -19,6 +19,7 @@ import {
   type CatalogLoader,
 } from './skills.js';
 import { createReviewService } from './review.js';
+import { detectInstalledHosts, HOST_ADAPTERS } from './setup.js';
 import { createTaskService, OUTPUT_MAX_CHARS } from './tasks.js';
 import { createUpdateService, type UpdateService } from './update.js';
 
@@ -529,6 +530,8 @@ const updateAdvisorySchema = z.object({
   stale: z.boolean(),
 });
 
+const detectedHostIdSchema = z.enum(Object.keys(HOST_ADAPTERS) as [string, ...string[]]);
+
 const setupStatusOutputSchema = z.object({
   initialized: z.boolean(),
   projectPath: z.string(),
@@ -538,6 +541,9 @@ const setupStatusOutputSchema = z.object({
   // Passive, cache-derived only (ADR 0041): present when a previous
   // explicit check left a cache record; never fetched for this call.
   update: updateAdvisorySchema.optional(),
+  // Presence-only host detection (ADR 0043): which supported hosts' config
+  // signals exist on this machine. Pure local read, never fetched.
+  detectedHosts: z.array(detectedHostIdSchema).optional(),
 });
 
 const taskCreateInputSchema = z.object({
@@ -840,7 +846,7 @@ const contextGetInputSchema = z.object({
  * are additive and optional are a minor bump, breaking input/output changes
  * are a major bump with a new v<N> contracts directory (old versions kept).
  */
-export const REVIEW_INTEGRATION_CONTRACT_VERSION = '1.1.0';
+export const REVIEW_INTEGRATION_CONTRACT_VERSION = '1.2.0';
 
 export interface ToolContractSchema {
   name: string;
@@ -963,7 +969,16 @@ export function createServer(
       } catch {
         update = null;
       }
-      const summary = update === null ? base : { ...base, update };
+      // Host detection (ADR 0043): local presence check only, and never
+      // allowed to fail this read-only tool.
+      let detectedHosts: ReturnType<typeof detectInstalledHosts> | undefined;
+      try {
+        detectedHosts = detectInstalledHosts();
+      } catch {
+        detectedHosts = undefined;
+      }
+      const withUpdate = update === null ? base : { ...base, update };
+      const summary = detectedHosts === undefined ? withUpdate : { ...withUpdate, detectedHosts };
       return { content: [{ type: 'text', text: JSON.stringify(summary) }], structuredContent: summary };
     },
   );

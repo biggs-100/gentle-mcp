@@ -5,6 +5,16 @@
     "createdAt": {
       "type": "string"
     },
+    "detectedHosts": {
+      "items": {
+        "enum": [
+          "claude",
+          "opencode"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
     "initialized": {
       "type": "boolean"
     },

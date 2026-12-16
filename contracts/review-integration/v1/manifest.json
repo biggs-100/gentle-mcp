@@ -21,7 +21,7 @@
       "inputSha256": "74e35e3aa0b67f6592f56955a907055289463801088e3004f519bc9365ca5364",
       "name": "setup_status",
       "output": "schemas/setup_status.output.json",
-      "outputSha256": "d30859d9e26a054eda81775e120654e6ae6c5b0d1f580507c3aae7338ce22514"
+      "outputSha256": "c40467c54742a647d83fb6a02d1f2dd3bde73a32a7e5ab9d3653f446b387cc24"
     },
     {
       "input": "schemas/task_create.input.json",
@@ -245,5 +245,5 @@
     "command",
     "relay"
   ],
-  "version": "1.1.0"
+  "version": "1.2.0"
 }

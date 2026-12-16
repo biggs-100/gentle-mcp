@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
+import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
@@ -15,7 +16,6 @@ import {
   setupHost,
   uninstallHost,
   type BackupServiceOptions,
-  type SetupHost,
   type SetupOptions,
 } from './server/setup.js';
 import { summarizeStatus } from './server/status.js';
@@ -215,7 +215,7 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
   }
 }
 
-function requireHost(host: string | undefined): SetupHost {
+function requireHost(host: string | undefined): HostKind {
   if (host === 'claude' || host === 'opencode') return host;
   throw new Error(`expected host claude|opencode, got ${host ?? '(none)'}`);
 }

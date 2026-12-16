@@ -1,8 +1,5 @@
 export type ConfigObject = Record<string, unknown>;
 
-/** Hosts whose user config carries MCP server entries. */
-export type SetupPlanHost = 'claude' | 'opencode';
-
 export interface PlanResult {
   readonly config: ConfigObject;
   readonly changed: boolean;
@@ -22,13 +19,13 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return keysA.length === Object.keys(b).length && keysA.every((k) => k in b && deepEqual(a[k], b[k]));
 }
 
-function sectionFor(host: SetupPlanHost): string {
-  return host === 'claude' ? 'mcpServers' : 'mcp';
-}
-
-/** Pure merge: clone the input, set one named entry under the host's server section, report whether anything changed. */
-export function mergeServerEntry(config: ConfigObject, host: SetupPlanHost, name: string, entry: ConfigObject): PlanResult {
-  const section = sectionFor(host);
+/**
+ * Pure merge math shared by every host adapter (feature 0061): clone the
+ * input, set one named entry under the given server section, report whether
+ * anything changed. Which section an entry belongs to is the host
+ * manifest's fact (`mcpServers` vs `mcp`), not this module's.
+ */
+export function mergeNamedServerEntry(config: ConfigObject, section: string, name: string, entry: ConfigObject): PlanResult {
   const next = structuredClone(config);
   const existing = next[section];
   if (existing !== undefined && !isRecord(existing)) {
@@ -41,28 +38,11 @@ export function mergeServerEntry(config: ConfigObject, host: SetupPlanHost, name
   return { config: next, changed };
 }
 
-/** Pure removal: clone the input, delete only the named key, report whether anything changed. */
-export function removeServerEntry(config: ConfigObject, host: SetupPlanHost, name: string): PlanResult {
-  const section = sectionFor(host);
+/** Pure removal math: clone the input, delete only the named key under the given section. */
+export function removeNamedServerEntry(config: ConfigObject, section: string, name: string): PlanResult {
   const next = structuredClone(config);
   const existing = next[section];
   if (!isRecord(existing) || !(name in existing)) return { config: next, changed: false };
   delete existing[name];
   return { config: next, changed: true };
-}
-
-export function mergeClaudeConfig(config: ConfigObject, entrypoint: string): PlanResult {
-  return mergeServerEntry(config, 'claude', 'gentle-mcp', { type: 'stdio', command: 'node', args: [entrypoint] });
-}
-
-export function mergeOpenCodeConfig(config: ConfigObject, entrypoint: string): PlanResult {
-  return mergeServerEntry(config, 'opencode', 'gentle-mcp', { type: 'local', command: ['node', entrypoint], enabled: true });
-}
-
-export function removeClaudeEntry(config: ConfigObject): PlanResult {
-  return removeServerEntry(config, 'claude', 'gentle-mcp');
-}
-
-export function removeOpenCodeEntry(config: ConfigObject): PlanResult {
-  return removeServerEntry(config, 'opencode', 'gentle-mcp');
 }

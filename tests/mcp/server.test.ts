@@ -9,6 +9,11 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
+import * as z from 'zod/v4';
+
+import { TOOL_CONTRACT_SCHEMAS } from '../../dist/server/create-server.js';
+import { HOST_ADAPTERS } from '../../dist/server/setup.js';
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const readJson = (path: string) => JSON.parse(readFileSync(join(root, path), 'utf8')) as Record<string, any>;
 
@@ -429,6 +434,27 @@ describe('project tools over stdio', () => {
     assert.equal(withCache.update.latestVersion, '9.9.9');
     assert.equal(withCache.update.channel, 'latest');
     assert.equal(withCache.update.stale, false);
+  });
+
+  test('setup_status detects hosts present in the home directory and reports none for an empty home', async () => {
+    const project = tempProject();
+    const home = mkdtempSync(join(tmpdir(), 'gentle-mcp-detect-home-'));
+    const env = { HOME: home, USERPROFILE: home };
+    const [empty] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], env);
+    assert.deepEqual(empty.detectedHosts, []);
+    mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
+    const [ocOnly] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], env);
+    assert.deepEqual(ocOnly.detectedHosts, ['opencode']);
+    writeFileSync(join(home, '.claude.json'), '{}');
+    const [both] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], env);
+    assert.deepEqual(both.detectedHosts, ['claude', 'opencode']);
+  });
+
+  test('setup_status detectedHosts schema enum equals the host registry ids', () => {
+    const output = TOOL_CONTRACT_SCHEMAS.find((tool) => tool.name === 'setup_status')!.output;
+    const json = z.toJSONSchema(output) as any;
+    assert.deepEqual(json.properties.detectedHosts.items.enum, Object.keys(HOST_ADAPTERS));
+    assert.deepEqual(json.properties.detectedHosts.items.enum, ['claude', 'opencode']);
   });
 
   test('project_init creates state once: a second call returns the same createdAt, then setup_status reports the record', async () => {
