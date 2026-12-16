@@ -44,7 +44,32 @@ export const claudeManifest: HostManifest = {
   ],
 };
 
-const CONFIG_ENV = 'CLAUDE_CONFIG_PATH';
+const CONFIG_PATH_ENV = 'CLAUDE_CONFIG_PATH';
+const CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR';
+
+/** Trimmed non-blank env value; blank means unset, as in the Pi adapter. */
+function envValue(value: string | undefined): string | undefined {
+  const trimmed = (value ?? '').trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+/**
+ * Claude Code's config file. Precedence, most specific first:
+ * explicit `configPath` option > `CLAUDE_CONFIG_PATH` (the exact file;
+ * a legacy alias kept for compatibility) > `CLAUDE_CONFIG_DIR` (the
+ * host's real semantics: a directory whose config file is
+ * `<dir>/.claude.json`) > `~/.claude.json`. A live smoke on Claude Code
+ * 2.1.87 proved the host ignores `CLAUDE_CONFIG_PATH` and reads
+ * `<dir>/.claude.json` when `CLAUDE_CONFIG_DIR` is set; the adapter still
+ * prefers the explicit file alias when both are given, because an exact
+ * file is the most specific form.
+ */
+function resolveConfigPath(homeDir: string, env: Record<string, string | undefined>, explicit?: string): string {
+  const configFile = envValue(env[CONFIG_PATH_ENV]);
+  const configDir = envValue(env[CONFIG_DIR_ENV]);
+  const fromDir = configDir !== undefined ? join(configDir, '.claude.json') : undefined;
+  return resolve(explicit ?? configFile ?? fromDir ?? join(homeDir, '.claude.json'));
+}
 
 /**
  * Build the claude adapter execution from `manifest` (the shipped
@@ -58,7 +83,7 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
   const resolveLayout = (options: HostLayoutOptions = {}): HostLayout => {
     const homeDir = resolve(options.homeDir ?? homedir());
     const env = options.env ?? process.env;
-    const configPath = resolve(options.configPath ?? env[CONFIG_ENV] ?? join(homeDir, '.claude.json'));
+    const configPath = resolveConfigPath(homeDir, env, options.configPath);
     const configDir = dirname(configPath);
     return {
       configPath,

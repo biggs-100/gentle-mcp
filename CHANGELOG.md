@@ -132,8 +132,10 @@ built MCP-first for Claude Code and OpenCode.
 
 ### Honest pending item
 
-Real-host smoke is still a manual gate: nobody has yet loaded the plugins
-in a genuine Claude Code / OpenCode session and called `health` there.
-It is listed as the remaining manual gate in `README.md` (and
+Real-host smoke is partially proven live, not done: Pi connected
+(`pi mcp list`), an OpenCode session called `health`, and `claude mcp list`
+connected from a project `.mcp.json`. Still manual: plugin-envelope loading
+in a genuine Claude Code / OpenCode session, live provider captures, and
+OpenCode tool-restriction. It remains the manual gate in `README.md` (and
 `docs/birth-decisions.md`, decision 8) and is not claimed as done by this
 release.

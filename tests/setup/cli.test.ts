@@ -973,6 +973,52 @@ describe('per-host adapters (feature 0061)', () => {
     );
   });
 
+  test('claude layout honors CLAUDE_CONFIG_DIR directory semantics, with CLAUDE_CONFIG_PATH as the more specific alias', () => {
+    const home = join(sandbox().base, 'claude-home');
+    mkdirSync(home, { recursive: true });
+    const fallback = join(home, '.claude.json');
+    // Claude Code reads <dir>/.claude.json from CLAUDE_CONFIG_DIR (verified
+    // live on 2.1.87), so the directory is the host's real semantics.
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_DIR: join(home, 'claude-dir') } }).configPath,
+      join(home, 'claude-dir', '.claude.json'),
+    );
+    // A relative dir resolves against cwd, like the other adapters' env paths.
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_DIR: 'rel-claude-dir' } }).configPath,
+      join(process.cwd(), 'rel-claude-dir', '.claude.json'),
+    );
+    // Blank means unset, as in the Pi adapter's env handling.
+    assert.equal(claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_DIR: '   ' } }).configPath, fallback);
+    // The legacy file-path alias still resolves to that exact file.
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json') } }).configPath,
+      join(home, 'alt.json'),
+    );
+    // Most specific wins: the exact file path beats the directory.
+    assert.equal(
+      claudeAdapter.resolveLayout({
+        homeDir: home,
+        env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json'), CLAUDE_CONFIG_DIR: join(home, 'claude-dir') },
+      }).configPath,
+      join(home, 'alt.json'),
+    );
+    // An explicit option beats both envs.
+    assert.equal(
+      claudeAdapter.resolveLayout({
+        homeDir: home,
+        env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json'), CLAUDE_CONFIG_DIR: join(home, 'claude-dir') },
+        configPath: join(home, 'explicit.json'),
+      }).configPath,
+      join(home, 'explicit.json'),
+    );
+    // Backups stay beside the resolved config, dir semantics included.
+    assert.equal(
+      claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_DIR: join(home, 'claude-dir') } }).backupsRoot,
+      join(home, 'claude-dir', '.gentle-mcp-backups', 'claude'),
+    );
+  });
+
   test('backups root sits beside the config per host and honors the backupsDir override', () => {
     const home = join(sandbox().base, 'home2');
     mkdirSync(home, { recursive: true });

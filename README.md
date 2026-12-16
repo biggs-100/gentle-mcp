@@ -316,7 +316,7 @@ Claude Code plugin (e.g. via `--plugin-dir` for a local smoke test).
 this repository as a Claude Code plugin/marketplace plugin; there is no
 automatic plugin installer. `gentle-mcp setup claude` does something else: it
 registers the MCP server directly in your Claude user config
-(`~/.claude.json`, or `$CLAUDE_CONFIG_PATH`), independent of the plugin
+(`~/.claude.json`, or `$CLAUDE_CONFIG_PATH`, or `$CLAUDE_CONFIG_DIR`), independent of the plugin
 package. The SessionStart hook only ships with the plugin package.
 
 ### OpenCode
@@ -379,7 +379,7 @@ implies `--register-engram`). With `--register-engram` and no template,
 `engram` is resolved on PATH and recorded as `[resolvedPath, "mcp"]`; if it
 cannot be resolved, setup fails before any write with `gentle-mcp: engram
 binary not found on PATH; install Engram or pass --engram-bin`. The defaults are `~/.claude.json` (or
-`$CLAUDE_CONFIG_PATH`) for Claude and `~/.config/opencode/opencode.json` (or
+`$CLAUDE_CONFIG_PATH`/`$CLAUDE_CONFIG_DIR`) for Claude and `~/.config/opencode/opencode.json` (or
 `$OPENCODE_CONFIG`) plus `~/.config/opencode/plugins` for OpenCode, and
 `~/.pi/agent/mcp.json` (or `mcp.json` inside `$PI_CODING_AGENT_DIR`) plus
 `<agent-dir>/skills` for Pi.
@@ -582,15 +582,16 @@ where each is satisfied and how it is proven:
 | Server-side lite review | `review_*` tools, four lenses, deterministic verdict, `review` skill | `tests/domain/review.test.ts`, stdio flow in `tests/mcp/server.test.ts` |
 | MCP-served skills | `skills_list`/`skills_get`/`context_get`, SEP-2640 protocol surface, `skill://` resources | `tests/domain/skill-registry.test.ts`, `tests/mcp/server.test.ts` |
 | Green skill-triggering evals | `evals/skill-triggering.json` + pure matcher + `npm run eval:skills` (offline proxy, not a live-model eval) | `tests/domain/skill-triggering.test.ts` (inside `npm test`), `npm run eval:skills` exit 0 |
-| Real-host smoke (plugins loaded in a genuine Claude Code / OpenCode session, `health` called there) | **Remaining manual gate — not claimed done** | Human run only (`docs/birth-decisions.md`, decision 8); listed under Honest limitations |
+| Real-host smoke (plugins loaded in a genuine Claude Code / OpenCode session, `health` called there) | **Partially proven live; the plugin-envelope gate remains manual** | Live: Pi connected (`pi mcp list`), an OpenCode session called `health`, `claude mcp list` connected from a project `.mcp.json`. Remaining: plugin-envelope loading in a genuine Claude Code / OpenCode session, live provider captures, OpenCode tool-restriction |
 
 ## Honest limitations
 
-- **Real-host smoke is still pending.** The automated suite proves the wire
-  protocol and both plugin envelopes (including executing the Claude hook
-  and driving the OpenCode transform), but nobody has yet loaded the plugins
-  in a genuine Claude Code / OpenCode session and called `health` there.
-  That is a named human gate (`docs/birth-decisions.md`, decision 8).
+- **Real-host smoke is partially proven live, not done.** Live evidence now
+  exists: Pi connected (`pi mcp list`), an OpenCode session called `health`,
+  and `claude mcp list` connected from a project `.mcp.json`. Still manual:
+  loading the plugin envelopes in a genuine Claude Code / OpenCode session,
+  live provider captures, and OpenCode tool-restriction. That is the named
+  human gate (`docs/birth-decisions.md`, decision 8).
 - gentle-mcp stores no memory of its own and does not stub or fake any:
   memory is the separately registered Engram MCP (`mem_save`/`mem_search`),
   present only when `setup --register-engram` registered it (see ADR 0006).
