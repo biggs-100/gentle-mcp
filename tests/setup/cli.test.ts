@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,6 +20,7 @@ import { initialState, parseProjectState, withReviews, withTasks } from '../../s
 import { REVIEW_LENSES, acknowledgeReview, captureFinding, createReview, sealReview } from '../../src/domain/review.ts';
 import { claudeAdapter } from '../../dist/adapters/hosts/claude.js';
 import { opencodeAdapter } from '../../dist/adapters/hosts/opencode.js';
+import { piAdapter } from '../../dist/adapters/hosts/pi.js';
 import { createTask } from '../../src/domain/task.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -832,9 +833,9 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
 
 // Named-entry merge/remove moved to the per-host adapters (feature 0061);
 // the bodies below are unchanged, they now call adapter methods.
-const mergeServerEntry = (config: any, host: 'claude' | 'opencode', name: string, entry: any) =>
+const mergeServerEntry = (config: any, host: 'claude' | 'opencode' | 'pi', name: string, entry: any) =>
   getHostAdapter(host).mergeNamedEntry(config, name, entry);
-const removeServerEntry = (config: any, host: 'claude' | 'opencode', name: string) =>
+const removeServerEntry = (config: any, host: 'claude' | 'opencode' | 'pi', name: string) =>
   getHostAdapter(host).removeNamedEntry(config, name);
 
 describe('generic setup-plan merge/remove (engram-ready, gentle-mcp wrappers stay green above)', () => {
@@ -869,6 +870,19 @@ describe('generic setup-plan merge/remove (engram-ready, gentle-mcp wrappers sta
     assert.equal(claudeRemoved.changed, true);
     assert.deepEqual((claudeRemoved.config.mcpServers as any).keep, { command: 'k' });
   });
+
+  test('mergeServerEntry for pi preserves foreign mcpServers and removeServerEntry deletes only the named key', () => {
+    const input = { mcpServers: { other: { command: 'x', args: [] } } };
+    const entry = { command: 'engram', args: ['mcp'] };
+    const merged = mergeServerEntry(input, 'pi', 'engram', entry);
+    assert.equal(merged.changed, true);
+    assert.deepEqual((merged.config.mcpServers as any).engram, entry);
+    assert.deepEqual((merged.config.mcpServers as any).other, { command: 'x', args: [] });
+    const removed = removeServerEntry(merged.config, 'pi', 'engram');
+    assert.equal(removed.changed, true);
+    assert.equal((removed.config.mcpServers as any).engram, undefined);
+    assert.deepEqual((removed.config.mcpServers as any).other, { command: 'x', args: [] });
+  });
 });
 
 describe('per-host adapters (feature 0061)', () => {
@@ -897,6 +911,68 @@ describe('per-host adapters (feature 0061)', () => {
     assert.equal(custom.skillsDir, join(home, 's'));
   });
 
+  test('pi layout resolves the agent directory default, PI_CODING_AGENT_DIR directory semantics, and explicit config precedence', () => {
+    const home = join(sandbox().base, 'pi-home');
+    mkdirSync(home, { recursive: true });
+    const fallback = join(home, '.pi', 'agent', 'mcp.json');
+    const def = piAdapter.resolveLayout({ homeDir: home, env: {} });
+    assert.equal(def.configPath, fallback);
+    assert.equal(def.configDir, join(home, '.pi', 'agent'));
+    assert.equal(def.skillsDir, join(home, '.pi', 'agent', 'skills'));
+    assert.equal(def.backupsRoot, join(home, '.pi', 'agent', '.gentle-mcp-backups', 'pi'));
+    // Real-home guard (gentle-ai adapter.go semantics): absolute and
+    // cwd-relative forms are honored ONLY when the resolved home is the
+    // real user home. This sandbox home is not, so they all fall back.
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: join(home, 'custom-agent') } }).configPath,
+      fallback,
+      'an absolute agent dir with a non-real home must fall back to the default',
+    );
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: 'rel-agent' } }).configPath,
+      fallback,
+      'a relative agent dir with a non-real home must fall back to the default',
+    );
+    // With the real user home, absolutes are honored even outside it
+    // (the relocatable-home use case) and relatives resolve against cwd.
+    // Resolution is pure: nothing here writes to the real home.
+    const realHome = homedir();
+    const absReal = piAdapter.resolveLayout({ homeDir: realHome, env: { PI_CODING_AGENT_DIR: join(realHome, '..', 'pi-outside-agent') } });
+    assert.equal(absReal.configPath, join(realHome, '..', 'pi-outside-agent', 'mcp.json'));
+    assert.equal(absReal.skillsDir, join(realHome, '..', 'pi-outside-agent', 'skills'));
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: realHome, env: { PI_CODING_AGENT_DIR: 'rel-agent' } }).configPath,
+      join(process.cwd(), 'rel-agent', 'mcp.json'),
+    );
+    // ~/ expansion (forward slash) and trimming: always honored against
+    // the resolved home, with no containment re-check (Go semantics).
+    const tilde = piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: '  ~/tilde-agent  ' } });
+    assert.equal(tilde.configPath, join(home, 'tilde-agent', 'mcp.json'));
+    assert.equal(tilde.skillsDir, join(home, 'tilde-agent', 'skills'));
+    // Bare ~ is the home directory itself.
+    assert.equal(piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: '~' } }).configPath, join(home, 'mcp.json'));
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: '~/../outside-agent' } }).configPath,
+      join(home, '..', 'outside-agent', 'mcp.json'),
+      'a tilde form escaping home stays honored, exactly as filepath.Join resolves it in Go',
+    );
+    // Blank env falls back to the default agent directory.
+    assert.equal(piAdapter.resolveLayout({ homeDir: home, env: { PI_CODING_AGENT_DIR: '   ' } }).configPath, fallback);
+    // Explicit configPath still wins above the env, as in the other adapters.
+    const explicit = piAdapter.resolveLayout({
+      homeDir: home,
+      env: { PI_CODING_AGENT_DIR: join(home, 'custom-agent') },
+      configPath: join(home, 'explicit-mcp.json'),
+    });
+    assert.equal(explicit.configPath, join(home, 'explicit-mcp.json'));
+    assert.equal(explicit.skillsDir, join(home, 'skills'));
+    // Explicit skillsDir wins over the layout default.
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: home, skillsDir: join(home, 'elsewhere') }).skillsDir,
+      join(home, 'elsewhere'),
+    );
+  });
+
   test('backups root sits beside the config per host and honors the backupsDir override', () => {
     const home = join(sandbox().base, 'home2');
     mkdirSync(home, { recursive: true });
@@ -905,6 +981,17 @@ describe('per-host adapters (feature 0061)', () => {
     assert.equal(
       claudeAdapter.resolveLayout({ homeDir: home, backupsDir: join(home, 'bk') }).backupsRoot,
       join(home, 'bk', 'claude'),
+    );
+    const piLayout = piAdapter.resolveLayout({ homeDir: home, env: {} });
+    assert.equal(piLayout.backupsRoot, join(home, '.pi', 'agent', '.gentle-mcp-backups', 'pi'));
+    assert.equal(
+      piAdapter.resolveLayout({ homeDir: home, backupsDir: join(home, 'bk') }).backupsRoot,
+      join(home, 'bk', 'pi'),
+    );
+    // With an explicit config, backups sit beside that config under the pi id.
+    assert.equal(
+      piAdapter.resolveLayout({ configPath: join(home, 'cfg', 'mcp.json') }).backupsRoot,
+      join(home, 'cfg', '.gentle-mcp-backups', 'pi'),
     );
   });
 
@@ -919,6 +1006,17 @@ describe('per-host adapters (feature 0061)', () => {
     assert.deepEqual(opencodeAdapter.stdioEntry(['engram', 'mcp']), { type: 'local', command: ['engram', 'mcp'], enabled: true });
     assert.deepEqual(opencodeAdapter.remoteEntry('https://example.test/mcp'), { type: 'remote', url: 'https://example.test/mcp', enabled: true });
     assert.deepEqual(opencodeAdapter.engramPluginSetupTokens(['engram', 'mcp']), ['engram', 'setup', 'opencode']);
+    const piMerged = piAdapter.mergeOwnEntry({ mcpServers: { other: { command: 'x', args: [] } } }, '/repo/dist/index.js');
+    assert.deepEqual((piMerged.config.mcpServers as any)['gentle-mcp'], { command: 'node', args: ['/repo/dist/index.js'] });
+    assert.deepEqual(piAdapter.removeOwnEntry(piMerged.config).config, { mcpServers: { other: { command: 'x', args: [] } } });
+    assert.deepEqual(piAdapter.stdioEntry(['engram', 'mcp']), { command: 'engram', args: ['mcp'] });
+    assert.deepEqual(piAdapter.remoteEntry('https://example.test/mcp'), { url: 'https://example.test/mcp' });
+    assert.deepEqual(piAdapter.engramPluginSetupTokens(['engram', 'mcp']), ['engram', 'setup', 'pi']);
+    // Owned roots: exact config file plus the skills subtree, and no plugin.
+    const piLayout = piAdapter.resolveLayout({ homeDir: '/home/tester' });
+    const piRoots = piAdapter.ownedRoots(piLayout);
+    assert.deepEqual(piRoots.exactFiles, [piLayout.configPath]);
+    assert.deepEqual(piRoots.subtrees, [piLayout.skillsDir]);
   });
 
   test('owned-file enumeration equals the ledger set setup actually writes, and claude owns nothing wholesale', async () => {
@@ -954,10 +1052,141 @@ describe('per-host adapters (feature 0061)', () => {
       resolveBinary: () => null,
     };
     assert.deepEqual(detectInstalledHosts(withOc), ['opencode']);
+    const piDir = join(home, '.pi', 'agent');
+    assert.deepEqual(detectInstalledHosts({ ...withOc, exists: (p: string) => p === piDir }), ['pi']);
+    // Env-redirected agent dir: home-relative descriptors miss it, but the
+    // adapter layout check (probe env) still finds its mcp.json — when the
+    // probe home is the real user home, the only case where absolute
+    // redirection is honored (gentle-ai real-home guard). With a temp
+    // home the same env is ignored and detection falls back.
+    const customAgent = join(homedir(), 'custom-agent');
+    const redirected = {
+      ...withOc,
+      homeDir: () => homedir(),
+      env: { PI_CODING_AGENT_DIR: customAgent } as Record<string, string | undefined>,
+      exists: (p: string) => p === join(customAgent, 'mcp.json'),
+    };
+    assert.deepEqual(detectInstalledHosts(redirected), ['pi']);
+    const redirectedTempHome = {
+      ...withOc,
+      env: { PI_CODING_AGENT_DIR: join(home, 'custom-agent') } as Record<string, string | undefined>,
+      exists: (p: string) => p === join(home, 'custom-agent', 'mcp.json'),
+    };
+    assert.deepEqual(detectInstalledHosts(redirectedTempHome), [], 'a non-real probe home must ignore ambient redirection');
     const empty = { ...withOc, exists: () => false };
     assert.deepEqual(detectInstalledHosts(empty), []);
     const hostile = { ...withOc, exists: () => { throw new Error('boom'); } };
     assert.deepEqual(detectInstalledHosts(hostile), []);
+  });
+});
+
+describe('Pi host setup / uninstall (ADR 0048)', () => {
+  test('setup pi twice: idempotent, foreign mcpServers survive, bare entry, wholesale skills, state record', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, JSON.stringify({ mcpServers: { other: { command: 'other', args: ['--x'] } } }, null, 2) + '\n');
+    const args = ['setup', 'pi', '--project', project, '--config', config];
+    const first = runCli(args);
+    assert.equal(first.status, 0, first.stderr);
+    const parsed = readJson(config);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other', args: ['--x'] });
+    const entry = parsed.mcpServers['gentle-mcp'];
+    assert.equal(entry.command, 'node');
+    assert.equal(entry.type, undefined, 'pi stdio entries are bare {command,args} with no type field');
+    assert.ok(String(entry.args[0]).replaceAll('\\', '/').endsWith('dist/index.js'));
+    assert.ok(existsSync(entry.args[0]));
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.equal(state.setups.pi.configPath, config);
+    assert.ok(
+      (state.setups.pi.installedFiles as Array<{ path: string }>).some((f) => f.path === join(base, 'skills', 'workflow', 'SKILL.md')),
+      'pi setup must ledger the wholesale-copied skill files',
+    );
+    assert.ok(
+      !(state.setups.pi.installedFiles as Array<{ path: string }>).some((f) => f.path === config),
+      'the merged mcp.json config must never be ledgered',
+    );
+    // Wholesale skills copy into <configDir>/skills, byte-identical (mirror opencode).
+    for (const [name, rels] of [
+      ['workflow', ['SKILL.md', join('references', 'transitions.md')]],
+      ['review', ['SKILL.md', join('references', 'lenses.md')]],
+      ['testing', ['SKILL.md']],
+      ['commits', ['SKILL.md']],
+      ['slices', ['SKILL.md']],
+    ] as const) {
+      for (const rel of rels) {
+        const copiedSkill = readFileSync(join(base, 'skills', name, rel));
+        const canonical = readFileSync(join(root, 'skills', name, rel));
+        assert.ok(copiedSkill.equals(canonical), `${name}/${rel} copied by setup pi must match canonical bytes`);
+      }
+    }
+    const bytesAfterFirst = readFileSync(config);
+    const second = runCli(args);
+    assert.equal(second.status, 0, second.stderr);
+    assert.ok(readFileSync(config).equals(bytesAfterFirst), 'second pi setup must not rewrite identical config');
+    assert.equal(backupsFor(config).length, 1, 'second pi setup must not create another backup');
+  });
+
+  test('setup pi honors PI_CODING_AGENT_DIR redirection end to end (no explicit --config)', () => {
+    const { base, project } = sandbox();
+    const home = join(base, 'home');
+    const agentDir = join(home, 'custom-agent');
+    const res = runCli(['setup', 'pi', '--project', project], {
+      HOME: home,
+      USERPROFILE: home,
+      PI_CODING_AGENT_DIR: agentDir,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const config = join(agentDir, 'mcp.json');
+    assert.ok(existsSync(config), 'setup pi must write mcp.json inside the redirected agent directory');
+    const parsed = readJson(config);
+    assert.equal(parsed.mcpServers['gentle-mcp'].command, 'node');
+    assert.ok(existsSync(join(agentDir, 'skills', 'workflow', 'SKILL.md')), 'skills must land under the redirected agent dir');
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.pi.configPath, config);
+  });
+
+  test('uninstall pi removes only our entry and byte-identical skills, keeps foreign servers, repeat is a no-op', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, JSON.stringify({ mcpServers: { other: { command: 'other', args: [] } } }, null, 2) + '\n');
+    const setupArgs = ['setup', 'pi', '--project', project, '--config', config];
+    assert.equal(runCli(setupArgs).status, 0);
+    const uninstallArgs = ['uninstall', 'pi', '--project', project, '--config', config];
+    const res = runCli(uninstallArgs);
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = readJson(config);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other', args: [] });
+    assert.equal(parsed.mcpServers['gentle-mcp'], undefined);
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.pi, undefined);
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'byte-identical copied workflow skill must be removed');
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.workflowSkillRemoved, true);
+    assert.equal(out.workflowSkillKept, false);
+    assert.deepEqual([...out.skillsRemoved].sort(), ['commits', 'review', 'slices', 'testing', 'workflow']);
+    assert.deepEqual(out.skillsKept, []);
+    const bytes = readFileSync(config);
+    const again = runCli(uninstallArgs);
+    assert.equal(again.status, 0, again.stderr);
+    assert.ok(readFileSync(config).equals(bytes), 'repeat pi uninstall must not rewrite the config');
+  });
+
+  test('uninstall pi keeps a whole skill copy when any file of it was modified', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    const common = ['--project', project, '--config', config];
+    assert.equal(runCli(['setup', 'pi', ...common]).status, 0);
+    const skillPath = join(base, 'skills', 'workflow', 'SKILL.md');
+    const transitionsPath = join(base, 'skills', 'workflow', 'references', 'transitions.md');
+    const canonicalTransitions = readFileSync(join(root, 'skills', 'workflow', 'references', 'transitions.md'), 'utf8');
+    writeFileSync(skillPath, 'modified by the user\n');
+    const res = runCli(['uninstall', 'pi', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.workflowSkillKept, true);
+    assert.equal(out.workflowSkillRemoved, false);
+    assert.equal(readFileSync(skillPath, 'utf8'), 'modified by the user\n');
+    assert.equal(readFileSync(transitionsPath, 'utf8'), canonicalTransitions, 'byte-identical sibling must survive with the modified skill (all-or-nothing)');
+    assert.equal(existsSync(join(base, 'skills', 'review', 'SKILL.md')), false, 'untouched skills are still removed');
   });
 });
 
@@ -1119,6 +1348,32 @@ describe('CLI setup --register-engram (fake Engram through --engram-bin)', () =>
     assert.deepEqual(parsed.mcp.engram, { type: 'local', command: [process.execPath, fakePath, 'mcp'], enabled: true });
     assert.equal(parsed.mcp['gentle-mcp'].type, 'local');
     assert.equal(backupsFor(config).length, 1);
+  });
+
+  test('setup pi --register-engram writes bare split entries and runs engram setup pi', () => {
+    const { base, project } = sandbox();
+    const fakePath = writeFakeEngram(base);
+    const setupLog = join(base, 'setup.log');
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, JSON.stringify({ mcpServers: { other: { command: 'other', args: [] } } }, null, 2) + '\n');
+    const res = runCli(
+      ['setup', 'pi', '--project', project, '--config', config, '--register-engram', '--engram-bin', engramTemplate(fakePath)],
+      { FAKE_ENGRAM_SETUP_LOG: setupLog },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).engramPluginSetup, true);
+    const parsed = readJson(config);
+    assert.deepEqual(parsed.mcpServers.other, { command: 'other', args: [] });
+    assert.deepEqual(parsed.mcpServers.engram, { command: process.execPath, args: [fakePath, 'mcp'] });
+    const gentle = parsed.mcpServers['gentle-mcp'];
+    assert.equal(gentle.command, 'node');
+    assert.ok(String(gentle.args[0]).replaceAll('\\', '/').endsWith('dist/index.js'));
+    assert.equal(backupsFor(config).length, 1, 'both pi entries must land under a single backup');
+    assert.equal(readFileSync(setupLog, 'utf8'), 'setup pi\n', 'engram setup must run for the pi agent token');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.pi.engram.command, [process.execPath, fakePath, 'mcp']);
+    assert.deepEqual(state.setups.pi.engram.pluginSetupCommand, [process.execPath, fakePath, 'setup', 'pi']);
+    assert.equal(typeof state.setups.pi.engram.pluginSetupAt, 'string');
   });
 
   test('uninstall removes the engram entry only when state recorded it for that host', () => {
@@ -2242,7 +2497,7 @@ describe('managed setup backups: retention and restore', () => {
     }
     await assert.rejects(
       () => listBackups('bogus-host' as never, { projectPath: project, configPath: config }),
-      /unknown host bogus-host \(expected claude\|opencode\)/,
+      /unknown host bogus-host \(expected claude\|opencode\|pi\)/,
     );
     assert.equal(defaultPluginsDir(), opencodeAdapter.resolveLayout().pluginsDir);
   });
@@ -2850,6 +3105,83 @@ describe('managed setup backups: retention and restore', () => {
     assert.equal(protectedRun.status, 0, protectedRun.stderr);
     assert.doesNotMatch(protectedRun.stdout, /ledger protection unavailable/i, 'the owning project must not trigger the warning');
   });
+
+  test('backup pi: a setup that overwrites pi destinations snapshots them; list/restore/pin/delete work for --host pi at the service level', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    const v0 = `${JSON.stringify({ mcpServers: { other: { command: 'other', args: [] } } }, null, 2)}\n`;
+    writeFileSync(config, v0);
+    const installed = await setupHost('pi', {
+      projectPath: project,
+      configPath: config,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId, 'a pi setup that changes destinations must create a managed backup');
+    assert.notEqual(readFileSync(config, 'utf8'), v0);
+
+    const listed = await listBackups('pi', { projectPath: project, configPath: config });
+    assert.deepEqual(listed.map((b: any) => b.id), [installed.backupId]);
+    const record = listed[0] as any;
+    const configFile = record.files.find((f: any) => f.path === config);
+    assert.equal(configFile.existedBefore, true);
+    assert.equal(configFile.sha256, sha256OfText(v0));
+    const skillFile = record.files.find((f: any) => f.path === join(base, 'skills', 'testing', 'SKILL.md'));
+    assert.ok(skillFile, 'the pi snapshot must include the wholesale skill destinations');
+    assert.equal(skillFile.existedBefore, false);
+
+    // A user-modified ledgered pi skill survives restore; the config is restored.
+    writeFileSync(join(base, 'skills', 'testing', 'SKILL.md'), 'user-edited testing skill\n');
+    const restored = await restoreBackup('pi', { projectPath: project, configPath: config, backupId: installed.backupId });
+    assert.equal(restored.ledgerProtection, 'active');
+    assert.deepEqual(restored.keptModified.map((f: any) => f.path), [join(base, 'skills', 'testing', 'SKILL.md')]);
+    assert.equal(readFileSync(join(base, 'skills', 'testing', 'SKILL.md'), 'utf8'), 'user-edited testing skill\n');
+    assert.equal(readFileSync(config, 'utf8'), v0, 'restore must return mcp.json to the snapshot bytes');
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false, 'untouched pi skills that did not exist before the snapshot are removed');
+
+    await setBackupPinned('pi', { projectPath: project, configPath: config, backupId: installed.backupId, pinned: true });
+    await assert.rejects(deleteBackup('pi', { projectPath: project, configPath: config, backupId: installed.backupId }), /pinned/);
+    await setBackupPinned('pi', { projectPath: project, configPath: config, backupId: installed.backupId, pinned: false });
+    const deleted = await deleteBackup('pi', { projectPath: project, configPath: config, backupId: installed.backupId });
+    assert.equal(deleted.deleted, true);
+    assert.deepEqual(await listBackups('pi', { projectPath: project, configPath: config }), []);
+  });
+
+  test('backup pi restore refuses a tampered manifest destination outside pi owned roots and writes nothing', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'mcp.json');
+    writeFileSync(config, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
+    const installed = await setupHost('pi', {
+      projectPath: project,
+      configPath: config,
+      entrypoint: entrypointPath,
+      dryRun: false,
+      now: new Date('2026-02-01T00:00:00.000Z'),
+    });
+    assert.ok(installed.backupId);
+    const rootDir = backupsRootFor(config, 'pi');
+    const manifestPath = join(rootDir, 'manifest.json');
+    const victim = join(base, 'outside-roots', 'victim.txt');
+    mkdirSync(dirname(victim), { recursive: true });
+    writeFileSync(victim, 'victim original bytes\n');
+    const planted = 'planted attacker bytes\n';
+    writeFileSync(join(rootDir, installed.backupId!, 'files', '0'), planted);
+    const manifest = readJson(manifestPath);
+    const record = manifest.backups.find((b: any) => b.id === installed.backupId);
+    record.files[0] = { path: victim, backupPath: 'files/0', sha256: sha256OfText(planted), existedBefore: true };
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const configBefore = readFileSync(config);
+    await assert.rejects(
+      restoreBackup('pi', { projectPath: project, configPath: config, backupId: installed.backupId }),
+      (error: any) => {
+        assert.ok(error.message.includes(victim), `refusal must name the offending destination: ${error.message}`);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(victim, 'utf8'), 'victim original bytes\n', 'pi restore must not write outside the owned roots');
+    assert.ok(readFileSync(config).equals(configBefore), 'a refused pi restore must write no destination at all');
+  });
 });
 
 describe('npm registry update fetcher', () => {
@@ -3437,7 +3769,7 @@ describe('skills registry generation and host residuals', () => {
     const { project } = sandbox();
     const res = runCli(['setup', 'bogus-host', '--project', project]);
     assert.equal(res.status, 1);
-    assert.match(res.stderr, /expected host claude\|opencode, got bogus-host/);
+    assert.match(res.stderr, /expected host claude\|opencode\|pi, got bogus-host/);
   });
 
   test('host setups in project context derive from the adapter registry for the shipped hosts', async () => {
@@ -3447,7 +3779,7 @@ describe('skills registry generation and host residuals', () => {
         schemaVersion: 1,
         project: { rootPath: '/work/p', name: 'p' },
         createdAt: '2026-01-01T00:00:00.000Z',
-        setups: { claude: {}, opencode: {} },
+        setups: { claude: {}, opencode: {}, pi: {} },
         tasks: [],
         reviews: [],
       }),
@@ -3455,6 +3787,6 @@ describe('skills registry generation and host residuals', () => {
     const loader = () => ({ entries: [], readSkillFile: () => '' });
     const { context } = buildContext(store, loader, { projectRoot: '/work/p' });
     assert.deepEqual(context.setups, [...Object.keys(HOST_ADAPTERS)]);
-    assert.deepEqual(context.setups, ['claude', 'opencode']);
+    assert.deepEqual(context.setups, ['claude', 'opencode', 'pi']);
   });
 });

@@ -519,13 +519,16 @@ describe('project tools over stdio', () => {
     writeFileSync(join(home, '.claude.json'), '{}');
     const [both] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], env);
     assert.deepEqual(both.detectedHosts, ['claude', 'opencode']);
+    mkdirSync(join(home, '.pi', 'agent'), { recursive: true });
+    const [all] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }], env);
+    assert.deepEqual(all.detectedHosts, ['claude', 'opencode', 'pi']);
   });
 
   test('setup_status detectedHosts schema enum equals the host registry ids', () => {
     const output = TOOL_CONTRACT_SCHEMAS.find((tool) => tool.name === 'setup_status')!.output;
     const json = z.toJSONSchema(output) as any;
     assert.deepEqual(json.properties.detectedHosts.items.enum, Object.keys(HOST_ADAPTERS));
-    assert.deepEqual(json.properties.detectedHosts.items.enum, ['claude', 'opencode']);
+    assert.deepEqual(json.properties.detectedHosts.items.enum, ['claude', 'opencode', 'pi']);
   });
 
   test('project_init creates state once: a second call returns the same createdAt, then setup_status reports the record', async () => {

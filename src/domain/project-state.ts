@@ -5,7 +5,7 @@ import type { ReviewModePreference } from './review-mode.js';
 import type { RecoveryProvenance, Review } from './review.js';
 import type { Task } from './task.js';
 
-export type HostKind = 'claude' | 'opencode';
+export type HostKind = 'claude' | 'opencode' | 'pi';
 
 export interface EngramSetupRecord {
   readonly command: string[];

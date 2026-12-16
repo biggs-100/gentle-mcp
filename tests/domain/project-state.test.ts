@@ -65,6 +65,19 @@ describe('project state', () => {
     assert.deepEqual(withoutSetup(withPi, 'pi').setups, {});
   });
 
+  test('a pi setup record carrying an installed-files ledger round-trips through parseProjectState (ADR 0048)', () => {
+    const piRecord: HostSetupRecord = {
+      ...RECORD,
+      configPath: '/cfg/pi/mcp.json',
+      installedFiles: [{ path: '/cfg/pi/skills/testing/SKILL.md', sha256: 'a'.repeat(64) }],
+    };
+    const withPi = withSetup(initialState('/work/my-project', CREATED), 'pi', piRecord);
+    assert.deepEqual(parseProjectState(withPi), withPi);
+    // Removing pi leaves sibling hosts untouched.
+    const withBoth = withSetup(withPi, 'claude', RECORD);
+    assert.deepEqual(withoutSetup(withBoth, 'pi').setups, { claude: RECORD });
+  });
+
   test('parseProjectState rejects a malformed engram record instead of repairing it', () => {
     const valid = withSetup(initialState('/work/p', CREATED), 'claude', RECORD);
     for (const engram of [

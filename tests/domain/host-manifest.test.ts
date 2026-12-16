@@ -10,6 +10,7 @@ import {
 } from '../../src/domain/host-manifest.ts';
 import { claudeAdapter, claudeManifest, createClaudeAdapter } from '../../dist/adapters/hosts/claude.js';
 import { opencodeAdapter, opencodeManifest, createOpencodeAdapter } from '../../dist/adapters/hosts/opencode.js';
+import { piAdapter, piManifest, createPiAdapter } from '../../dist/adapters/hosts/pi.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -36,10 +37,10 @@ const fixture = (overrides: Partial<HostManifest> = {}): HostManifest => ({
 });
 
 describe('host manifest validation', () => {
-  test('the shipped claude and opencode manifests validate with unique persisted ids', () => {
-    const manifests = [claudeAdapter.manifest, opencodeAdapter.manifest];
+  test('the shipped claude, opencode and pi manifests validate with unique persisted ids', () => {
+    const manifests = [claudeAdapter.manifest, opencodeAdapter.manifest, piAdapter.manifest];
     validateHostManifests(manifests);
-    assert.deepEqual(manifests.map((m) => m.id), ['claude', 'opencode']);
+    assert.deepEqual(manifests.map((m) => m.id), ['claude', 'opencode', 'pi']);
     assert.ok(manifests.every((m) => m.displayName.trim().length > 0));
   });
 
@@ -60,6 +61,18 @@ describe('host manifest validation', () => {
       capabilities: { ...fixture().capabilities, mcpConfigSection: 'bogus' as never },
     });
     assert.throws(() => validateHostManifests([bad]), /mcpConfigSection/);
+  });
+
+  test('the new url remote tag validates while a bogus pi remote tag is rejected', () => {
+    // ADR 0048: pi remote entries are bare {url}; the 'url' tag must validate.
+    validateHostManifests([piManifest]);
+    const badRemote = {
+      ...piManifest,
+      capabilities: { ...piManifest.capabilities, remoteEntryStyle: 'bogus-remote' as never },
+    };
+    assert.throws(() => validateHostManifests([badRemote]), /remoteEntryStyle/);
+    const escaping = { ...piManifest, detection: [{ kind: 'config-file', relativePath: '../pi/mcp.json' } as const] };
+    assert.throws(() => validateHostManifests([escaping]), /relativePath/);
   });
 
   test('absolute or escaping descriptor paths are rejected', () => {
@@ -95,6 +108,16 @@ describe('shipped manifest capabilities and descriptors', () => {
     assert.equal(capabilities.engramPluginSetupAgent, 'opencode');
   });
 
+  test('pi declares mcpServers split-command entries, bare url remotes, wholesale skills and no plugin file', () => {
+    const { capabilities } = piAdapter.manifest;
+    assert.equal(capabilities.mcpConfigSection, 'mcpServers');
+    assert.equal(capabilities.stdioEntryStyle, 'split-command');
+    assert.equal(capabilities.remoteEntryStyle, 'url');
+    assert.equal(capabilities.pluginDelivery, 'none');
+    assert.equal(capabilities.skillDelivery, 'wholesale-copy');
+    assert.equal(capabilities.engramPluginSetupAgent, 'pi');
+  });
+
   test('descriptor shapes name each host real config signal', () => {
     const norm = (p: string) => p.replaceAll('\\', '/');
     assert.deepEqual(
@@ -104,6 +127,10 @@ describe('shipped manifest capabilities and descriptors', () => {
     assert.deepEqual(
       opencodeAdapter.manifest.detection.map((d) => `${d.kind}:${d.kind === 'binary' ? d.name : d.relativePath}`),
       ['config-file:.config/opencode/opencode.json', 'directory:.config/opencode'],
+    );
+    assert.deepEqual(
+      piAdapter.manifest.detection.map((d) => `${d.kind}:${d.kind === 'binary' ? d.name : d.relativePath}`),
+      ['config-file:.pi/agent/mcp.json', 'directory:.pi/agent'],
     );
     assert.ok(norm(join(HOME, '.config/opencode')).endsWith('.config/opencode'));
   });
@@ -116,10 +143,20 @@ describe('detection matching', () => {
     assert.equal(matchesDetection(claudeAdapter.manifest, p), false);
   });
 
+  test('a pi agent directory alone detects pi and not the other hosts', () => {
+    const p = probe([join(HOME, '.pi', 'agent')]);
+    assert.equal(matchesDetection(piAdapter.manifest, p), true);
+    assert.equal(matchesDetection(claudeAdapter.manifest, p), false);
+    assert.equal(matchesDetection(opencodeAdapter.manifest, p), false);
+    const withConfig = probe([join(HOME, '.pi', 'agent', 'mcp.json')]);
+    assert.equal(matchesDetection(piAdapter.manifest, withConfig), true);
+  });
+
   test('an empty home detects nothing', () => {
     const p = probe([]);
     assert.equal(matchesDetection(opencodeAdapter.manifest, p), false);
     assert.equal(matchesDetection(claudeAdapter.manifest, p), false);
+    assert.equal(matchesDetection(piAdapter.manifest, p), false);
   });
 
   test('a binary descriptor matches only when the probe resolves the binary', () => {
@@ -197,6 +234,41 @@ describe('adapters execute from their manifest', () => {
     });
   });
 
+  test('pi shipped stdio entries are bare split-command and remote entries are bare url (ADR 0048)', () => {
+    assert.deepEqual(piAdapter.stdioEntry(['node', '/entry.js']), { command: 'node', args: ['/entry.js'] });
+    assert.deepEqual(piAdapter.remoteEntry('https://example.com/mcp'), { url: 'https://example.com/mcp' });
+    const merged = piAdapter.mergeOwnEntry({}, '/entry.js');
+    assert.deepEqual((merged.config.mcpServers as any)['gentle-mcp'], { command: 'node', args: ['/entry.js'] });
+  });
+
+  test('flipped pi tags change pi entry shapes from the manifest tags', () => {
+    const flipped: HostManifest = {
+      ...piManifest,
+      capabilities: { ...piManifest.capabilities, stdioEntryStyle: 'local-array', remoteEntryStyle: 'http' },
+    };
+    const adapter = createPiAdapter(flipped);
+    assert.deepEqual(adapter.stdioEntry(['node', '/entry.js']), {
+      type: 'local',
+      command: ['node', '/entry.js'],
+      enabled: true,
+    });
+    assert.deepEqual(adapter.remoteEntry('https://example.com/mcp'), { type: 'http', url: 'https://example.com/mcp' });
+  });
+
+  test('pi skillDelivery none removes skills from pi owned-file enumeration', () => {
+    const layout = piAdapter.resolveLayout({ homeDir: HOME });
+    const shipped = piAdapter.ownedFilePaths(layout, REPO_ROOT);
+    assert.ok(shipped.length > 0, 'shipped pi enumeration includes skill files');
+    assert.ok(shipped.every((path) => path.includes(`${join('agent', 'skills')}`) || path.split(/[\\/]/).includes('skills')), 'pi owned files live under the pi skills root');
+    assert.ok(!shipped.some((path) => path.endsWith('gentle-mcp.ts')), 'pi delivers no plugin file');
+    const noSkills = createPiAdapter({
+      ...piManifest,
+      capabilities: { ...piManifest.capabilities, skillDelivery: 'none' },
+    });
+    assert.deepEqual(noSkills.ownedFilePaths(layout, REPO_ROOT), []);
+    assert.deepEqual(noSkills.planOwnedFiles(layout, '/entry.js', REPO_ROOT), []);
+  });
+
   test('an unreachable host entry style tag throws naming the tag', () => {
     const badStdio = createClaudeAdapter({
       ...claudeManifest,
@@ -208,6 +280,16 @@ describe('adapters execute from their manifest', () => {
       capabilities: { ...opencodeManifest.capabilities, remoteEntryStyle: 'bogus-remote' as never },
     });
     assert.throws(() => badRemote.remoteEntry('https://example.com/mcp'), /bogus-remote/);
+    const badPiRemote = createPiAdapter({
+      ...piManifest,
+      capabilities: { ...piManifest.capabilities, remoteEntryStyle: 'bogus-remote' as never },
+    });
+    assert.throws(() => badPiRemote.remoteEntry('https://example.com/mcp'), /bogus-remote/);
+    const badPiStdio = createPiAdapter({
+      ...piManifest,
+      capabilities: { ...piManifest.capabilities, stdioEntryStyle: 'bogus-style' as never },
+    });
+    assert.throws(() => badPiStdio.stdioEntry(['node', '/entry.js']), /bogus-style/);
   });
 
   test('host delivery tag none removes that class from opencode owned-file enumeration', () => {

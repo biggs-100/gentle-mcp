@@ -35,6 +35,7 @@ import {
 import type { ConfigObject } from '../domain/setup-plan.js';
 import { claudeAdapter } from '../adapters/hosts/claude.js';
 import { opencodeAdapter } from '../adapters/hosts/opencode.js';
+import { piAdapter } from '../adapters/hosts/pi.js';
 import type { HostAdapter, HostProbe } from '../ports/host-adapter.js';
 import type { StateStore } from '../ports/state-store.js';
 
@@ -128,6 +129,7 @@ const DEFAULT_CONTEXT7_URL = 'https://mcp.context7.com/mcp';
 export const HOST_ADAPTERS: Readonly<Record<HostId, HostAdapter>> = {
   claude: claudeAdapter,
   opencode: opencodeAdapter,
+  pi: piAdapter,
 };
 validateHostManifests(Object.values(HOST_ADAPTERS).map((adapter) => adapter.manifest));
 

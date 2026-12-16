@@ -9,7 +9,8 @@
       "items": {
         "enum": [
           "claude",
-          "opencode"
+          "opencode",
+          "pi"
         ],
         "type": "string"
       },

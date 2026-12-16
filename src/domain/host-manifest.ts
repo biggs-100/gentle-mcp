@@ -5,7 +5,7 @@ import type { HostKind } from './project-state.js';
 /**
  * The persisted host id (feature 0061, ADR 0043). `HostKind` (project-state)
  * is the canonical persisted union — state keys (`setups.claude`,
- * `setups.opencode`) — and `HostId` is its single alias, defined here once
+ * `setups.opencode`, `setups.pi`) — and `HostId` is its single alias, defined here once
  * for manifest/port code: never forked (renaming ids would migrate user
  * state for zero benefit) and never re-aliased locally elsewhere.
  */
@@ -22,8 +22,8 @@ export interface HostCapabilities {
   readonly mcpConfigSection: 'mcpServers' | 'mcp';
   /** Shape of a stdio server entry: claude splits command/args, opencode uses a local command array. */
   readonly stdioEntryStyle: 'split-command' | 'local-array';
-  /** Shape of a remote server entry: claude `http`, opencode `remote`. */
-  readonly remoteEntryStyle: 'http' | 'remote';
+  /** Shape of a remote server entry: claude `http`, opencode `remote`, pi bare `url` (ADR 0048). */
+  readonly remoteEntryStyle: 'http' | 'remote' | 'url';
   /** Whether setup copies a wholesale plugin file into the host. */
   readonly pluginDelivery: 'wholesale-file' | 'none';
   /** Whether setup copies the canonical skills wholesale into the host. */
@@ -59,7 +59,7 @@ export interface HostDetectionProbe {
 
 const VALID_SECTIONS = new Set(['mcpServers', 'mcp']);
 const VALID_STDIO_STYLES = new Set(['split-command', 'local-array']);
-const VALID_REMOTE_STYLES = new Set(['http', 'remote']);
+const VALID_REMOTE_STYLES = new Set(['http', 'remote', 'url']);
 const VALID_PLUGIN_DELIVERY = new Set(['wholesale-file', 'none']);
 const VALID_SKILL_DELIVERY = new Set(['wholesale-copy', 'none']);
 
