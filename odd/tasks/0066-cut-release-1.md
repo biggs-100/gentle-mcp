@@ -9,7 +9,7 @@ R1 · "Cut release 1.3.0: bump versions and document every change since 1.2.0 in
 ## Done when
 
 ## Steps
-- [ ] T1 · Cut release 1.3.0: bump versions and document every change since 1.2.0 in the changelog   R1 · S1
+- [x] T1 · Cut release 1.3.0: bump versions and document every change since 1.2.0 in the changelog   R1 · S1 · tree:c8cd5c712621928f68bce25e7ea175adfcb296e8
 
 ## History
 L1 · "Cut release 1.3.0: bump versions and document every change since 1.2.0 in the changelog"
