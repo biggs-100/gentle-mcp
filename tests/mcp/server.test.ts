@@ -193,6 +193,86 @@ describe('dead code ratchet', () => {
   });
 });
 
+describe('refusal wording ratchet', () => {
+  const loadRatchet = () => import(pathToFileURL(join(root, 'scripts/refusal-ratchet.mjs')).href) as Promise<any>;
+
+  test('refusal ratchet normalizes whitespace, CRLF, and template substitutions to stable placeholders', async () => {
+    const { normalizeMessage, normalizeTemplateText } = await loadRatchet();
+    assert.equal(normalizeMessage('  blocked:   run\n\tgentle-mcp  status '), 'blocked: run gentle-mcp status');
+    assert.equal(normalizeMessage('a\r\nb'), 'a b');
+    // A substitution normalizes to the fixed placeholder, so changing the
+    // EXPRESSION does not churn the baseline; the surrounding wording does.
+    assert.equal(
+      normalizeTemplateText('invalid review ', [' must be a non-empty string']),
+      'invalid review ${…} must be a non-empty string',
+    );
+    assert.equal(normalizeTemplateText('invalid review ', [' must be a string']), 'invalid review ${…} must be a string');
+  });
+
+  test('refusal ratchet classifies named continuations, by-design markers, invalid shapes, and bare refusals', async () => {
+    const { classifyMessage, parseMarker } = await loadRatchet();
+    assert.equal(classifyMessage('blocked: run gentle-mcp review-mode status', null), 'named');
+    assert.equal(classifyMessage('stuck with no exit named', null), 'violation');
+
+    const valid = parseMarker('// refusal:by-design world-action: the exit is an edit, not a command');
+    assert.equal(valid.kind, 'valid');
+    assert.equal(valid.shape, 'world-action');
+    assert.equal(classifyMessage('edit the conflicted file first', valid), 'annotated');
+
+    const unknown = parseMarker('// refusal:by-design because-reasons: trust me');
+    assert.equal(unknown.kind, 'unknown-shape');
+    assert.equal(classifyMessage('stuck', unknown), 'problem', 'a bogus shape must never satisfy the ratchet');
+
+    assert.equal(parseMarker('// refusal:by-design somebody said this is fine').kind, 'malformed');
+    assert.equal(parseMarker('// an unrelated comment'), null);
+  });
+
+  test('refusal ratchet multiset diff reports new, unmatched and tighten entries', async () => {
+    const { diffRefusalBaseline } = await loadRatchet();
+    const key = 'src/example.ts "stuck"';
+    const empty = { newEntries: [], unmatched: [], tighten: [] };
+
+    assert.deepEqual(diffRefusalBaseline({ analyzed: [key], violations: [key], compliant: [], baseline: [] }).newEntries, [
+      { entry: key, delta: 1 },
+    ]);
+    assert.deepEqual(diffRefusalBaseline({ analyzed: [], violations: [], compliant: [], baseline: [key] }).unmatched, [
+      { entry: key, delta: 1 },
+    ]);
+    assert.deepEqual(diffRefusalBaseline({ analyzed: [key], violations: [], compliant: [key], baseline: [key] }).tighten, [
+      { entry: key, delta: 1 },
+    ]);
+    assert.deepEqual(diffRefusalBaseline({ analyzed: [key, key], violations: [key, key], compliant: [], baseline: [key, key] }), empty);
+    // Multiplicity matters: a second identical refusal is still new.
+    assert.deepEqual(diffRefusalBaseline({ analyzed: [key, key], violations: [key, key], compliant: [], baseline: [key] }).newEntries, [
+      { entry: key, delta: 1 },
+    ]);
+  });
+
+  test('refusal ratchet parses a baseline with header comments, blanks, repeats and CRLF', async () => {
+    const { parseBaselineEntries } = await loadRatchet();
+    assert.deepEqual(parseBaselineEntries('# header\r\n\r\nsrc/a.ts "x"\r\nsrc/a.ts "x"\nsrc/b.ts "y"\n'), [
+      'src/a.ts "x"',
+      'src/a.ts "x"',
+      'src/b.ts "y"',
+    ]);
+  });
+
+  test('refusal ratchet passes: refusal wording matches the frozen baseline', () => {
+    // Spawn the ratchet script directly with bare node, never the npm
+    // script or an npm build: re-running the build mid-suite rewrites
+    // dist/ while parallel test files import from it (the same reason the
+    // dead code ratchet above spawns node directly). The ratchet parses
+    // src/ with the TypeScript compiler API and writes nothing in check
+    // mode. Manual runs use `npm run ratchet:refusals`.
+    const res = spawnSync(process.execPath, [join(root, 'scripts/refusal-ratchet.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    assert.equal(res.status, 0, `refusal ratchet failed (status ${res.status}):\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+  });
+});
+
 describe('Claude Code plugin envelope', () => {
   test('plugin.json is valid and names gentle-mcp', () => {
     const plugin = readJson('plugins/claude-code/.claude-plugin/plugin.json');

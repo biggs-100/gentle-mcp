@@ -37,7 +37,8 @@
     "eval:skills": "npm run build && node scripts/eval-skills.mjs",
     "contracts:generate": "npm run build && node scripts/generate-contracts.mjs",
     "contracts:check": "npm run build && node scripts/generate-contracts.mjs --check",
-    "ratchet:deadcode": "node scripts/deadcode-ratchet.mjs"
+    "ratchet:deadcode": "node scripts/deadcode-ratchet.mjs",
+    "ratchet:refusals": "node scripts/refusal-ratchet.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.5.0",
