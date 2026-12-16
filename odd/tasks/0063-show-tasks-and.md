@@ -9,7 +9,7 @@ R1 · "Show tasks and reviews read-only in the TUI with their evidence and verdi
 ## Done when
 
 ## Steps
-- [x] T1 · Show tasks and reviews read-only in the TUI with their evidence and verdict state   R1 · S1 · tree:f6eac697241a2969c62e9695e9ecd48d2c1bc646
+- [x] T1 · Show tasks and reviews read-only in the TUI with their evidence and verdict state   R1 · S1 · tree:1cfc75eb1008c2ca69fb947c93717d34a3efdde5
 
 ## History
 L1 · "Show tasks and reviews read-only in the TUI with their evidence and verdict state"
