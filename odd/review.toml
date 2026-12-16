@@ -2,6 +2,14 @@
 schema = 14
 # odachi: the review is the human's decision; on requires review and named-risk verification at the local close, off leaves both optional, and --no-review bypasses one run
 mode = "on"
+# odachi: the independent verifier reads this model
+verify = "subq/subq-savant-1.4"
 # odachi clean --apply keeps this many review records -the newest trees- and this many prompts
 keep_verdicts = 10
 keep_prompts = 0
+
+[lenses]
+risk = "subq/subq-savant-1.4"
+readability = "subq/subq-savant-1.4"
+reliability = "subq/subq-savant-1.4"
+resilience = "subq/subq-savant-1.4"
