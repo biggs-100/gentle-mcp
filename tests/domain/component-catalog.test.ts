@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+
+import {
+  COMPONENT_KINDS,
+  COMPONENT_SELECTION_REFUSALS,
+  ComponentSelectionError,
+  componentId,
+  deliverableKinds,
+  expandSelection,
+  validateSelection,
+  type ComponentEntry,
+  type ComponentSelection,
+} from '../../src/domain/component-catalog.ts';
+import type { HostCapabilities } from '../../src/domain/host-manifest.ts';
+
+// Deliberately not alphabetical: catalog order is the order entries were declared.
+const catalog: readonly ComponentEntry[] = [
+  { id: componentId('skill', 'workflow'), kind: 'skill', name: 'workflow', description: 'Plan and track multi-step work.' },
+  { id: componentId('skill', 'testing'), kind: 'skill', name: 'testing', description: 'Write the failing test first.' },
+  { id: componentId('skill', 'commits'), kind: 'skill', name: 'commits', description: 'One task, one commit.' },
+];
+
+const capabilities = (skillDelivery: HostCapabilities['skillDelivery']): HostCapabilities => ({
+  mcpConfigSection: 'mcpServers',
+  stdioEntryStyle: 'split-command',
+  remoteEntryStyle: 'http',
+  pluginDelivery: 'none',
+  skillDelivery,
+  engramPluginSetupAgent: 'fake-host',
+});
+
+/** Run a validation expected to refuse and hand back the typed error for assertion. */
+function refusal(run: () => unknown): ComponentSelectionError {
+  try {
+    run();
+  } catch (error) {
+    assert.ok(error instanceof ComponentSelectionError, `expected ComponentSelectionError, got ${String(error)}`);
+    return error;
+  }
+  assert.fail('expected the selection to be refused, but it was accepted');
+}
+
+describe('component catalog vocabulary', () => {
+  test('the kind set is closed and starts with skill only', () => {
+    assert.deepEqual([...COMPONENT_KINDS], ['skill']);
+  });
+
+  test('a component id is <kind>/<name>', () => {
+    assert.equal(componentId('skill', 'workflow'), 'skill/workflow');
+    assert.equal(componentId('skill', 'commits'), 'skill/commits');
+  });
+
+  test('the selection refusal codes are a closed set', () => {
+    assert.deepEqual([...COMPONENT_SELECTION_REFUSALS], [
+      'unknown_component',
+      'duplicate_component',
+      'undeliverable_component',
+    ]);
+  });
+});
+
+describe('deliverable kinds per host', () => {
+  test('a host that copies skills wholesale accepts the skill kind', () => {
+    assert.deepEqual(deliverableKinds(capabilities('wholesale-copy')), ['skill']);
+  });
+
+  test('a host with no skill delivery accepts no kind', () => {
+    assert.deepEqual(deliverableKinds(capabilities('none')), []);
+  });
+});
+
+describe('expanding a selection', () => {
+  test('an empty selection expands to nothing', () => {
+    assert.deepEqual(expandSelection(catalog, []), []);
+  });
+
+  test('entries come back in catalog order, not selection order', () => {
+    const expanded = expandSelection(catalog, [componentId('skill', 'commits'), componentId('skill', 'workflow')]);
+    assert.deepEqual(expanded.map((entry) => entry.id), ['skill/workflow', 'skill/commits']);
+  });
+
+  test("repeated and unknown ids collapse away: refusing them is validation's job", () => {
+    const expanded = expandSelection(catalog, [
+      componentId('skill', 'testing'),
+      componentId('skill', 'ghost'),
+      componentId('skill', 'testing'),
+    ]);
+    assert.deepEqual(expanded.map((entry) => entry.id), ['skill/testing']);
+  });
+
+  test('expanding does not mutate the catalog or the selection', () => {
+    const entries: readonly ComponentEntry[] = catalog.map((entry) => ({ ...entry }));
+    const selection: ComponentSelection = Object.freeze([componentId('skill', 'testing')]);
+    const before = JSON.stringify(entries);
+    expandSelection(entries, selection);
+    assert.equal(JSON.stringify(entries), before);
+    assert.deepEqual([...selection], ['skill/testing']);
+  });
+});
+
+describe('validating a selection against a host', () => {
+  test('an empty selection is valid even for a host that delivers nothing', () => {
+    assert.deepEqual(validateSelection(catalog, [], capabilities('none')), []);
+  });
+
+  test('a known, unique, deliverable selection returns its entries in catalog order', () => {
+    const selected = [componentId('skill', 'commits'), componentId('skill', 'workflow')];
+    const expanded = validateSelection(catalog, selected, capabilities('wholesale-copy'));
+    assert.deepEqual(expanded.map((entry) => entry.id), ['skill/workflow', 'skill/commits']);
+  });
+
+  test('an id not in the catalog is refused as unknown_component naming the id', () => {
+    const error = refusal(() =>
+      validateSelection(catalog, [componentId('skill', 'ghost')], capabilities('wholesale-copy')),
+    );
+    assert.equal(error.code, 'unknown_component');
+    assert.equal(error.componentId, 'skill/ghost');
+    assert.equal(error.message, 'unknown_component: the selected id is not in the catalog');
+  });
+
+  test('the same id twice is refused as duplicate_component', () => {
+    const error = refusal(() =>
+      validateSelection(
+        catalog,
+        [componentId('skill', 'testing'), componentId('skill', 'testing')],
+        capabilities('wholesale-copy'),
+      ),
+    );
+    assert.equal(error.code, 'duplicate_component');
+    assert.equal(error.componentId, 'skill/testing');
+    assert.equal(error.message, 'duplicate_component: the selected id appears more than once');
+  });
+
+  test('a skill selected for a host with skillDelivery none is refused as undeliverable_component', () => {
+    const error = refusal(() => validateSelection(catalog, [componentId('skill', 'workflow')], capabilities('none')));
+    assert.equal(error.code, 'undeliverable_component');
+    assert.equal(error.componentId, 'skill/workflow');
+    assert.equal(error.message, 'undeliverable_component: this host cannot deliver the selected component kind');
+  });
+
+  test('the first defect in selection order wins: an undeliverable first occurrence is not reported as a duplicate', () => {
+    const error = refusal(() =>
+      validateSelection(
+        catalog,
+        [componentId('skill', 'workflow'), componentId('skill', 'workflow')],
+        capabilities('none'),
+      ),
+    );
+    assert.equal(error.code, 'undeliverable_component');
+    assert.equal(error.componentId, 'skill/workflow');
+  });
+
+  test('validation does not mutate the catalog or the selection', () => {
+    const entries: readonly ComponentEntry[] = catalog.map((entry) => ({ ...entry }));
+    const selection: ComponentSelection = Object.freeze([
+      componentId('skill', 'testing'),
+      componentId('skill', 'workflow'),
+    ]);
+    const before = JSON.stringify(entries);
+    validateSelection(entries, selection, capabilities('wholesale-copy'));
+    assert.equal(JSON.stringify(entries), before);
+    assert.deepEqual([...selection], ['skill/testing', 'skill/workflow']);
+  });
+
+  test('a catalog that defines one id twice fails loudly as an invalid catalog, not a selection refusal', () => {
+    const doubled: readonly ComponentEntry[] = [catalog[0]!, { ...catalog[0]!, description: 'again' }];
+    assert.throws(() => validateSelection(doubled, [], capabilities('wholesale-copy')), /invalid component catalog/);
+  });
+});
