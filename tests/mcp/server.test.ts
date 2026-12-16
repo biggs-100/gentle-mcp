@@ -4792,6 +4792,11 @@ describe('provider review executor adapter', () => {
       prompt: string;
       config: any;
     };
+    assert.equal(
+      recorded.argv[0],
+      'run',
+      `the run subcommand must lead the argv: without it the CLI rejects every flag; argv: ${recorded.argv.join(' ')}`,
+    );
     const agentIdx = recorded.argv.indexOf('--agent');
     assert.ok(agentIdx >= 0 && recorded.argv[agentIdx + 1] === 'gentle-reviewer', `argv: ${recorded.argv.join(' ')}`);
     const fileIdx = recorded.argv.indexOf('-f');

@@ -187,6 +187,9 @@ const OPENCODE_CONFIG = {
 
 function buildOpencodeArgs(model: string | undefined): string[] {
   return [
+    // `run` is the headless subcommand that owns --agent/--model/-f; without
+    // it the CLI rejects every flag (caught by the first live capture, 0074).
+    'run',
     '--agent',
     OPENCODE_AGENT_NAME,
     ...(model !== undefined ? ['--model', model] : []),
