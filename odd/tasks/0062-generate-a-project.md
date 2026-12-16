@@ -9,7 +9,7 @@ R1 · "Generate a project skill registry index from the catalogued skills"
 ## Done when
 
 ## Steps
-- [ ] T1 · Generate a project skill registry index from the catalogued skills   R1 · S1
+- [x] T1 · Generate a project skill registry index from the catalogued skills   R1 · S1 · tree:a6d1e2ff35342c2cdd0bf8fd8abc7cfb2d91c16a
 
 ## History
 L1 · "Generate a project skill registry index from the catalogued skills"
