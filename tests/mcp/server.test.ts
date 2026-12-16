@@ -4532,6 +4532,36 @@ describe('provider review executor adapter', () => {
     return { file, marker };
   }
 
+  // Fake opencode: resolves the `-f <file>` prompt token from its own argv,
+  // reads that file relative to its cwd (opencode `run` takes the message as
+  // an argv argument and `-f` attaches a file, so the composed prompt cannot
+  // travel as the message), records argv/cwd/entries/prompt/opencode.json to a
+  // marker file, and prints the configured text to stdout ONLY when the
+  // prompt carries the lens-instruction marker and the patch.
+  function opencodeFake(textToWrite: string): { file: string; marker: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-opencode-'));
+    const file = join(dir, 'fake-opencode.mjs');
+    const marker = join(dir, 'opencode-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        '  const argv = process.argv.slice(2);',
+        "  const fileIdx = argv.indexOf('-f');",
+        "  const promptPath = fileIdx >= 0 ? join(process.cwd(), argv[fileIdx + 1]) : null;",
+        "  const prompt = promptPath !== null && existsSync(promptPath) ? readFileSync(promptPath, 'utf8') : '';",
+        "  const configPath = join(process.cwd(), 'opencode.json');",
+        "  const config = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : null;",
+        `  writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ argv, cwd: process.cwd(), entries: readdirSync(process.cwd()), prompt, config }));`,
+        "  const sawPrompt = prompt.includes('You are executing one review lens: reliability.') && prompt.includes('+const x = 1;');",
+        `  process.stdout.write(sawPrompt ? ${JSON.stringify(textToWrite)} : 'prose without findings');`,
+        '',
+      ].join('\n'),
+    );
+    return { file, marker };
+  }
+
   test('a claude provider fake emitting an --output-format json envelope admits its findings', async () => {
     const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
     const findings = [{ lens: 'reliability', severity: 'warning', message: 'fake claude finding' }];
@@ -4745,6 +4775,130 @@ describe('provider review executor adapter', () => {
     assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after a timeout refusal');
   });
 
+  test('an opencode provider fake reading the -f prompt file admits its stdout findings with attestedBy provider:opencode', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { composeLensPrompt } = (await import('../../dist/domain/review-execution.js')) as any;
+    const { file, marker } = opencodeFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'warning', message: 'fake opencode finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file) });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:opencode');
+    assert.deepEqual(result.findings, [{ lens: 'reliability', severity: 'warning', message: 'fake opencode finding' }]);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as {
+      argv: string[];
+      cwd: string;
+      entries: string[];
+      prompt: string;
+      config: any;
+    };
+    const agentIdx = recorded.argv.indexOf('--agent');
+    assert.ok(agentIdx >= 0 && recorded.argv[agentIdx + 1] === 'gentle-reviewer', `argv: ${recorded.argv.join(' ')}`);
+    const fileIdx = recorded.argv.indexOf('-f');
+    assert.ok(fileIdx >= 0 && recorded.argv[fileIdx + 1] === 'prompt.txt', `argv: ${recorded.argv.join(' ')}`);
+    assert.equal(
+      recorded.argv[recorded.argv.length - 1],
+      'Read the attached prompt file and answer exactly as it asks: one JSON object, nothing else.',
+      'the argv message must be the fixed short instruction, never the composed prompt',
+    );
+    assert.ok(
+      !recorded.argv.some((arg) => arg.includes('You are executing one review lens')),
+      'the composed prompt must travel by -f file, never as an argv message',
+    );
+    assert.equal(recorded.prompt, composeLensPrompt(REQUEST), 'prompt.txt must carry the exact composed prompt');
+    assert.deepEqual(recorded.entries.sort(), ['opencode.json', 'prompt.txt'], 'the spawn cwd must hold only the prompt file and the agent config');
+    assert.deepEqual(recorded.config, {
+      $schema: 'https://opencode.ai/config.json',
+      agents: {
+        'gentle-reviewer': {
+          description: 'Read-only reviewer',
+          mode: 'primary',
+          permissions: [
+            { action: '*', resource: '*', effect: 'deny' },
+            { action: 'read', resource: '*', effect: 'allow' },
+            { action: 'glob', resource: '*', effect: 'allow' },
+            { action: 'grep', resource: '*', effect: 'allow' },
+          ],
+        },
+      },
+    });
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after success');
+  });
+
+  test('an opencode provider executor with a model option attests provider:opencode:<model> and passes --model', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file, marker } = opencodeFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'fake opencode model finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file), model: 'fake-opencode-model-1' });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:opencode:fake-opencode-model-1');
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { argv: string[] };
+    const modelIdx = recorded.argv.indexOf('--model');
+    assert.ok(modelIdx >= 0 && recorded.argv[modelIdx + 1] === 'fake-opencode-model-1', `argv: ${recorded.argv.join(' ')}`);
+  });
+
+  test('an opencode provider fake exiting non-zero is refused as executor_unavailable even with its prompt and config present', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    // Exit 7 only if the temp files are missing; exit 3 otherwise. The refusal
+    // must be the non-zero exit (code 3), not a malformed-result read.
+    const file = providerScript(
+      [
+        "import { existsSync } from 'node:fs';",
+        "if (!existsSync('prompt.txt') || !existsSync('opencode.json')) process.exit(7);",
+        "process.stderr.write('fake opencode boom');",
+        'process.exit(3);',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /executor_unavailable: opencode provider exited with code 3/);
+  });
+
+  test('a sleeping opencode provider fake is refused as executor_timeout and its temp cwd is removed after the refusal', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-opencode-sleep-'));
+    const file = join(dir, 'fake-opencode-sleep.mjs');
+    const marker = join(dir, 'cwd-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ cwd: process.cwd() }));`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file), timeoutMs: 2000 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { cwd: string };
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after a timeout refusal');
+  });
+
+  test('an opencode provider fake printing more than the stdout cap is refused as malformed_result', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript(`process.stdout.write('x'.repeat(${8 * 1024 * 1024 + 1}));\n`);
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /malformed_result.*8388608 bytes on stdout/);
+  });
+
+  test('an over-budget prompt is refused as context_budget_exceeded before the opencode binary is spawned', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-opencode-'));
+    const marker = join(dir, 'spawned.marker');
+    const file = join(dir, 'fake-opencode.mjs');
+    writeFileSync(
+      file,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'spawned');\nsetInterval(() => {}, 1000);\n`,
+    );
+    const execute = createProviderExecutor({ runtime: 'opencode', bin: fakeBin(file) });
+    await assert.rejects(
+      () => execute({ ...REQUEST, patch: 'x'.repeat(4 * 1024 * 1024 + 1) }),
+      /context_budget_exceeded/,
+    );
+    assert.equal(existsSync(marker), false, 'the fake opencode binary must never be spawned over budget');
+  });
+
   test('a codex provider fake writing an oversized -o file is refused as malformed_result naming the size', async () => {
     const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
     const oversized = 'x'.repeat(8 * 1024 * 1024 + 1);
@@ -4753,12 +4907,10 @@ describe('provider review executor adapter', () => {
     await assert.rejects(() => execute(REQUEST), new RegExp(`malformed_result.*${8 * 1024 * 1024 + 1}`));
   });
 
-  test('provider env resolution: opencode throws the unknown-provider error instead of spawning a tool-capable agent', async () => {
+  test('provider env resolution: opencode resolves case-insensitively with whitespace tolerated', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
-    assert.throws(
-      () => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'opencode' }),
-      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude", "codex", "pi"/,
-    );
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'opencode' }), 'function');
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '  OpenCode  ' }), 'function');
   });
 
   test('a provider binary exiting non-zero is refused as executor_unavailable', async () => {
@@ -4858,7 +5010,7 @@ describe('provider review executor adapter', () => {
 
   test('provider env resolution: an unknown non-blank provider throws naming it and listing supported providers', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
-    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'bogus' }), /"bogus".*supported providers are "claude", "codex", "pi"/);
+    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'bogus' }), /"bogus".*supported providers are "claude", "codex", "pi", "opencode"/);
   });
 
   test('provider env resolution: codex resolves case-insensitively with whitespace tolerated', async () => {

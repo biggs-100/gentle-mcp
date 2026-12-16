@@ -582,16 +582,17 @@ where each is satisfied and how it is proven:
 | Server-side lite review | `review_*` tools, four lenses, deterministic verdict, `review` skill | `tests/domain/review.test.ts`, stdio flow in `tests/mcp/server.test.ts` |
 | MCP-served skills | `skills_list`/`skills_get`/`context_get`, SEP-2640 protocol surface, `skill://` resources | `tests/domain/skill-registry.test.ts`, `tests/mcp/server.test.ts` |
 | Green skill-triggering evals | `evals/skill-triggering.json` + pure matcher + `npm run eval:skills` (offline proxy, not a live-model eval) | `tests/domain/skill-triggering.test.ts` (inside `npm test`), `npm run eval:skills` exit 0 |
-| Real-host smoke (plugins loaded in a genuine Claude Code / OpenCode session, `health` called there) | **Partially proven live; the plugin-envelope gate remains manual** | Live: Pi connected (`pi mcp list`), an OpenCode session called `health`, `claude mcp list` connected from a project `.mcp.json`. Remaining: plugin-envelope loading in a genuine Claude Code / OpenCode session, live provider captures, OpenCode tool-restriction |
+| Real-host smoke (plugins loaded in a genuine Claude Code / OpenCode session, `health` called there) | **Partially proven live; the plugin-envelope gate remains manual** | Live: Pi connected (`pi mcp list`), an OpenCode session called `health`, `claude mcp list` connected from a project `.mcp.json`, and the OpenCode reviewer agent lockdown verified (deny-all then read/glob/grep refused shell and write, no file created; ADR 0049). Remaining: plugin-envelope loading in a genuine Claude Code / OpenCode session, live provider captures |
 
 ## Honest limitations
 
 - **Real-host smoke is partially proven live, not done.** Live evidence now
   exists: Pi connected (`pi mcp list`), an OpenCode session called `health`,
-  and `claude mcp list` connected from a project `.mcp.json`. Still manual:
-  loading the plugin envelopes in a genuine Claude Code / OpenCode session,
-  live provider captures, and OpenCode tool-restriction. That is the named
-  human gate (`docs/birth-decisions.md`, decision 8).
+  `claude mcp list` connected from a project `.mcp.json`, and the OpenCode
+  reviewer agent lockdown verified (ADR 0049). Still manual: loading the
+  plugin envelopes in a genuine Claude Code / OpenCode session and live
+  provider captures. That is the named human gate (`docs/birth-decisions.md`,
+  decision 8).
 - gentle-mcp stores no memory of its own and does not stub or fake any:
   memory is the separately registered Engram MCP (`mem_save`/`mem_search`),
   present only when `setup --register-engram` registered it (see ADR 0006).

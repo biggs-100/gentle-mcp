@@ -11,7 +11,7 @@ import { MAX_RESULT_BYTES } from './command-executor.js';
 /** Default wall clock for one provider lens execution. */
 export const PROVIDER_DEFAULT_TIMEOUT_MS = 300_000;
 
-/** The environment variable that names the provider runtime (`claude`, `codex` or `pi`). */
+/** The environment variable that names the provider runtime (`claude`, `codex`, `pi` or `opencode`). */
 export const LENS_PROVIDER_ENV = 'GENTLE_MCP_LENS_PROVIDER';
 
 /** The environment variable that optionally names the provider model. */
@@ -36,12 +36,11 @@ const ATTESTED_BY_MAX_CHARS = 200;
  * The provider runtimes this adapter spawns directly. `claude` is captured
  * tool-less by flag (`--tools ""` disables all tools, verified in ADR 0039);
  * `codex` is captured in its read-only sandbox from an empty temp cwd (ADR
- * 0042); `pi` is captured tool-less by flag (`--no-tools`, ADR 0046).
- * OpenCode capture is deferred pending a VERIFIED tool-restriction
- * mechanism (ADR 0039); until then OpenCode hosts use the relay transport
- * (`review_relay_*`), matching the reference product.
+ * 0042); `pi` is captured tool-less by flag (`--no-tools`, ADR 0046);
+ * `opencode` is captured through an inline agent locked down by config
+ * (deny-all, then read/glob/grep only), verified live in ADR 0049.
  */
-export type ProviderRuntime = 'claude' | 'codex' | 'pi';
+export type ProviderRuntime = 'claude' | 'codex' | 'pi' | 'opencode';
 
 export interface ProviderExecutorOptions {
   /** Which host CLI is the reviewer executor. */
@@ -74,15 +73,12 @@ function extractClaudeText(stdout: string): string {
   return stdout;
 }
 
-// The one supported runtime, finalized against claude 2.1.87's real `--help`
-// on the host this feature was built on (ADR 0039): `-p`, `--output-format
-// json`, `--model`, and `--tools ""` (the help states `""` disables all
-// tools), prompt on stdin. Claude is captured tool-less by flag, so a
+// The claude runtime, finalized against claude 2.1.87's real `--help` on the
+// host this feature was built on (ADR 0039): `-p`, `--output-format json`,
+// `--model`, and `--tools ""` (the help states `""` disables all tools),
+// prompt on stdin. Claude is captured tool-less by flag, so a
 // prompt-injected reviewer has no tools to act outside the frozen evidence
-// before admission. OpenCode has no verified tool-restriction flag in its
-// `run --help`, so no opencode descriptor exists here: OpenCode capture
-// goes through the relay (`review_relay_*`) until a verified agent-lockdown
-// mechanism exists.
+// before admission.
 const CLAUDE_DEFAULT_BIN = 'claude';
 
 function buildClaudeArgs(model: string | undefined): string[] {
@@ -144,6 +140,59 @@ function buildPiArgs(model: string | undefined): string[] {
     '--no-extensions',
     ...(model !== undefined ? ['--model', model] : []),
     `@${PI_PROMPT_FILE}`,
+  ];
+}
+
+// The opencode runtime, finalized against opencode 2.5.1 on the host this
+// feature was built on (ADR 0049): `run` takes the message as argv
+// (`[<message...>]`), `--agent <name>` selects an agent, `--model/-m` names
+// the model, and `--file/-f <path>` attaches a file. `run --help` offers no
+// tool-restriction flag, so restriction comes from the inline agent's config
+// (OPENCODE_CONFIG below), whose permissions were verified live: with
+// deny-all then read/glob/grep allow, shell and write attempts were refused
+// and no file was created. A composed prompt (up to 4 MiB) cannot travel on
+// Windows argv, so the fixed OPENCODE_MESSAGE points the model at
+// OPENCODE_PROMPT_FILE, attached with `-f` (read is allowed to the agent).
+const OPENCODE_DEFAULT_BIN = 'opencode';
+
+const OPENCODE_PROMPT_FILE = 'prompt.txt';
+
+const OPENCODE_CONFIG_FILE = 'opencode.json';
+
+const OPENCODE_AGENT_NAME = 'gentle-reviewer';
+
+const OPENCODE_MESSAGE = 'Read the attached prompt file and answer exactly as it asks: one JSON object, nothing else.';
+
+// The inline agent's lockdown, written to OPENCODE_CONFIG_FILE in the spawn
+// cwd. Verified live on opencode 2.5.1 (ADR 0049): with these permissions a
+// shell attempt and a write attempt were refused and no file was created.
+// Deny-all first, then exactly the three read-only tools the reviewer needs:
+// read (for the attached prompt file), glob and grep. No MCP tools are
+// exposed because the reviewer needs none.
+const OPENCODE_CONFIG = {
+  $schema: 'https://opencode.ai/config.json',
+  agents: {
+    [OPENCODE_AGENT_NAME]: {
+      description: 'Read-only reviewer',
+      mode: 'primary',
+      permissions: [
+        { action: '*', resource: '*', effect: 'deny' },
+        { action: 'read', resource: '*', effect: 'allow' },
+        { action: 'glob', resource: '*', effect: 'allow' },
+        { action: 'grep', resource: '*', effect: 'allow' },
+      ],
+    },
+  },
+} as const;
+
+function buildOpencodeArgs(model: string | undefined): string[] {
+  return [
+    '--agent',
+    OPENCODE_AGENT_NAME,
+    ...(model !== undefined ? ['--model', model] : []),
+    '-f',
+    OPENCODE_PROMPT_FILE,
+    OPENCODE_MESSAGE,
   ];
 }
 
@@ -346,9 +395,12 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
  * tool-less via `--tools ""`, `codex` captured in its read-only sandbox from
  * a fresh empty temp cwd — see ADR 0042; `pi` captured tool-less via
  * `--no-tools` with the prompt delivered as `@prompt.txt` in its temp cwd —
- * see ADR 0046), feed it the composed lens prompt (stdin for claude/codex,
- * `@file` for pi), and admit what it prints (claude, pi) or writes to its
- * `-o` last-message file (codex) through the same extraction and shape checks as the command
+ * see ADR 0046; `opencode` captured through an inline agent locked down by
+ * config with the prompt delivered as `-f prompt.txt` in its temp cwd — see
+ * ADR 0049), feed it the composed lens prompt (stdin for claude/codex, a file
+ * for pi/opencode), and admit what it prints (claude, pi, opencode) or writes
+ * to its `-o` last-message file (codex) through the same extraction and shape
+ * checks as the command
  * adapter. Every failure maps onto the closed refusal set and nothing else:
  * an over-budget prompt is refused before any spawn
  * (`context_budget_exceeded`), a spawn error or non-zero exit is
@@ -359,14 +411,27 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
  * exactly as on the command and relay transports.
  */
 export function createProviderExecutor(options: ProviderExecutorOptions): ExecuteLens {
-  if (options.runtime !== 'claude' && options.runtime !== 'codex' && options.runtime !== 'pi') {
-    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude, codex, pi)`);
+  if (
+    options.runtime !== 'claude' &&
+    options.runtime !== 'codex' &&
+    options.runtime !== 'pi' &&
+    options.runtime !== 'opencode'
+  ) {
+    throw new Error(
+      `unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude, codex, pi, opencode)`,
+    );
   }
   const model = options.model?.trim();
   const effectiveModel = model !== undefined && model.length > 0 ? model : undefined;
   const timeoutMs = options.timeoutMs ?? PROVIDER_DEFAULT_TIMEOUT_MS;
   const defaultBin =
-    options.runtime === 'codex' ? CODEX_DEFAULT_BIN : options.runtime === 'pi' ? PI_DEFAULT_BIN : CLAUDE_DEFAULT_BIN;
+    options.runtime === 'codex'
+      ? CODEX_DEFAULT_BIN
+      : options.runtime === 'pi'
+        ? PI_DEFAULT_BIN
+        : options.runtime === 'opencode'
+          ? OPENCODE_DEFAULT_BIN
+          : CLAUDE_DEFAULT_BIN;
   const [command, ...binArgs] = splitBinCommandLine(options.bin?.trim() ?? defaultBin);
   if (command === undefined || command.length === 0) {
     throw new Error(`lens provider \"${options.runtime}\" names no binary: ${JSON.stringify(options.bin)}`);
@@ -480,6 +545,42 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
         await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
+    if (options.runtime === 'opencode') {
+      // A fresh temp dir per execution is the spawn cwd: it holds the
+      // composed prompt (OPENCODE_PROMPT_FILE, attached with `-f` because
+      // `run` takes its message as argv and Windows argv cannot carry
+      // multi-MiB prompts) and the inline-agent config (OPENCODE_CONFIG_FILE)
+      // whose lockdown is verified in ADR 0049. The fixed argv message tells
+      // the model to read the file. The shared runner keeps every guarantee
+      // unchanged: budget check before spawn, shell-less spawn, timeout,
+      // stdout cap, settle-on-close, refusal mapping. The dir is removed in
+      // `finally` on every outcome, after the child has settled on close.
+      let tempDir: string;
+      try {
+        tempDir = await mkdtemp(join(tmpdir(), 'gentle-mcp-opencode-'));
+      } catch (error) {
+        throw new LensExecutionRefusedError(
+          'executor_unavailable',
+          `${label} could not create its temp working directory: ${describeError(error)}`,
+        );
+      }
+      try {
+        try {
+          await writeFile(join(tempDir, OPENCODE_PROMPT_FILE), prompt, 'utf8');
+          await writeFile(join(tempDir, OPENCODE_CONFIG_FILE), JSON.stringify(OPENCODE_CONFIG, null, 2), 'utf8');
+        } catch (error) {
+          throw new LensExecutionRefusedError(
+            'executor_unavailable',
+            `${label} could not write its prompt or agent config file: ${describeError(error)}`,
+          );
+        }
+        const args = [...binArgs, ...buildOpencodeArgs(effectiveModel)];
+        const stdout = await runProvider(command, args, null, timeoutMs, label, tempDir);
+        return parseProviderResult(extractFindingsJson(stdout), options.runtime, attestedBy);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
     const args = [...binArgs, ...buildClaudeArgs(effectiveModel)];
     const stdout = await runProvider(command, args, prompt, timeoutMs, label);
     const text = extractClaudeText(stdout);
@@ -489,8 +590,9 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
 
 /**
  * Resolve the provider lens executor from the environment. Three variables:
- * `GENTLE_MCP_LENS_PROVIDER` names the runtime (`claude`, `codex` or `pi`;
- * trimmed and case-insensitive); `GENTLE_MCP_LENS_PROVIDER_MODEL` optionally
+ * `GENTLE_MCP_LENS_PROVIDER` names the runtime (`claude`, `codex`, `pi` or
+ * `opencode`; trimmed and case-insensitive); `GENTLE_MCP_LENS_PROVIDER_MODEL`
+ * optionally
  * names the model (trimmed); `GENTLE_MCP_LENS_PROVIDER_BIN` optionally names
  * the binary command line (trimmed, tokenized exactly like the `bin` option:
  * whitespace tokens, double quotes group one token) — the remedy, reachable
@@ -499,8 +601,7 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
  * the explicit `bin` override argument wins over
  * `GENTLE_MCP_LENS_PROVIDER_BIN`, which wins over the default binary name.
  * Unset or blank provider means no provider executor is configured. An
- * unknown non-blank provider (including `opencode`, deferred pending a
- * verified tool-restriction mechanism — see ADR 0039) throws a plain Error
+ * unknown non-blank provider throws a plain Error
  * naming it and listing the supported providers: failing loud at startup
  * beats silently misbinding the reviewer identity.
  */
@@ -511,9 +612,9 @@ export function providerExecutorFromEnv(
   const raw = env[LENS_PROVIDER_ENV]?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
   const runtime = raw.toLowerCase();
-  if (runtime !== 'claude' && runtime !== 'codex' && runtime !== 'pi') {
+  if (runtime !== 'claude' && runtime !== 'codex' && runtime !== 'pi' && runtime !== 'opencode') {
     throw new Error(
-      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude", "codex", "pi"; refusing to misbind the lens reviewer`,
+      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude", "codex", "pi", "opencode"; refusing to misbind the lens reviewer`,
     );
   }
   const model = env[LENS_PROVIDER_MODEL_ENV]?.trim();
