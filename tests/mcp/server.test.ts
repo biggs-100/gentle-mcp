@@ -98,15 +98,16 @@ describe('MCP server over stdio', () => {
 
 describe('published JSON contracts', () => {
   test('contract drift check passes and the manifest lists exactly the tools/list names', async () => {
-    // Spawn the npm script (which builds dist/ first), never the bare
-    // generator: a stale dist/ would silently check outdated schemas.
-    // Resolve npm-cli.js the same way the npm pack test below does, so
-    // this works on Windows without a .cmd shim.
-    const npmCli = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    const res = spawnSync(process.execPath, [npmCli, 'run', 'contracts:check'], {
+    // Spawn the generator directly, never the npm script: `npm test`
+    // builds dist/ before running the suite, so dist is fresh here; and
+    // re-running the build mid-suite rewrites dist/ while parallel test
+    // files import from it (observed torn-dist failure: a child process
+    // read a half-rebuilt dist/server/review.js). Manual runs use
+    // `npm run contracts:check`, which builds first.
+    const res = spawnSync(process.execPath, [join(root, 'scripts/generate-contracts.mjs'), '--check'], {
       cwd: root,
       encoding: 'utf8',
-      timeout: 180_000,
+      timeout: 60_000,
     });
     assert.equal(res.status, 0, `contract drift check failed (status ${res.status}):\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
     const manifestPath = join(root, 'contracts/review-integration/v1/manifest.json');

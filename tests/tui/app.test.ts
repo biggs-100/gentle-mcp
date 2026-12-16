@@ -72,10 +72,10 @@ async function pickHost(
 }
 
 describe('TUI app shell', () => {
-  test('renders the header, the 5 menu items and the footer keys', async () => {
+  test('renders the header, the 7 menu items and the footer keys', async () => {
     const { lastFrame } = await renderApp();
     const frame = lastFrame();
-    for (const label of ['Setup', 'Status', 'Context', 'Uninstall', 'Exit']) {
+    for (const label of ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Uninstall', 'Exit']) {
       assert.ok(frame.includes(label), `menu must render ${label}; frame:\n${frame}`);
     }
     assert.ok(frame.includes('gentle-mcp'), 'header must name the tool');
@@ -394,13 +394,13 @@ describe('Context screen', () => {
       },
     });
     const menu = lastFrame().split('\n').map((line) => line.trim());
-    const order = ['Setup', 'Status', 'Context', 'Uninstall', 'Exit'].map((label) =>
+    const order = ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Uninstall', 'Exit'].map((label) =>
       menu.findIndex((line) => line.includes(label)),
     );
     assert.deepEqual(
       [...order].sort((a, b) => a - b),
       order,
-      `menu order must be Setup, Status, Context, Uninstall, Exit; frame:\n${lastFrame()}`,
+      `menu order must be Setup, Status, Context, Tasks, Reviews, Uninstall, Exit; frame:\n${lastFrame()}`,
     );
     await openContext(stdin, waitFor);
     const frame = await waitFor((current) => current.includes('a short context'));
@@ -518,6 +518,10 @@ describe('Uninstall flow', () => {
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
     stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Reviews') !== undefined);
+    stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Claude Code') && frame.includes('OpenCode'));
@@ -618,6 +622,402 @@ describe('Uninstall flow', () => {
   });
 });
 
+describe('Tasks screen', () => {
+  const FAKE_TASKS = [
+    {
+      id: 'task-1',
+      title: 'Ship the thing',
+      status: 'in_progress',
+      requirement: 'R1',
+      evidence: [
+        { kind: 'file', ref: 'src/a.ts', summary: 'changed a', sha256: 'a'.repeat(64), recordedAt: '2026-01-02T03:04:05.000Z' },
+        { kind: 'command', ref: 'npm test', summary: 'suite green', recordedAt: '2026-01-02T04:04:05.000Z' },
+      ],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T04:04:05.000Z',
+    },
+    { id: 'task-2', title: 'Second task', status: 'pending', evidence: [], updatedAt: '2026-01-03T00:00:00.000Z' },
+  ];
+
+  /** The panel content lines, with border and padding stripped (mirrors the Context helper). */
+  const panelLines = (frame: string) =>
+    frame
+      .split('\n')
+      .filter((line) => line.startsWith('│'))
+      .map((line) => line.replaceAll('│', '').trim());
+
+  /** Move the menu pointer to Tasks and open it. */
+  async function openTasks(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
+    stdin.write('\r');
+  }
+
+  test('the list renders title, status and evidence count per task; Enter opens the detail with its evidence', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runTasks: () => {
+        calls += 1;
+        return FAKE_TASKS;
+      },
+    });
+    await openTasks(stdin, waitFor);
+    const list = await waitFor((frame) => frame.includes('Ship the thing'));
+    assert.ok(list.includes('Tasks'), `the panel must be titled; frame:\n${list}`);
+    assert.ok(list.includes('in_progress'), `the list must show the status; frame:\n${list}`);
+    assert.ok(list.includes('2 evidence'), `the list must show the evidence count; frame:\n${list}`);
+    assert.ok(list.includes('Second task'), `every task must list; frame:\n${list}`);
+    assert.ok(list.includes('0 evidence'), `a task without evidence shows 0; frame:\n${list}`);
+    assert.equal(calls, 1, 'opening the screen loads it once');
+
+    stdin.write('\r');
+    const detail = await waitFor((frame) => frame.includes('Status: in_progress'));
+    assert.ok(detail.includes('Title: Ship the thing'), `detail must name the task; frame:\n${detail}`);
+    assert.ok(detail.includes('Requirement: R1'), `detail must show the requirement; frame:\n${detail}`);
+    assert.ok(detail.includes('src/a.ts'), `detail must list each evidence ref; frame:\n${detail}`);
+    assert.ok(detail.includes('changed a'), `detail must show the evidence summary; frame:\n${detail}`);
+    assert.ok(detail.includes('npm test'), `detail must list command evidence; frame:\n${detail}`);
+    assert.ok(detail.includes('suite green'), `detail must show the command summary; frame:\n${detail}`);
+  });
+
+  test('Esc goes detail -> list -> menu', async () => {
+    const { stdin, waitFor } = await renderApp({ runTasks: () => FAKE_TASKS });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('Ship the thing'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Status: in_progress'));
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, 'Ship the thing') !== undefined);
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
+  });
+
+  test('j moves the selection to the next task, and Enter there opens that task', async () => {
+    const { stdin, waitFor } = await renderApp({ runTasks: () => FAKE_TASKS });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('Ship the thing'));
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Second task') !== undefined);
+    stdin.write('\r');
+    const detail = await waitFor((frame) => frame.includes('Status: pending'));
+    assert.ok(detail.includes('Title: Second task'), `detail must follow the selection; frame:\n${detail}`);
+    assert.ok(detail.includes('(no evidence)'), `a task without evidence says so; frame:\n${detail}`);
+  });
+
+  test('long evidence scrolls with j/k and carries the range header', async () => {
+    const longTask = {
+      id: 'task-long',
+      title: 'Long task',
+      status: 'in_progress',
+      evidence: Array.from({ length: 25 }, (_, index) => ({
+        kind: 'note',
+        ref: `evidence-${String(index + 1).padStart(2, '0')}`,
+        recordedAt: '2026-01-02T03:04:05.000Z',
+      })),
+    };
+    const { stdin, waitFor } = await renderApp({ runTasks: () => [longTask] });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('Long task'));
+    stdin.write('\r');
+    let frame = await waitFor((current) => current.includes('lines 1-20 of'));
+    assert.ok(panelLines(frame).some((line) => line.includes('evidence-01')), `the first evidence must show; frame:\n${frame}`);
+    assert.ok(!panelLines(frame).some((line) => line.includes('evidence-25')), `the last evidence must be hidden at the top; frame:\n${frame}`);
+
+    stdin.write('j');
+    frame = await waitFor((current) => current.includes('lines 2-21 of'));
+    stdin.write('k');
+    frame = await waitFor((current) => current.includes('lines 1-20 of'));
+    assert.ok(panelLines(frame).some((line) => line.includes('evidence-01')), `k must bring the first evidence back; frame:\n${frame}`);
+  });
+
+  test('no tasks shows the explicit empty state', async () => {
+    const { stdin, waitFor } = await renderApp({ runTasks: () => [] });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('(no tasks)'));
+  });
+
+  test('a throwing runTasks shows the error with the retry hint, and r retries', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runTasks: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('state file unreadable');
+        return FAKE_TASKS;
+      },
+    });
+    await openTasks(stdin, waitFor);
+    const errorFrame = await waitFor((current) => current.includes('state file unreadable'));
+    assert.ok(errorFrame.includes('Could not read the project tasks'), `the error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the error must hint that r retries; frame:\n${errorFrame}`);
+    stdin.write('r');
+    await waitFor((current) => current.includes('Ship the thing'));
+    assert.equal(calls, 2, 'r must retry after an error');
+  });
+
+  test('a failing refresh from the task detail shows the error instead of Loading, and r recovers to the detail', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runTasks: () => {
+        calls += 1;
+        if (calls === 2) throw new Error('tasks unreadable on refresh');
+        return FAKE_TASKS;
+      },
+    });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('Ship the thing'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Status: in_progress'));
+
+    stdin.write('r');
+    const errorFrame = await waitFor((current) => current.includes('tasks unreadable on refresh'));
+    assert.ok(errorFrame.includes('Could not read the project tasks'), `the detail error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the detail error must hint that r retries; frame:\n${errorFrame}`);
+    assert.ok(!errorFrame.includes('Loading...'), `a failed detail refresh must not strand on Loading; frame:\n${errorFrame}`);
+
+    stdin.write('r');
+    const recovered = await waitFor((current) => current.includes('Status: in_progress'));
+    assert.ok(recovered.includes('Title: Ship the thing'), `r after a detail refresh error must recover to the detail; frame:\n${recovered}`);
+    assert.equal(calls, 3, 'r in the detail error state must retry the loader');
+  });
+
+  test('a task refresh that shrinks past the selected index shows no-longer-available instead of Loading', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runTasks: () => {
+        calls += 1;
+        return calls === 1 ? FAKE_TASKS : [FAKE_TASKS[0]];
+      },
+    });
+    await openTasks(stdin, waitFor);
+    await waitFor((frame) => frame.includes('Ship the thing'));
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Second task') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Title: Second task'));
+
+    stdin.write('r');
+    const goneFrame = await waitFor((current) => current.includes('no longer available'));
+    assert.ok(goneFrame.includes('This task is no longer available'), `a vanished selected task must say so; frame:\n${goneFrame}`);
+    assert.ok(!goneFrame.includes('Loading...'), `an out-of-range selection must not render Loading; frame:\n${goneFrame}`);
+    assert.ok(goneFrame.includes('esc back'), `the no-longer-available state must offer Esc back; frame:\n${goneFrame}`);
+
+    stdin.write('\u001B');
+    const list = await waitFor((current) => current.includes('Ship the thing'));
+    assert.ok(!list.includes('Second task'), `Esc from no-longer-available returns to the refreshed list; frame:\n${list}`);
+  });
+});
+
+describe('Reviews screen', () => {
+  const FAKE_REVIEWS = [
+    {
+      id: '11111111-2222-3333-4444-555555555555',
+      status: 'acknowledged',
+      verdict: 'approved',
+      riskTier: 'high',
+      revision: 7,
+      evidenceCount: 5,
+      findings: [
+        { severity: 'blocker', lens: 'risk', path: 'src/a.ts', line: 10, message: 'must fix this', refutedBy: 'reviewer-b' },
+        { severity: 'warning', lens: 'readability', message: 'tidy this up' },
+      ],
+    },
+    {
+      id: '22222222-3333-4444-5555-666666666666',
+      status: 'capturing',
+      revision: 1,
+      evidenceCount: 1,
+      findings: [{ severity: 'suggestion', lens: 'resilience', message: 'consider a retry' }],
+    },
+  ];
+
+  /** Move the menu pointer to Reviews and open it. */
+  async function openReviews(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Reviews') !== undefined);
+    stdin.write('\r');
+  }
+
+  test('the list renders short id, status, verdict and findings/blocker counts', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runReviews: () => {
+        calls += 1;
+        return FAKE_REVIEWS;
+      },
+    });
+    await openReviews(stdin, waitFor);
+    const list = await waitFor((frame) => frame.includes('11111111'));
+    assert.ok(list.includes('Reviews'), `the panel must be titled; frame:\n${list}`);
+    assert.ok(list.includes('acknowledged'), `the list must show the status; frame:\n${list}`);
+    assert.ok(list.includes('approved'), `the list must show the sealed verdict; frame:\n${list}`);
+    assert.ok(list.includes('2 findings'), `the list must show the findings count; frame:\n${list}`);
+    assert.ok(list.includes('0 blockers'), `a refuted blocker no longer counts: the blocker count excludes refuted findings; frame:\n${list}`);
+    assert.ok(list.includes('22222222'), `every review must list by short id; frame:\n${list}`);
+    assert.ok(list.includes('capturing'), `an unsealed review shows its status; frame:\n${list}`);
+    assert.equal(calls, 1, 'opening the screen loads it once');
+  });
+
+  test('the detail shows verdict, risk tier, findings with severities and refuted markers, evidence and revision; Esc goes detail -> list -> menu', async () => {
+    const { stdin, waitFor } = await renderApp({ runReviews: () => FAKE_REVIEWS });
+    await openReviews(stdin, waitFor);
+    await waitFor((frame) => frame.includes('11111111'));
+    stdin.write('\r');
+    const detail = await waitFor((frame) => frame.includes('Verdict: approved'));
+    assert.ok(detail.includes('Status: acknowledged'), `detail must show the status; frame:\n${detail}`);
+    assert.ok(detail.includes('Risk tier: high'), `detail must show the risk tier when present; frame:\n${detail}`);
+    assert.ok(detail.includes('blocker'), `detail must name the finding severity; frame:\n${detail}`);
+    assert.ok(detail.includes('must fix this'), `detail must show the finding message; frame:\n${detail}`);
+    assert.ok(detail.includes('refuted'), `a refuted finding must carry the refuted marker; frame:\n${detail}`);
+    assert.ok(detail.includes('warning'), `detail must name every severity; frame:\n${detail}`);
+    assert.ok(detail.includes('tidy this up'), `detail must show the second finding; frame:\n${detail}`);
+    assert.ok(detail.includes('Evidence: 5'), `detail must show the evidence count; frame:\n${detail}`);
+    assert.ok(detail.includes('Revision: 7'), `detail must show the revision; frame:\n${detail}`);
+
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, '11111111') !== undefined);
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, 'Reviews') !== undefined);
+  });
+
+  test('an unsealed review detail names its status without a verdict line', async () => {
+    const { stdin, waitFor } = await renderApp({ runReviews: () => FAKE_REVIEWS });
+    await openReviews(stdin, waitFor);
+    await waitFor((frame) => frame.includes('22222222'));
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, '22222222') !== undefined);
+    stdin.write('\r');
+    const detail = await waitFor((frame) => frame.includes('Status: capturing'));
+    assert.ok(detail.includes('suggestion'), `detail must show the finding severity; frame:\n${detail}`);
+    assert.ok(detail.includes('consider a retry'), `detail must show the finding message; frame:\n${detail}`);
+    assert.ok(!detail.includes('Verdict:'), `an unsealed review carries no verdict line; frame:\n${detail}`);
+  });
+
+  test('no reviews shows the explicit empty state', async () => {
+    const { stdin, waitFor } = await renderApp({ runReviews: () => [] });
+    await openReviews(stdin, waitFor);
+    await waitFor((frame) => frame.includes('(no reviews)'));
+  });
+
+  test('a throwing runReviews shows the error with the retry hint, and r retries', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runReviews: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('reviews unreadable');
+        return FAKE_REVIEWS;
+      },
+    });
+    await openReviews(stdin, waitFor);
+    const errorFrame = await waitFor((current) => current.includes('reviews unreadable'));
+    assert.ok(errorFrame.includes('Could not read the project reviews'), `the error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the error must hint that r retries; frame:\n${errorFrame}`);
+    stdin.write('r');
+    await waitFor((current) => current.includes('11111111'));
+    assert.equal(calls, 2, 'r must retry after an error');
+  });
+
+  test('a failing refresh from the review detail shows the error instead of Loading, and r recovers to the detail', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runReviews: () => {
+        calls += 1;
+        if (calls === 2) throw new Error('reviews unreadable on refresh');
+        return FAKE_REVIEWS;
+      },
+    });
+    await openReviews(stdin, waitFor);
+    await waitFor((frame) => frame.includes('11111111'));
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Verdict: approved'));
+
+    stdin.write('r');
+    const errorFrame = await waitFor((current) => current.includes('reviews unreadable on refresh'));
+    assert.ok(errorFrame.includes('Could not read the project reviews'), `the detail error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the detail error must hint that r retries; frame:\n${errorFrame}`);
+    assert.ok(!errorFrame.includes('Loading...'), `a failed detail refresh must not strand on Loading; frame:\n${errorFrame}`);
+
+    stdin.write('r');
+    const recovered = await waitFor((current) => current.includes('Verdict: approved'));
+    assert.ok(recovered.includes('must fix this'), `r after a detail refresh error must recover to the detail; frame:\n${recovered}`);
+    assert.equal(calls, 3, 'r in the detail error state must retry the loader');
+  });
+
+  test('a review refresh that shrinks past the selected index shows no-longer-available instead of Loading', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runReviews: () => {
+        calls += 1;
+        return calls === 1 ? FAKE_REVIEWS : [FAKE_REVIEWS[0]];
+      },
+    });
+    await openReviews(stdin, waitFor);
+    await waitFor((frame) => frame.includes('22222222'));
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, '22222222') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Status: capturing'));
+
+    stdin.write('r');
+    const goneFrame = await waitFor((current) => current.includes('no longer available'));
+    assert.ok(goneFrame.includes('This review is no longer available'), `a vanished selected review must say so; frame:\n${goneFrame}`);
+    assert.ok(!goneFrame.includes('Loading...'), `an out-of-range selection must not render Loading; frame:\n${goneFrame}`);
+    assert.ok(goneFrame.includes('esc back'), `the no-longer-available state must offer Esc back; frame:\n${goneFrame}`);
+
+    stdin.write('\u001B');
+    const list = await waitFor((current) => current.includes('11111111'));
+    assert.ok(!list.includes('22222222'), `Esc from no-longer-available returns to the refreshed list; frame:\n${list}`);
+  });
+
+  test('a corrected approved review does not count an addressed blocker as standing, and marks it addressed by its corrector', async () => {
+    const correctedReviews = [
+      {
+        id: '33333333-4444-5555-6666-777777777777',
+        status: 'acknowledged',
+        verdict: 'approved',
+        findings: [
+          {
+            severity: 'blocker',
+            lens: 'reliability',
+            path: 'src/b.ts',
+            line: 4,
+            message: 'fixed by the correction',
+            addressedBy: 'corrector-1',
+            addressedAt: '2026-01-03T00:00:00.000Z',
+          },
+        ],
+      },
+      {
+        id: '44444444-5555-6666-7777-888888888888',
+        status: 'capturing',
+        findings: [
+          { severity: 'blocker', lens: 'risk', message: 'still stands' },
+          { severity: 'blocker', lens: 'readability', message: 'refuted one', refutedBy: 'reviewer-b' },
+        ],
+      },
+    ];
+    const { stdin, waitFor } = await renderApp({ runReviews: () => correctedReviews });
+    await openReviews(stdin, waitFor);
+    const list = await waitFor((frame) => frame.includes('33333333'));
+    assert.ok(list.includes('0 blockers'), `an addressed blocker must not count as standing against an approved verdict; frame:\n${list}`);
+    assert.ok(list.includes('1 blockers'), `an unrefuted, unaddressed blocker still counts while a refuted one does not; frame:\n${list}`);
+
+    stdin.write('\r');
+    const detail = await waitFor((frame) => frame.includes('fixed by the correction'));
+    assert.ok(detail.includes('Findings (1, 0 blockers)'), `the detail header must count only standing blockers; frame:\n${detail}`);
+    assert.ok(detail.includes('(addressed by corrector-1)'), `an addressed blocker must carry the addressed marker; frame:\n${detail}`);
+  });
+});
+
 describe('runTui', () => {
   test('renders the shell on an interactive terminal, forwards its deps and resolves 0 once it exits', async () => {
     let captured: any;
@@ -634,6 +1034,8 @@ describe('runTui', () => {
     const fakeRunSetup = async () => ({});
     const fakeRunStatus = () => ({ initialized: false, projectPath: '/work/project' });
     const fakeRunContext = () => ({ text: 'fake context' });
+    const fakeRunTasks = () => [];
+    const fakeRunReviews = () => [];
     const fakeRunUninstall = async () => ({});
     const code = await runTui({
       stdin: { isTTY: true } as any,
@@ -644,6 +1046,8 @@ describe('runTui', () => {
       runSetup: fakeRunSetup,
       runStatus: fakeRunStatus,
       runContext: fakeRunContext,
+      runTasks: fakeRunTasks,
+      runReviews: fakeRunReviews,
       runUninstall: fakeRunUninstall,
     });
     assert.equal(code, 0);
@@ -655,6 +1059,8 @@ describe('runTui', () => {
     assert.equal(captured.props.runSetup, fakeRunSetup, 'the injected runSetup must reach the app');
     assert.equal(captured.props.runStatus, fakeRunStatus, 'the injected runStatus must reach the app');
     assert.equal(captured.props.runContext, fakeRunContext, 'the injected runContext must reach the app');
+    assert.equal(captured.props.runTasks, fakeRunTasks, 'the injected runTasks must reach the app');
+    assert.equal(captured.props.runReviews, fakeRunReviews, 'the injected runReviews must reach the app');
     assert.equal(captured.props.runUninstall, fakeRunUninstall, 'the injected runUninstall must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');

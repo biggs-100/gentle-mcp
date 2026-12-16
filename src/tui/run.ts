@@ -5,7 +5,9 @@ import { createElement } from 'react';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
 import { buildContextText } from '../server/context.js';
+import { createReviewService } from '../server/review.js';
 import { summarizeStatus } from '../server/status.js';
+import { createTaskService } from '../server/tasks.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
@@ -56,6 +58,10 @@ export interface RunTuiDeps {
   runStatus?: () => unknown;
   /** Loads the context text; defaults to the `context` command's own text. */
   runContext?: () => unknown;
+  /** Loads the tasks view data; defaults to the task service's list+get payloads on this project. */
+  runTasks?: () => unknown;
+  /** Loads the reviews view data; defaults to the review service's list+get payloads on this project. */
+  runReviews?: () => unknown;
   /** Runs one uninstall request; defaults to `uninstallHost` with the CLI's options. */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
@@ -79,6 +85,59 @@ export async function runTui({
   // The same helper the CLI branch calls, so the screen shows exactly the
   // text `gentle-mcp context` prints (no flags: the TUI has no --max-tasks).
   runContext = () => buildContextText({ projectRoot: projectPath }),
+  // Read-only work visibility (ADR 0045): map the EXISTING task/review
+  // services' list+get results to plain view data at this seam. List gives
+  // the rows (and revision/evidence counts); get gives the detail the list
+  // summary does not carry (evidence entries, findings). No new service
+  // method, no mutation: a get that throws fails the whole load and the
+  // screen shows its error panel.
+  runTasks = () => {
+    const service = createTaskService(new JsonStateStore());
+    return service.list(projectPath).map((summary) => {
+      const task = service.get(projectPath, summary.id);
+      return {
+        id: task.id,
+        title: task.title,
+        ...(task.requirement !== undefined ? { requirement: task.requirement } : {}),
+        status: task.status,
+        evidence: task.evidence.map((entry) => ({
+          kind: entry.kind,
+          ref: entry.ref,
+          ...(entry.summary !== undefined ? { summary: entry.summary } : {}),
+          sha256: entry.sha256,
+          recordedAt: entry.recordedAt,
+        })),
+        evidenceCount: task.evidence.length,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+        ...(task.lastReason !== undefined ? { lastReason: task.lastReason } : {}),
+      };
+    });
+  },
+  runReviews = () => {
+    const service = createReviewService(new JsonStateStore());
+    return service.list(projectPath).map((summary) => {
+      const review = service.get(projectPath, summary.id);
+      return {
+        id: review.id,
+        status: review.status,
+        ...(review.verdict !== undefined ? { verdict: review.verdict } : {}),
+        ...(review.risk !== undefined ? { riskTier: review.risk.tier } : {}),
+        revision: summary.revision,
+        evidenceCount: review.evidence.length,
+        findingsCount: review.findings.length,
+        findings: review.findings.map((finding) => ({
+          severity: finding.severity,
+          lens: finding.lens,
+          ...(finding.path !== undefined ? { path: finding.path } : {}),
+          ...(finding.line !== undefined ? { line: finding.line } : {}),
+          message: finding.message,
+          ...(finding.refutedBy !== undefined ? { refuted: true, refutedBy: finding.refutedBy } : {}),
+          ...(finding.addressedBy !== undefined ? { addressedBy: finding.addressedBy } : {}),
+        })),
+      };
+    });
+  },
   // Uninstall takes the same options the CLI builds for its branch: the
   // project and entrypoint, with config and plugins dir left to their defaults.
   runUninstall = async (host) => uninstallHost(host, { projectPath, entrypoint, dryRun: false }),
@@ -99,6 +158,8 @@ export async function runTui({
       runSetup,
       runStatus,
       runContext,
+      runTasks,
+      runReviews,
       runUninstall,
     }),
     { stdin, stdout },

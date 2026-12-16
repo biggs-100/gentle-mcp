@@ -11,6 +11,8 @@ const MENU_ITEMS: MenuItem[] = [
   { label: 'Setup', description: 'Register gentle-mcp in a host config' },
   { label: 'Status', description: 'Show project state and host records' },
   { label: 'Context', description: 'Show the project context as text' },
+  { label: 'Tasks', description: 'Show workflow tasks and their evidence' },
+  { label: 'Reviews', description: 'Show reviews, verdicts and findings' },
   { label: 'Uninstall', description: 'Remove the registration from a host' },
   { label: 'Exit', description: 'Leave the interactive shell' },
 ];
@@ -130,6 +132,10 @@ type Screen =
   | 'done'
   | 'status'
   | 'context'
+  | 'tasks'
+  | 'task-detail'
+  | 'reviews'
+  | 'review-detail'
   | 'uninstall-host'
   | 'uninstall-confirm'
   | 'uninstall-running'
@@ -160,6 +166,202 @@ const toContextText = (result: unknown): string => {
   return typeof text === 'string' ? text : '';
 };
 
+/**
+ * One evidence entry of a task, as the tasks screen reads it structurally:
+ * the TUI never imports the server module, so every field is coerced at the
+ * seam and missing pieces render as absent rather than as garbage.
+ */
+export interface TaskEvidenceView {
+  kind: string;
+  ref: string;
+  summary?: string;
+  sha256?: string;
+  recordedAt?: string;
+}
+
+/** One task as the injected tasks loader returns it: list row and detail in one payload. */
+export interface TaskView {
+  id: string;
+  title: string;
+  status: string;
+  requirement?: string;
+  evidence: TaskEvidenceView[];
+  evidenceCount: number;
+  createdAt?: string;
+  updatedAt?: string;
+  lastReason?: string;
+}
+
+const asObject = (value: unknown): Record<string, unknown> | null =>
+  typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+
+const asString = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+const asOptString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length > 0 ? value : undefined;
+
+const asCount = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+
+const toTasks = (result: unknown): TaskView[] => {
+  if (!Array.isArray(result)) return [];
+  const tasks: TaskView[] = [];
+  for (const entry of result) {
+    const item = asObject(entry);
+    if (item === null) continue;
+    const evidence: TaskEvidenceView[] = [];
+    if (Array.isArray(item.evidence)) {
+      for (const evidenceEntry of item.evidence) {
+        const evidenceItem = asObject(evidenceEntry);
+        if (evidenceItem === null) continue;
+        evidence.push({
+          kind: asString(evidenceItem.kind),
+          ref: asString(evidenceItem.ref),
+          ...(asOptString(evidenceItem.summary) !== undefined ? { summary: asOptString(evidenceItem.summary) } : {}),
+          ...(asOptString(evidenceItem.sha256) !== undefined ? { sha256: asOptString(evidenceItem.sha256) } : {}),
+          ...(asOptString(evidenceItem.recordedAt) !== undefined ? { recordedAt: asOptString(evidenceItem.recordedAt) } : {}),
+        });
+      }
+    }
+    tasks.push({
+      id: asString(item.id),
+      title: asString(item.title),
+      status: asString(item.status),
+      ...(asOptString(item.requirement) !== undefined ? { requirement: asOptString(item.requirement) } : {}),
+      evidence,
+      evidenceCount: asCount(item.evidenceCount) ?? evidence.length,
+      ...(asOptString(item.createdAt) !== undefined ? { createdAt: asOptString(item.createdAt) } : {}),
+      ...(asOptString(item.updatedAt) !== undefined ? { updatedAt: asOptString(item.updatedAt) } : {}),
+      ...(asOptString(item.lastReason) !== undefined ? { lastReason: asOptString(item.lastReason) } : {}),
+    });
+  }
+  return tasks;
+};
+
+/** The logical lines of a task detail screen, windowed by the same scroll logic as Context. */
+const taskDetailLines = (task: TaskView): string[] => {
+  const lines = [
+    `Title: ${task.title || task.id || '(untitled)'}`,
+    `Status: ${task.status || '(unknown)'}`,
+    ...(task.requirement !== undefined ? [`Requirement: ${task.requirement}`] : []),
+    ...(task.updatedAt !== undefined ? [`Updated: ${task.updatedAt}`] : []),
+    ...(task.lastReason !== undefined ? [`Last reason: ${task.lastReason}`] : []),
+    `Evidence (${task.evidence.length}):`,
+  ];
+  if (task.evidence.length === 0) {
+    lines.push('(no evidence)');
+  } else {
+    for (const entry of task.evidence) {
+      const summary = entry.summary !== undefined ? ` — ${entry.summary}` : '';
+      const recordedAt = entry.recordedAt !== undefined ? ` (${entry.recordedAt})` : '';
+      lines.push(`- [${entry.kind || '?'}] ${entry.ref}${summary}${recordedAt}`);
+    }
+  }
+  return lines;
+};
+
+/** One review finding as the reviews screen reads it, structurally (see TaskEvidenceView). */
+export interface ReviewFindingView {
+  severity: string;
+  lens?: string;
+  path?: string;
+  line?: number;
+  message: string;
+  refuted: boolean;
+  refutedBy?: string;
+  addressedBy?: string;
+}
+
+/** One review as the injected reviews loader returns it: list row and detail in one payload. */
+export interface ReviewView {
+  id: string;
+  status: string;
+  verdict?: string;
+  riskTier?: string;
+  revision?: number;
+  evidenceCount?: number;
+  findings: ReviewFindingView[];
+  findingsCount: number;
+  /** Blockers that still stand: a refuted or addressed blocker no longer counts against the review. */
+  blockerCount: number;
+}
+
+const toReviews = (result: unknown): ReviewView[] => {
+  if (!Array.isArray(result)) return [];
+  const reviews: ReviewView[] = [];
+  for (const entry of result) {
+    const item = asObject(entry);
+    if (item === null) continue;
+    const findings: ReviewFindingView[] = [];
+    if (Array.isArray(item.findings)) {
+      for (const findingEntry of item.findings) {
+        const finding = asObject(findingEntry);
+        if (finding === null) continue;
+        const refutedBy = asOptString(finding.refutedBy);
+        const addressedBy = asOptString(finding.addressedBy);
+        findings.push({
+          severity: asString(finding.severity),
+          ...(asOptString(finding.lens) !== undefined ? { lens: asOptString(finding.lens) } : {}),
+          ...(asOptString(finding.path) !== undefined ? { path: asOptString(finding.path) } : {}),
+          ...(asCount(finding.line) !== undefined ? { line: asCount(finding.line) } : {}),
+          message: asString(finding.message),
+          refuted: finding.refuted === true || refutedBy !== undefined,
+          ...(refutedBy !== undefined ? { refutedBy } : {}),
+          ...(addressedBy !== undefined ? { addressedBy } : {}),
+        });
+      }
+    }
+    reviews.push({
+      id: asString(item.id),
+      status: asString(item.status),
+      ...(asOptString(item.verdict) !== undefined ? { verdict: asOptString(item.verdict) } : {}),
+      ...(asOptString(item.riskTier) !== undefined ? { riskTier: asOptString(item.riskTier) } : {}),
+      ...(asCount(item.revision) !== undefined ? { revision: asCount(item.revision) } : {}),
+      ...(asCount(item.evidenceCount) !== undefined ? { evidenceCount: asCount(item.evidenceCount) } : {}),
+      findings,
+      findingsCount: asCount(item.findingsCount) ?? findings.length,
+      // Standing blockers only: a refuted or addressed (corrected) blocker no
+      // longer counts. Derived from the findings whenever the payload carries
+      // them; a payload without findings keeps a provided count as-is.
+      blockerCount: Array.isArray(item.findings)
+        ? findings.filter(
+            (finding) => finding.severity === 'blocker' && !finding.refuted && finding.refutedBy === undefined && finding.addressedBy === undefined,
+          ).length
+        : (asCount(item.blockerCount) ?? 0),
+    });
+  }
+  return reviews;
+};
+
+/** The logical lines of a review detail screen, windowed like the context screen. */
+const reviewDetailLines = (review: ReviewView): string[] => {
+  const lines = [
+    `Id: ${review.id || '(unknown)'}`,
+    `Status: ${review.status || '(unknown)'}`,
+    ...(review.verdict !== undefined ? [`Verdict: ${review.verdict}`] : []),
+    ...(review.riskTier !== undefined ? [`Risk tier: ${review.riskTier}`] : []),
+    ...(review.revision !== undefined ? [`Revision: ${review.revision}`] : []),
+    ...(review.evidenceCount !== undefined ? [`Evidence: ${review.evidenceCount}`] : []),
+    `Findings (${review.findingsCount}, ${review.blockerCount} blockers):`,
+  ];
+  if (review.findings.length === 0) {
+    lines.push('(no findings)');
+  } else {
+    for (const finding of review.findings) {
+      const where = finding.path !== undefined ? ` ${finding.path}${finding.line !== undefined ? `:${finding.line}` : ''}` : '';
+      const lens = finding.lens !== undefined ? ` ${finding.lens}` : '';
+      const refuted = finding.refuted
+        ? ` (refuted${finding.refutedBy !== undefined ? ` by ${finding.refutedBy}` : ''})`
+        : '';
+      const addressed = finding.addressedBy !== undefined ? ` (addressed by ${finding.addressedBy})` : '';
+      lines.push(`- [${finding.severity || '?'}]${lens}${where}: ${finding.message}${refuted}${addressed}`);
+    }
+  }
+  return lines;
+};
+
+const shortId = (id: string): string => (id.length > 8 ? id.slice(0, 8) : id);
+
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** The servers one host record says gentle-mcp registered there. */
@@ -185,6 +387,10 @@ export interface TuiAppProps {
   runStatus?: () => unknown;
   /** Loads the project context text. Injected by `runTui` (and by tests). */
   runContext?: () => unknown;
+  /** Loads the project tasks (list rows plus their evidence). Injected by `runTui` (and by tests). */
+  runTasks?: () => unknown;
+  /** Loads the project reviews (list rows plus their findings). Injected by `runTui` (and by tests). */
+  runReviews?: () => unknown;
   /** Runs one uninstall request. Injected by `runTui` (and by tests). */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
 }
@@ -260,11 +466,12 @@ function ResultPanel({
 
 /**
  * The shell: a main menu plus the setup flow (host, components, review,
- * running, done), the read-only status screen and the uninstall flow
- * (host, confirm, running, done). One question per screen; Esc always goes
+ * running, done), the read-only status, context, tasks and reviews screens
+ * and the uninstall flow (host, confirm, running, done). One question per
+ * screen; Esc always goes
  * back one screen; a request runs only after an explicit confirm.
  */
-export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runUninstall }: TuiAppProps) {
+export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runTasks, runReviews, runUninstall }: TuiAppProps) {
   const { exit } = useApp();
   const [selected, setSelected] = useState(0);
   const [screen, setScreen] = useState<Screen>('menu');
@@ -278,6 +485,14 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
   const [contextText, setContextText] = useState<string | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);
   const [contextOffset, setContextOffset] = useState(0);
+  const [tasks, setTasks] = useState<TaskView[] | null>(null);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [taskIndex, setTaskIndex] = useState(0);
+  const [taskOffset, setTaskOffset] = useState(0);
+  const [reviews, setReviews] = useState<ReviewView[] | null>(null);
+  const [reviewsError, setReviewsError] = useState<string | null>(null);
+  const [reviewListIndex, setReviewListIndex] = useState(0);
+  const [reviewOffset, setReviewOffset] = useState(0);
   const [uninstallHostIndex, setUninstallHostIndex] = useState(0);
   const [uninstallOutcome, setUninstallOutcome] = useState<UninstallOutcome | null>(null);
 
@@ -347,6 +562,52 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     }
   };
 
+  // Tasks and reviews load through Promise.resolve().then(...) like setup: a
+  // synchronous throw from the loader becomes the rejection the error panel
+  // renders, and an async loader resolves the same way. One payload per
+  // entity carries both the list rows and the detail content.
+  const refreshTasks = () => {
+    if (runTasks === undefined) {
+      setTasks(null);
+      setTasksError('tasks are not available in this build');
+      return;
+    }
+    setTasks(null);
+    setTasksError(null);
+    Promise.resolve()
+      .then(() => runTasks())
+      .then(
+        (result) => {
+          setTasks(toTasks(result));
+        },
+        (error: unknown) => {
+          setTasks(null);
+          setTasksError(errorMessage(error));
+        },
+      );
+  };
+
+  const refreshReviews = () => {
+    if (runReviews === undefined) {
+      setReviews(null);
+      setReviewsError('reviews are not available in this build');
+      return;
+    }
+    setReviews(null);
+    setReviewsError(null);
+    Promise.resolve()
+      .then(() => runReviews())
+      .then(
+        (result) => {
+          setReviews(toReviews(result));
+        },
+        (error: unknown) => {
+          setReviews(null);
+          setReviewsError(errorMessage(error));
+        },
+      );
+  };
+
   const startUninstall = (host: SetupHostChoice) => {
     setUninstallOutcome(null);
     setScreen('uninstall-running');
@@ -407,6 +668,55 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       else if (up) setContextOffset((current) => Math.max(0, current - 1));
       else if (input === 'r') refreshContext();
       else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'tasks') {
+      const count = tasks?.length ?? 0;
+      if ((up || down) && count > 0) setTaskIndex((current) => (current + (up ? -1 : 1) + count) % count);
+      else if (key.return && count > 0) {
+        setTaskOffset(0);
+        setScreen('task-detail');
+      } else if (input === 'r') refreshTasks();
+      else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'task-detail') {
+      // Same clamped window as the context screen, over the detail lines.
+      const task = tasks?.[taskIndex];
+      const lineCount = task === undefined ? 0 : taskDetailLines(task).length;
+      const maxOffset = Math.max(0, lineCount - CONTEXT_WINDOW);
+      if (down) setTaskOffset((current) => Math.min(maxOffset, current + 1));
+      else if (up) setTaskOffset((current) => Math.max(0, current - 1));
+      else if (input === 'r') {
+        setTaskOffset(0);
+        refreshTasks();
+      } else if (back) setScreen('tasks');
+      return;
+    }
+
+    if (screen === 'reviews') {
+      const count = reviews?.length ?? 0;
+      if ((up || down) && count > 0) setReviewListIndex((current) => (current + (up ? -1 : 1) + count) % count);
+      else if (key.return && count > 0) {
+        setReviewOffset(0);
+        setScreen('review-detail');
+      } else if (input === 'r') refreshReviews();
+      else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'review-detail') {
+      const review = reviews?.[reviewListIndex];
+      const lineCount = review === undefined ? 0 : reviewDetailLines(review).length;
+      const maxOffset = Math.max(0, lineCount - CONTEXT_WINDOW);
+      if (down) setReviewOffset((current) => Math.min(maxOffset, current + 1));
+      else if (up) setReviewOffset((current) => Math.max(0, current - 1));
+      else if (input === 'r') {
+        setReviewOffset(0);
+        refreshReviews();
+      } else if (back) setScreen('reviews');
       return;
     }
 
@@ -474,7 +784,13 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       } else if (MENU_ITEMS[selected].label === 'Context') {
         refreshContext();
         setScreen('context');
-      } else setScreen('uninstall-host');
+      } else if (MENU_ITEMS[selected].label === 'Tasks') {
+        refreshTasks();
+        setScreen('tasks');
+      } else if (MENU_ITEMS[selected].label === 'Reviews') {
+        refreshReviews();
+        setScreen('reviews');
+      } else if (MENU_ITEMS[selected].label === 'Uninstall') setScreen('uninstall-host');
     } else if (back || input === 'q') leave();
   });
 
@@ -554,6 +870,165 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
           <Text key={offset + index}>{line}</Text>
         ))}
         <Keys>{keys}</Keys>
+      </Panel>
+    );
+  };
+
+  // The context screen's window, shared: slice on logical lines, clamp the
+  // offset, carry the range header only when the content overflows.
+  const renderWindowed = (title: string, lines: string[], offset: number, keys: string) => {
+    const clamped = Math.min(offset, Math.max(0, lines.length - CONTEXT_WINDOW));
+    const visible = lines.slice(clamped, clamped + CONTEXT_WINDOW);
+    const overflows = lines.length > CONTEXT_WINDOW;
+    const range = `lines ${clamped + 1}-${clamped + visible.length} of ${lines.length}`;
+    return (
+      <Panel title={title}>
+        {overflows ? <Text dimColor>{range}</Text> : null}
+        {visible.map((line, index) => (
+          <Text key={clamped + index}>{line}</Text>
+        ))}
+        <Keys>{`${overflows ? 'j/k or ↑/↓ scroll · ' : ''}${keys}`}</Keys>
+      </Panel>
+    );
+  };
+
+  const renderTasks = () => {
+    if (screen === 'task-detail') {
+      // Error precedence mirrors the list screen: a failed refresh must show
+      // its error panel (with the r retry hint), never a stranded Loading.
+      if (tasksError !== null) {
+        return (
+          <Panel title="Task">
+            <Text color="red">Could not read the project tasks</Text>
+            <Text>{tasksError}</Text>
+            <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+            <Keys>r retry · esc back</Keys>
+          </Panel>
+        );
+      }
+      const task = tasks?.[taskIndex];
+      if (task === undefined) {
+        // Still loading only while no payload has landed; a loaded list that
+        // no longer reaches the selected index is a gone entry, not Loading.
+        return tasks === null ? (
+          <Panel title="Task">
+            <Text dimColor>Loading...</Text>
+            <Keys>esc back</Keys>
+          </Panel>
+        ) : (
+          <Panel title="Task">
+            <Text dimColor>This task is no longer available</Text>
+            <Keys>r refresh · esc back</Keys>
+          </Panel>
+        );
+      }
+      return renderWindowed(`Task · ${shortId(task.id) || task.title}`, taskDetailLines(task), taskOffset, 'r refresh · esc back');
+    }
+    if (tasksError !== null) {
+      return (
+        <Panel title="Tasks">
+          <Text color="red">Could not read the project tasks</Text>
+          <Text>{tasksError}</Text>
+          <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+          <Keys>r retry · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (tasks === null) {
+      return (
+        <Panel title="Tasks">
+          <Text dimColor>Loading...</Text>
+          <Keys>esc back</Keys>
+        </Panel>
+      );
+    }
+    if (tasks.length === 0) {
+      return (
+        <Panel title="Tasks">
+          <Text dimColor>(no tasks)</Text>
+          <Keys>r refresh · esc back</Keys>
+        </Panel>
+      );
+    }
+    return (
+      <Panel title="Tasks">
+        {tasks.map((task, index) => (
+          <Row key={task.id || index} active={index === taskIndex}>
+            {task.title || task.id} · {task.status} · {task.evidenceCount} evidence
+          </Row>
+        ))}
+        <Keys>↑/↓ or k/j move · enter details · r refresh · esc back</Keys>
+      </Panel>
+    );
+  };
+
+  const renderReviews = () => {
+    if (screen === 'review-detail') {
+      // Error precedence mirrors the list screen: a failed refresh must show
+      // its error panel (with the r retry hint), never a stranded Loading.
+      if (reviewsError !== null) {
+        return (
+          <Panel title="Review">
+            <Text color="red">Could not read the project reviews</Text>
+            <Text>{reviewsError}</Text>
+            <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+            <Keys>r retry · esc back</Keys>
+          </Panel>
+        );
+      }
+      const review = reviews?.[reviewListIndex];
+      if (review === undefined) {
+        // Still loading only while no payload has landed; a loaded list that
+        // no longer reaches the selected index is a gone entry, not Loading.
+        return reviews === null ? (
+          <Panel title="Review">
+            <Text dimColor>Loading...</Text>
+            <Keys>esc back</Keys>
+          </Panel>
+        ) : (
+          <Panel title="Review">
+            <Text dimColor>This review is no longer available</Text>
+            <Keys>r refresh · esc back</Keys>
+          </Panel>
+        );
+      }
+      return renderWindowed(`Review · ${shortId(review.id)}`, reviewDetailLines(review), reviewOffset, 'r refresh · esc back');
+    }
+    if (reviewsError !== null) {
+      return (
+        <Panel title="Reviews">
+          <Text color="red">Could not read the project reviews</Text>
+          <Text>{reviewsError}</Text>
+          <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+          <Keys>r retry · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (reviews === null) {
+      return (
+        <Panel title="Reviews">
+          <Text dimColor>Loading...</Text>
+          <Keys>esc back</Keys>
+        </Panel>
+      );
+    }
+    if (reviews.length === 0) {
+      return (
+        <Panel title="Reviews">
+          <Text dimColor>(no reviews)</Text>
+          <Keys>r refresh · esc back</Keys>
+        </Panel>
+      );
+    }
+    return (
+      <Panel title="Reviews">
+        {reviews.map((review, index) => (
+          <Row key={review.id || index} active={index === reviewListIndex}>
+            {shortId(review.id)} · {review.status}
+            {review.verdict !== undefined ? ` · ${review.verdict}` : ''} · {review.findingsCount} findings · {review.blockerCount} blockers
+          </Row>
+        ))}
+        <Keys>↑/↓ or k/j move · enter details · r refresh · esc back</Keys>
       </Panel>
     );
   };
@@ -707,6 +1182,8 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
   const renderScreen = () => {
     if (screen === 'status') return renderStatus();
     if (screen === 'context') return renderContext();
+    if (screen === 'tasks' || screen === 'task-detail') return renderTasks();
+    if (screen === 'reviews' || screen === 'review-detail') return renderReviews();
     if (screen === 'uninstall-host' || screen === 'uninstall-confirm' || screen === 'uninstall-running' || screen === 'uninstall-done') {
       return renderUninstall();
     }
