@@ -9,7 +9,7 @@ R1 · "Spawn opencode through its run subcommand in the provider executor"
 ## Done when
 
 ## Steps
-- [ ] T1 · Spawn opencode through its run subcommand in the provider executor   R1 · S1
+- [x] T1 · Spawn opencode through its run subcommand in the provider executor   R1 · S1 · tree:e394aa97ef40ebdc56b88fc8a25e8b759010da62
 
 ## History
 L1 · "Spawn opencode through its run subcommand in the provider executor"
