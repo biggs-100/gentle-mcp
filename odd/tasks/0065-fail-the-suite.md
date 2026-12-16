@@ -9,7 +9,7 @@ R1 · "Fail the suite on new dead code against a frozen ratchet baseline"
 ## Done when
 
 ## Steps
-- [ ] T1 · Fail the suite on new dead code against a frozen ratchet baseline   R1 · S1
+- [x] T1 · Fail the suite on new dead code against a frozen ratchet baseline   R1 · S1 · tree:b91179ac2a2f57c2a674d149825fffe69f8731f0
 
 ## History
 L1 · "Fail the suite on new dead code against a frozen ratchet baseline"
