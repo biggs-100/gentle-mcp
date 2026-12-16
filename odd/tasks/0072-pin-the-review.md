@@ -9,7 +9,7 @@ R1 · "Pin the review lenses and verifier to the session model subq/subq-savant-
 ## Done when
 
 ## Steps
-- [ ] T1 · Pin the review lenses and verifier to the session model subq/subq-savant-1.4   R1 · S1
+- [x] T1 · Pin the review lenses and verifier to the session model subq/subq-savant-1.4   R1 · S1 · tree:59533cc5912d86fb77a127b82113413352c54bbc
 
 ## History
 L1 · "Pin the review lenses and verifier to the session model subq/subq-savant-1.4"
