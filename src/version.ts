@@ -5,4 +5,4 @@
  * version fails loudly in `tests/mcp/server.test.ts`, which pins it to
  * package.json, instead of silently drifting.
  */
-export const VERSION = '1.2.0';
+export const VERSION = '1.3.0';

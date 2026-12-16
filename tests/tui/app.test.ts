@@ -6,6 +6,7 @@ import { createElement } from 'react';
 
 import { TuiApp, type SetupDraft, type TuiAppProps } from '../../dist/tui/app.js';
 import { runTui } from '../../dist/tui/run.js';
+import { VERSION } from '../../dist/version.js';
 
 /**
  * Render the app and wait for its first frame. Returns the ink-testing-library
@@ -1052,7 +1053,7 @@ describe('runTui', () => {
     });
     assert.equal(code, 0);
     assert.equal(captured.type, TuiApp);
-    assert.equal(captured.props.version, '1.2.0');
+    assert.equal(captured.props.version, VERSION);
     assert.equal(typeof captured.props.onExit, 'function');
     assert.equal(captured.props.projectPath, '/work/project');
     assert.equal(captured.props.entrypoint, '/work/dist/index.js');

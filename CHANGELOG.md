@@ -4,6 +4,51 @@ All notable changes to gentle-mcp are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+Prepared in git; npm publication rides the tag — only 1.0.0 has been
+published to npm so far, and pushing the `v1.3.0` tag later runs the
+trusted-publishing workflow (OIDC, no stored token).
+
+- **Review execution engine:** one lens now executes over the frozen
+  candidate and its result is admitted or rejected (ADR 0031), with
+  `GENTLE_MCP_LENS_EXECUTOR` parsed as a command line and proven over
+  stdio; a lens can instead be relayed to the host agent (ADR 0032),
+  and the whole frozen lens plan executes in one call — concurrently,
+  batched on the relay transport (ADR 0036).
+- **Refutation, strengthened:** a blocker refutation can be relayed to
+  the host agent (ADR 0033); the frozen candidate is materialized into
+  a verified probe tree for refutation (ADR 0034); and one refuter
+  command replays server-side in a fresh probe tree, admitted only on
+  exit-code and stdout match (ADR 0035).
+- **Review integrity bindings:** superseding a review declares a
+  recovery disposition (ADR 0027); the policy content and its hash are
+  frozen into every review (ADR 0028); both evidence verifiers are
+  pinned to one shared corpus (ADR 0029); and a lineage generation
+  counter is frozen into every review (ADR 0030).
+- **Provider-bound capture:** each lens can be captured through a
+  provider-bound executor — Claude (ADR 0039), Codex (ADR 0042) and
+  Pi (ADR 0046) — and admitted through the same shared tail as every
+  other capture path.
+- **Contracts:** the review integration surface is published as
+  versioned JSON contracts generated from the registered zod schemas
+  — deterministic, byte-drift-gated, with a per-file sha256 manifest
+  (ADR 0037). The contract version (1.2.0) is its own axis and does
+  not move with the package version; the `contracts/` set now ships
+  in the npm package.
+- **Install lifecycle:** setup records a SHA-256 ownership ledger and
+  uninstall refuses user-modified bytes (ADR 0038); managed backups
+  are retained under a bounded retention policy and restorable on
+  demand (ADR 0040); and an npm-registry update check runs behind a
+  cooldown, applying only on explicit request (ADR 0041).
+- **Hosts, skills and TUI:** per-host adapters with capability
+  manifests for Claude Code and OpenCode (ADR 0043); a project skill
+  registry index generated from the catalogued skills (ADR 0044);
+  and read-only TUI screens for tasks and reviews with evidence and
+  verdict state (ADR 0045).
+- **Quality machinery:** the suite fails on new dead code against a
+  frozen ratchet baseline (ADR 0047).
+
 ## [1.2.0] - 2026-12-14
 
 Git-tagged release; npm publication is pending the trusted-publisher

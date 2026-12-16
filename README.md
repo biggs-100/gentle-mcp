@@ -532,7 +532,7 @@ plugin at `plugins/claude-code/`, OpenCode plugin at
 
 **Claude Code marketplace.** The repo root carries
 `.claude-plugin/marketplace.json` publishing `./plugins/claude-code` as
-`gentle-mcp@1.2.0`:
+`gentle-mcp@1.3.0`:
 
 ```sh
 claude plugin marketplace add /path/to/gentle-mcp   # or this repo's git origin
@@ -546,14 +546,14 @@ without one the hook still exits 0 with the static notice. Regenerate the
 bundle after touching `src/` with `npm run build:plugin` — a freshness test
 in `tests/mcp/server.test.ts` fails if the committed bundle is stale.
 
-**npm.** v1.1.0 is published as [`gentle-mcp-server`](https://www.npmjs.com/package/gentle-mcp-server)
-(`bin`: `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`,
-`skills`, `README.md`, `LICENSE`).
+**npm.** Only v1.0.0 is published as [`gentle-mcp-server`](https://www.npmjs.com/package/gentle-mcp-server)
+so far (`bin`: `gentle-mcp`/`gentle-mcp-server`, `files`: `dist`, `plugins`,
+`skills`, `contracts`, `README.md`, `LICENSE`).
 `npx -p gentle-mcp-server gentle-mcp setup claude --register-engram` (or `setup opencode`)
-registers both servers without a checkout. v1.2.0 is tagged in git and
-its npm publication happens when the `v1.2.0` tag is pushed; releases
-publish through GitHub Actions trusted publishing — see
-[`docs/trusted-publishing.md`](docs/trusted-publishing.md).
+registers both servers without a checkout. Later releases publish when
+their tag is pushed: v1.3.0's npm publication happens when the `v1.3.0`
+tag is pushed; releases publish through GitHub Actions trusted
+publishing — see [`docs/trusted-publishing.md`](docs/trusted-publishing.md).
 
 ## Done-when completeness matrix
 
