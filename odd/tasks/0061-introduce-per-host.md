@@ -14,3 +14,4 @@ R1 · "Introduce per-host adapters with capability manifests for the supported h
 ## History
 L1 · "Introduce per-host adapters with capability manifests for the supported hosts"
 L2 · One resilience SUGGESTION standing at close: ADR 0043's registration enumeration omits two closed host lists — src/cli.ts:219 requireHost and src/server/skills.ts:164 context setups list — derive both from HOST_ADAPTERS keys or enumerate them on next touch
+L3 · OFICIO · "Defer additional hosts beyond claude and opencode" (porque the adapter foundation is in place and proven on two hosts; adding more hosts is breadth that can wait until a specific host is needed)
