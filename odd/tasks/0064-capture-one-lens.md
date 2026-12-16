@@ -9,7 +9,7 @@ R1 · "Capture one lens through a provider-bound pi executor and admit it throug
 ## Done when
 
 ## Steps
-- [ ] T1 · Capture one lens through a provider-bound pi executor and admit it through the shared tail   R1 · S1
+- [x] T1 · Capture one lens through a provider-bound pi executor and admit it through the shared tail   R1 · S1 · tree:a3f530932e5645ec3de4a8d2c1c08c75b6872ee8
 
 ## History
 L1 · "Capture one lens through a provider-bound pi executor and admit it through the shared tail"
