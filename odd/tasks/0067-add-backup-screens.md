@@ -9,7 +9,7 @@ R1 · "Add backup screens to the TUI: list, restore, pin and delete over the exi
 ## Done when
 
 ## Steps
-- [ ] T1 · Add backup screens to the TUI: list, restore, pin and delete over the existing backup services   R1 · S1
+- [x] T1 · Add backup screens to the TUI: list, restore, pin and delete over the existing backup services   R1 · S1 · tree:fcabbee8828aeda7005cdc25ed841adf882586ad
 
 ## History
 L1 · "Add backup screens to the TUI: list, restore, pin and delete over the existing backup services"
