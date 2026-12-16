@@ -2211,6 +2211,29 @@ describe('managed setup backups: retention and restore', () => {
     return text;
   }
 
+  /**
+   * Make the next manifest save fail deterministically on this platform and
+   * return a restore function that undoes the permission flip. Callers must
+   * invoke the restore in a finally block so permissions are restored even
+   * when assertions throw.
+   *
+   * On win32 the manifest file itself is made read-only: renaming the atomic
+   * temp over a read-only target fails with EPERM there. On POSIX a rename
+   * is governed by write permission on the containing directory, not by the
+   * target file's mode, so a read-only file would not fail the save — the
+   * backups root directory is made read-only instead, which fails creation
+   * of the atomic-write temp file inside it.
+   */
+  function makeManifestSaveFail(manifestPath: string): () => void {
+    if (process.platform === 'win32') {
+      chmodSync(manifestPath, 0o444);
+      return () => chmodSync(manifestPath, 0o666);
+    }
+    const rootDir = dirname(manifestPath);
+    chmodSync(rootDir, 0o555);
+    return () => chmodSync(rootDir, 0o755);
+  }
+
   test('backup host validation accepts exactly the registry host ids and rejects others', async () => {
     const { base, project } = sandbox();
     const config = join(base, 'claude.json');
@@ -2457,15 +2480,15 @@ describe('managed setup backups: retention and restore', () => {
 
     const rootDir = backupsRootFor(config, 'claude');
     const manifestPath = join(rootDir, 'manifest.json');
-    // Make the manifest save fail (same mechanism as the pruning test):
-    // deleteBackup must persist the filtered manifest BEFORE removing the
-    // directory, so a failed save can never strand a ghost entry listing a
-    // backup whose directory is already gone.
-    chmodSync(manifestPath, 0o444);
+    // Make the manifest save fail (platform-specific helper, same as the
+    // pruning test): deleteBackup must persist the filtered manifest BEFORE
+    // removing the directory, so a failed save can never strand a ghost
+    // entry listing a backup whose directory is already gone.
+    const restoreManifestWrites = makeManifestSaveFail(manifestPath);
     try {
       await assert.rejects(deleteBackup('claude', { projectPath: project, configPath: config, backupId: first.backupId! }));
     } finally {
-      chmodSync(manifestPath, 0o666);
+      restoreManifestWrites();
     }
     assert.equal(existsSync(join(rootDir, first.backupId)), true, 'a failed manifest save must not delete the backup directory');
     const listed = await listBackups('claude', { projectPath: project, configPath: config });
@@ -2701,18 +2724,20 @@ describe('managed setup backups: retention and restore', () => {
     const b2 = (await setupClaude(project, config, t(2), keep1)).backupId!;
 
     // Third setup: as soon as the new backup lands in the host manifest
-    // (during the entrypoint-verify window, before pruning runs), make the
-    // manifest read-only so the prune's manifest save fails. With
-    // manifest-first pruning no directory is deleted before that save, so
-    // the manifest can never list a backup whose directory is gone.
+    // (during the entrypoint-verify window, before pruning runs), block
+    // manifest saves via the platform-specific helper so the prune's
+    // manifest save fails. With manifest-first pruning no directory is
+    // deleted before that save, so the manifest can never list a backup
+    // whose directory is gone.
     const rootDir = backupsRootFor(config, 'claude');
     const manifestPath = join(rootDir, 'manifest.json');
     let tripped = false;
+    let restoreManifestWrites: (() => void) | undefined;
     const watcher = setInterval(() => {
       try {
         const m = readJson(manifestPath);
         if (m.backups.some((b: any) => String(b.id).startsWith('2026-02-03'))) {
-          chmodSync(manifestPath, 0o444);
+          restoreManifestWrites = makeManifestSaveFail(manifestPath);
           tripped = true;
           clearInterval(watcher);
         }
@@ -2728,23 +2753,26 @@ describe('managed setup backups: retention and restore', () => {
       clearInterval(watcher);
     }
     assert.ok(tripped, 'test setup failed: the manifest never became read-only before pruning');
-    assert.ok(
-      (third.warnings ?? []).some((w: string) => /pruning failed/.test(w)),
-      `setup must succeed with a pruning warning, got: ${JSON.stringify(third.warnings)}`,
-    );
     const b3 = third.backupId!;
-    assert.ok(b3);
+    try {
+      assert.ok(
+        (third.warnings ?? []).some((w: string) => /pruning failed/.test(w)),
+        `setup must succeed with a pruning warning, got: ${JSON.stringify(third.warnings)}`,
+      );
+      assert.ok(b3);
 
-    const manifestAfterFailure = readJson(manifestPath);
-    const idsAfterFailure = manifestAfterFailure.backups.map((b: any) => b.id);
-    for (const id of idsAfterFailure) {
-      assert.equal(existsSync(join(rootDir, id)), true, `ghost manifest entry ${id}: listed but its directory is gone`);
+      const manifestAfterFailure = readJson(manifestPath);
+      const idsAfterFailure = manifestAfterFailure.backups.map((b: any) => b.id);
+      for (const id of idsAfterFailure) {
+        assert.equal(existsSync(join(rootDir, id)), true, `ghost manifest entry ${id}: listed but its directory is gone`);
+      }
+      assert.deepEqual([...idsAfterFailure].sort(), [b2, b3].sort(), 'the failed save must leave the pre-prune manifest intact');
+    } finally {
+      restoreManifestWrites?.();
     }
-    assert.deepEqual([...idsAfterFailure].sort(), [b2, b3].sort(), 'the failed save must leave the pre-prune manifest intact');
 
     // Once writable again, the next prune-triggering setup completes the
     // prune: pruned ids leave the manifest and their directories are gone.
-    chmodSync(manifestPath, 0o666);
     resetConfig(config, 't3');
     const b4 = (await setupClaude(project, config, t(4), keep1)).backupId!;
     const listed = await listBackups('claude', { projectPath: project, configPath: config });
