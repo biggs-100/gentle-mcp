@@ -9,7 +9,7 @@ R1 · "Model components as catalog entries with per-host delivery validation"
 ## Done when
 
 ## Steps
-- [ ] T1 · Model components as catalog entries with per-host delivery validation   R1 · S1
+- [x] T1 · Model components as catalog entries with per-host delivery validation   R1 · S1 · tree:120addbc4587e55cc9417f2e945afbe8d0424b12
 
 ## History
 L1 · "Model components as catalog entries with per-host delivery validation"
