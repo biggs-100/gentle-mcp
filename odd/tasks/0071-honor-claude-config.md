@@ -9,7 +9,7 @@ R1 · "Honor CLAUDE_CONFIG_DIR in the Claude host layout, keeping CLAUDE_CONFIG_
 ## Done when
 
 ## Steps
-- [ ] T1 · Honor CLAUDE_CONFIG_DIR in the Claude host layout, keeping CLAUDE_CONFIG_PATH as a compatible alias   R1 · S1
+- [x] T1 · Honor CLAUDE_CONFIG_DIR in the Claude host layout, keeping CLAUDE_CONFIG_PATH as a compatible alias   R1 · S1 · tree:8aa0425872c875ecedfd0a8664e6ec343c942586
 
 ## History
 L1 · "Honor CLAUDE_CONFIG_DIR in the Claude host layout, keeping CLAUDE_CONFIG_PATH as a compatible alias"
