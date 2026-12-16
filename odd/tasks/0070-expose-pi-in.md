@@ -9,7 +9,7 @@ R1 · "Expose pi in CLI usage and TUI host pickers, with host docs updated"
 ## Done when
 
 ## Steps
-- [ ] T1 · Expose pi in CLI usage and TUI host pickers, with host docs updated   R1 · S1
+- [x] T1 · Expose pi in CLI usage and TUI host pickers, with host docs updated   R1 · S1 · tree:b50984f47c5d280694fbcfe84967c7e5cea047c5
 
 ## History
 L1 · "Expose pi in CLI usage and TUI host pickers, with host docs updated"
