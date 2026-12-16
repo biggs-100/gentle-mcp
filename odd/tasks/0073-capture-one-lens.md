@@ -9,7 +9,7 @@ R1 · "Capture one lens through a provider-bound OpenCode executor with a locked
 ## Done when
 
 ## Steps
-- [ ] T1 · Capture one lens through a provider-bound OpenCode executor with a locked-down agent   R1 · S1
+- [x] T1 · Capture one lens through a provider-bound OpenCode executor with a locked-down agent   R1 · S1 · tree:f9fef73e5b69eea48897083714df4602ea4820f2
 
 ## History
 L1 · "Capture one lens through a provider-bound OpenCode executor with a locked-down agent"
