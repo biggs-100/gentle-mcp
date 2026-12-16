@@ -34,6 +34,7 @@ const setupRecordSchema = z.object({
 const setupsSchema = z.object({
   claude: setupRecordSchema.optional(),
   opencode: setupRecordSchema.optional(),
+  pi: setupRecordSchema.optional(),
 });
 const initializedSummarySchema = z.object({
   initialized: z.literal(true),

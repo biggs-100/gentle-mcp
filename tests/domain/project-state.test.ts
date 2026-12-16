@@ -56,6 +56,15 @@ describe('project state', () => {
     assert.deepEqual(parseProjectState(withSetup(initialState('/work/p', CREATED), 'claude', RECORD)).setups.claude, RECORD);
   });
 
+  test('a pi setup record survives a parse/serialize round-trip instead of being dropped (ADR 0048)', () => {
+    const piRecord: HostSetupRecord = { ...RECORD, configPath: '/cfg/pi/mcp.json' };
+    const withPi = withSetup(initialState('/work/my-project', CREATED), 'pi', piRecord);
+    assert.deepEqual(withPi.setups.pi, piRecord);
+    assert.deepEqual(parseProjectState(withPi), withPi);
+    assert.deepEqual(parseProjectState(withPi).setups.pi, piRecord);
+    assert.deepEqual(withoutSetup(withPi, 'pi').setups, {});
+  });
+
   test('parseProjectState rejects a malformed engram record instead of repairing it', () => {
     const valid = withSetup(initialState('/work/p', CREATED), 'claude', RECORD);
     for (const engram of [

@@ -66,6 +66,26 @@
             "registeredAt"
           ],
           "type": "object"
+        },
+        "pi": {
+          "additionalProperties": false,
+          "properties": {
+            "configPath": {
+              "type": "string"
+            },
+            "entrypoint": {
+              "type": "string"
+            },
+            "registeredAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "configPath",
+            "entrypoint",
+            "registeredAt"
+          ],
+          "type": "object"
         }
       },
       "type": "object"

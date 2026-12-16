@@ -14,14 +14,14 @@
       "inputSha256": "74e35e3aa0b67f6592f56955a907055289463801088e3004f519bc9365ca5364",
       "name": "project_init",
       "output": "schemas/project_init.output.json",
-      "outputSha256": "1b350c1d2140d9cd9d29fa983d67461b5abc9584f02ad61c54daad9c7e09add8"
+      "outputSha256": "47affd0225de8561129a18fce226b87749ef3a6656192f634a2b0351a5f0f327"
     },
     {
       "input": "schemas/setup_status.input.json",
       "inputSha256": "74e35e3aa0b67f6592f56955a907055289463801088e3004f519bc9365ca5364",
       "name": "setup_status",
       "output": "schemas/setup_status.output.json",
-      "outputSha256": "c40467c54742a647d83fb6a02d1f2dd3bde73a32a7e5ab9d3653f446b387cc24"
+      "outputSha256": "4c7f65ae54fb132d493b8a0e2df6ccaf1d04c4e05e0dbf276e0587f8bb4ad82c"
     },
     {
       "input": "schemas/task_create.input.json",

@@ -41,7 +41,7 @@ export interface ProjectState {
   readonly schemaVersion: 1;
   readonly project: { readonly rootPath: string; readonly name: string };
   readonly createdAt: string;
-  readonly setups: { readonly claude?: HostSetupRecord; readonly opencode?: HostSetupRecord };
+  readonly setups: { readonly claude?: HostSetupRecord; readonly opencode?: HostSetupRecord; readonly pi?: HostSetupRecord };
   readonly tasks: readonly Task[];
   readonly reviews: readonly Review[];
   /** Clone-scoped review mode preference (ADR 0016); absent means unset. */
@@ -1267,9 +1267,10 @@ export function parseProjectState(value: unknown): ProjectState {
   }
   if (typeof value.createdAt !== 'string') throw invalid('createdAt must be a string');
   if (!isRecord(value.setups)) throw invalid('setups must be an object');
-  const setups: { claude?: HostSetupRecord; opencode?: HostSetupRecord } = {};
+  const setups: { claude?: HostSetupRecord; opencode?: HostSetupRecord; pi?: HostSetupRecord } = {};
   if (value.setups.claude !== undefined) setups.claude = parseRecord(value.setups.claude, 'claude');
   if (value.setups.opencode !== undefined) setups.opencode = parseRecord(value.setups.opencode, 'opencode');
+  if (value.setups.pi !== undefined) setups.pi = parseRecord(value.setups.pi, 'pi');
   return {
     schemaVersion: 1,
     project: { rootPath: value.project.rootPath, name: value.project.name },

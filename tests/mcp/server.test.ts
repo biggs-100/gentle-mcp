@@ -546,6 +546,24 @@ describe('project tools over stdio', () => {
     );
     assert.ok(existsSync(join(project, '.gentle-mcp', 'state.json')));
   });
+
+  test('setup_status keeps a pi setup record instead of stripping it (ADR 0048)', async () => {
+    const project = tempProject();
+    const [first] = await callMcpTools([{ name: 'project_init', args: { projectPath: project } }]);
+    assert.equal(first.initialized, true);
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, any>;
+    const piRecord = {
+      configPath: '/cfg/pi/mcp.json',
+      entrypoint: '/repo/dist/index.js',
+      registeredAt: '2026-01-02T00:00:00.000Z',
+    };
+    state.setups = { ...state.setups, pi: piRecord };
+    writeFileSync(statePath, JSON.stringify(state));
+    const [status] = await callMcpTools([{ name: 'setup_status', args: { projectPath: project } }]);
+    assert.equal(status.initialized, true);
+    assert.deepEqual(status.setups.pi, piRecord);
+  });
 });
 
 // Sequential task flow over one stdio session; unlike callMcpTools it surfaces
