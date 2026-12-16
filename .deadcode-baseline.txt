@@ -1,0 +1,6 @@
+# Dead-code ratchet baseline (ADR 0047): frozen tsc --noUnusedLocals
+# --noUnusedParameters diagnostics over src/. Line/column excluded by
+# design; identity is path + code + symbol. Update deliberately with:
+#   npm run ratchet:deadcode -- --update
+src/server/review.ts TS6133 REVIEW_LENSES
+src/server/setup.ts TS6133 readdirSync

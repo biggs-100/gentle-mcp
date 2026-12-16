@@ -123,6 +123,76 @@ describe('published JSON contracts', () => {
   });
 });
 
+describe('dead code ratchet', () => {
+  const loadRatchet = () => import(pathToFileURL(join(root, 'scripts/deadcode-ratchet.mjs')).href) as Promise<any>;
+
+  test('dead code ratchet counts a second same-name unused local as new dead code', async () => {
+    const { normalizeDiagnostic, diffMultisets } = await loadRatchet();
+    // Two unused locals named `duplicate` in one file (different functions,
+    // different line/column, both excluded from identity) normalize to the
+    // same key; multiplicity must still tell them apart.
+    const first = normalizeDiagnostic({ file: 'src/example.ts', code: '6133', message: "'duplicate' is declared but its value is never read." }, root);
+    const second = normalizeDiagnostic({ file: 'src/example.ts', code: '6133', message: "'duplicate' is declared but its value is never read." }, root);
+    assert.equal(first, 'src/example.ts TS6133 duplicate');
+    assert.deepEqual(diffMultisets([first, second], [first]), {
+      added: [{ entry: first, delta: 1 }],
+      resolved: [],
+    });
+  });
+
+  test('dead code ratchet counts one resolved duplicate when a baselined key shrinks', async () => {
+    const { diffMultisets } = await loadRatchet();
+    const entry = 'src/example.ts TS6133 duplicate';
+    assert.deepEqual(diffMultisets([entry], [entry, entry]), {
+      added: [],
+      resolved: [{ entry, delta: 1 }],
+    });
+  });
+
+  test('dead code ratchet is clean when current and baseline multisets are identical', async () => {
+    const { diffMultisets, parseBaselineEntries } = await loadRatchet();
+    const entryA = 'src/example.ts TS6133 duplicate';
+    const entryB = 'src/other.ts TS6133 other';
+    // Duplicate baseline lines are legal and meaningful (sorted repeats);
+    // header comments and blank lines are ignored on read.
+    assert.deepEqual(parseBaselineEntries(`# header\n\n${entryA}\n${entryB}\n${entryA}\n`), [entryA, entryB, entryA]);
+    assert.deepEqual(diffMultisets([entryB, entryA, entryA], [entryA, entryB, entryA]), {
+      added: [],
+      resolved: [],
+    });
+  });
+
+  test('dead code ratchet counts unquoted-fallback duplicates separately', async () => {
+    const { normalizeDiagnostic, diffMultisets } = await loadRatchet();
+    // 6192 names no symbol, so identity falls back to the whole message;
+    // two unused import declarations in one file share that key and must
+    // still count separately.
+    const message = 'All imports in import declaration are unused.';
+    const first = normalizeDiagnostic({ file: 'src/example.ts', code: '6192', message }, root);
+    const second = normalizeDiagnostic({ file: 'src/example.ts', code: '6192', message }, root);
+    assert.equal(first, `src/example.ts TS6192 ${message}`);
+    assert.deepEqual(diffMultisets([first, second], [first]), {
+      added: [{ entry: first, delta: 1 }],
+      resolved: [],
+    });
+  });
+
+  test('dead code ratchet passes: no new dead code against the frozen baseline', () => {
+    // Spawn the ratchet script directly with bare node, never the npm
+    // script or an npm build: re-running the build mid-suite rewrites
+    // dist/ while parallel test files import from it (observed
+    // torn-dist failure in the contracts drift test above). The
+    // ratchet itself spawns tsc with --noEmit, so it writes nothing.
+    // Manual runs use `npm run ratchet:deadcode`.
+    const res = spawnSync(process.execPath, [join(root, 'scripts/deadcode-ratchet.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    assert.equal(res.status, 0, `dead code ratchet failed (status ${res.status}):\n${res.stdout ?? ''}\n${res.stderr ?? ''}`);
+  });
+});
+
 describe('Claude Code plugin envelope', () => {
   test('plugin.json is valid and names gentle-mcp', () => {
     const plugin = readJson('plugins/claude-code/.claude-plugin/plugin.json');
