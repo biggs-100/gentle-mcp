@@ -4346,7 +4346,8 @@ describe('provider review executor adapter', () => {
   // Fake provider binaries are node scripts in temp dirs. The provider
   // executor spawns `bin` shell-less, so the fake is named as a command line
   // (node + script), the same token form the command-executor env accepts:
-  // the runtime's own argv (-p, run, --format json, ...) follows the script.
+  // the runtime's own argv follows the script (claude `-p --output-format
+  // json`, codex `exec ... -o <file>`, pi `-p --mode text @prompt.txt`).
   const SHA = 'a'.repeat(64);
   const REQUEST = {
     reviewId: 'review-exec-1',
@@ -4406,6 +4407,34 @@ describe('provider review executor adapter', () => {
         '  if (!outPath) { process.exit(4); }',
         `  writeFileSync(outPath, sawPrompt ? ${JSON.stringify(textToWrite)} : 'prose without findings');`,
         '});',
+        '',
+      ].join('\n'),
+    );
+    return { file, marker };
+  }
+
+  // Fake pi: resolves the `@<file>` prompt token from its own argv, reads
+  // that file relative to its cwd, records argv/cwd/cwd entries to a marker
+  // file, and prints the configured text to stdout ONLY when the @file
+  // prompt carries the lens-instruction marker and the patch — proving
+  // @file delivery (pi --help verifies `@files...` inclusion and `-p`
+  // print mode, but never claims stdin delivery, and a positional prompt
+  // arg would break at the 4 MiB budget on Windows argv limits).
+  function piFake(textToWrite: string): { file: string; marker: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-pi-'));
+    const file = join(dir, 'fake-pi.mjs');
+    const marker = join(dir, 'pi-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { readFileSync, readdirSync, writeFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        "  const fileArg = process.argv.slice(2).find((arg) => arg.startsWith('@'));",
+        "  const promptPath = fileArg !== undefined ? join(process.cwd(), fileArg.slice(1)) : null;",
+        "  const prompt = promptPath !== null ? readFileSync(promptPath, 'utf8') : '';",
+        `  writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), entries: readdirSync(process.cwd()) }));`,
+        "  const sawPrompt = prompt.includes('You are executing one review lens: reliability.') && prompt.includes('+const x = 1;');",
+        `  process.stdout.write(sawPrompt ? ${JSON.stringify(textToWrite)} : 'prose without findings');`,
         '',
       ].join('\n'),
     );
@@ -4556,11 +4585,88 @@ describe('provider review executor adapter', () => {
     assert.equal(existsSync(marker), false, 'the fake codex binary must never be spawned over budget');
   });
 
+  test('a pi provider fake reading the @file prompt admits its stdout findings with attestedBy provider:pi', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file, marker } = piFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'warning', message: 'fake pi finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'pi', bin: fakeBin(file) });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:pi');
+    assert.deepEqual(result.findings, [{ lens: 'reliability', severity: 'warning', message: 'fake pi finding' }]);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { argv: string[]; cwd: string; entries: string[] };
+    assert.ok(recorded.argv.includes('-p'), `argv: ${recorded.argv.join(' ')}`);
+    const modeIdx = recorded.argv.indexOf('--mode');
+    assert.ok(modeIdx >= 0 && recorded.argv[modeIdx + 1] === 'text', `argv: ${recorded.argv.join(' ')}`);
+    for (const flag of ['--no-tools', '--no-mcp', '--no-session', '--no-context-files', '--no-extensions']) {
+      assert.ok(recorded.argv.includes(flag), `argv must include ${flag}: ${recorded.argv.join(' ')}`);
+    }
+    assert.ok(recorded.argv.includes('@prompt.txt'), `argv: ${recorded.argv.join(' ')}`);
+    assert.ok(!recorded.argv.some((arg) => arg.includes('You are executing one review lens')), 'the prompt must travel by @file, never as a prompt positional');
+    assert.deepEqual(recorded.entries, ['prompt.txt'], 'the spawn cwd must contain only the prompt file');
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after success');
+  });
+
+  test('a pi provider executor with a model option attests provider:pi:<model> and passes --model', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file, marker } = piFake(
+      JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'fake pi model finding' }] }),
+    );
+    const execute = createProviderExecutor({ runtime: 'pi', bin: fakeBin(file), model: 'fake-pi-model-1' });
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:pi:fake-pi-model-1');
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { argv: string[] };
+    const modelIdx = recorded.argv.indexOf('--model');
+    assert.ok(modelIdx >= 0 && recorded.argv[modelIdx + 1] === 'fake-pi-model-1', `argv: ${recorded.argv.join(' ')}`);
+  });
+
+  test('a pi provider fake exiting non-zero is refused as executor_unavailable', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const file = providerScript("process.stderr.write('fake pi boom');\nprocess.exit(3);\n");
+    const execute = createProviderExecutor({ runtime: 'pi', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /executor_unavailable/);
+  });
+
+  test('a pi provider fake printing prose without findings JSON is refused as malformed_result', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file } = piFake('I reviewed it in prose and found nothing to encode.');
+    const execute = createProviderExecutor({ runtime: 'pi', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), /malformed_result/);
+  });
+
+  test('a sleeping pi provider fake is refused as executor_timeout and its temp cwd is removed after the refusal', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const dir = mkdtempSync(join(tmpdir(), 'gentle-mcp-pi-sleep-'));
+    const file = join(dir, 'fake-pi-sleep.mjs');
+    const marker = join(dir, 'cwd-marker.json');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ cwd: process.cwd() }));`,
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n'),
+    );
+    const execute = createProviderExecutor({ runtime: 'pi', bin: fakeBin(file), timeoutMs: 2000 });
+    await assert.rejects(() => execute(REQUEST), /executor_timeout/);
+    const recorded = JSON.parse(readFileSync(marker, 'utf8')) as { cwd: string };
+    assert.equal(existsSync(recorded.cwd), false, 'the per-execution temp cwd must be removed after a timeout refusal');
+  });
+
+  test('a codex provider fake writing an oversized -o file is refused as malformed_result naming the size', async () => {
+    const { createProviderExecutor } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const oversized = 'x'.repeat(8 * 1024 * 1024 + 1);
+    const { file } = codexFake(oversized);
+    const execute = createProviderExecutor({ runtime: 'codex', bin: fakeBin(file) });
+    await assert.rejects(() => execute(REQUEST), new RegExp(`malformed_result.*${8 * 1024 * 1024 + 1}`));
+  });
+
   test('provider env resolution: opencode throws the unknown-provider error instead of spawning a tool-capable agent', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
     assert.throws(
       () => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'opencode' }),
-      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude", "codex"/,
+      /unknown GENTLE_MCP_LENS_PROVIDER "opencode": supported providers are "claude", "codex", "pi"/,
     );
   });
 
@@ -4661,13 +4767,32 @@ describe('provider review executor adapter', () => {
 
   test('provider env resolution: an unknown non-blank provider throws naming it and listing supported providers', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
-    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'bogus' }), /"bogus".*supported providers are "claude", "codex"/);
+    assert.throws(() => providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'bogus' }), /"bogus".*supported providers are "claude", "codex", "pi"/);
   });
 
   test('provider env resolution: codex resolves case-insensitively with whitespace tolerated', async () => {
     const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
     assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'codex' }), 'function');
     assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '  CoDeX  ' }), 'function');
+  });
+
+  test('provider env resolution: pi resolves case-insensitively with whitespace tolerated', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: 'pi' }), 'function');
+    assert.equal(typeof providerExecutorFromEnv({ GENTLE_MCP_LENS_PROVIDER: '  Pi  ' }), 'function');
+  });
+
+  test('provider env resolution: GENTLE_MCP_LENS_PROVIDER_BIN reaches a pi executor with no overrides', async () => {
+    const { providerExecutorFromEnv } = (await import('../../dist/adapters/provider-executor.js')) as any;
+    const { file } = piFake(JSON.stringify({ findings: [{ lens: 'reliability', severity: 'suggestion', message: 'env pi bin fake' }] }));
+    const execute = providerExecutorFromEnv({
+      GENTLE_MCP_LENS_PROVIDER: 'pi',
+      GENTLE_MCP_LENS_PROVIDER_BIN: `  ${fakeBin(file)}  `,
+    });
+    assert.equal(typeof execute, 'function');
+    const result = await execute(REQUEST);
+    assert.equal(result.attestedBy, 'provider:pi');
+    assert.equal(result.findings[0].message, 'env pi bin fake');
   });
 
   test('provider env resolution: GENTLE_MCP_LENS_PROVIDER_BIN reaches a codex executor with no overrides', async () => {
@@ -4729,10 +4854,10 @@ describe('provider review executor adapter', () => {
     assert.equal(r.status, 0);
   });
 
-  test('provider invocability probe: opencode --version exits 0 when resolvable (invocability only, NOT live capture)', (t) => {
-    const r = spawnSync('opencode', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
+  test('provider invocability probe: pi --version exits 0 when resolvable (invocability only, NOT live capture)', (t) => {
+    const r = spawnSync('pi', ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' });
     if (r.error !== undefined || r.status !== 0) {
-      t.skip(`opencode is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
+      t.skip(`pi is not resolvable on this host (error: ${r.error?.code ?? r.status}); invocability probe only, not live capture`);
       return;
     }
     assert.equal(r.status, 0);

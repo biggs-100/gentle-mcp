@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,7 +11,7 @@ import { MAX_RESULT_BYTES } from './command-executor.js';
 /** Default wall clock for one provider lens execution. */
 export const PROVIDER_DEFAULT_TIMEOUT_MS = 300_000;
 
-/** The environment variable that names the provider runtime (`claude` or `codex`). */
+/** The environment variable that names the provider runtime (`claude`, `codex` or `pi`). */
 export const LENS_PROVIDER_ENV = 'GENTLE_MCP_LENS_PROVIDER';
 
 /** The environment variable that optionally names the provider model. */
@@ -36,11 +36,12 @@ const ATTESTED_BY_MAX_CHARS = 200;
  * The provider runtimes this adapter spawns directly. `claude` is captured
  * tool-less by flag (`--tools ""` disables all tools, verified in ADR 0039);
  * `codex` is captured in its read-only sandbox from an empty temp cwd (ADR
- * 0042). OpenCode capture is deferred pending a VERIFIED tool-restriction
+ * 0042); `pi` is captured tool-less by flag (`--no-tools`, ADR 0046).
+ * OpenCode capture is deferred pending a VERIFIED tool-restriction
  * mechanism (ADR 0039); until then OpenCode hosts use the relay transport
  * (`review_relay_*`), matching the reference product.
  */
-export type ProviderRuntime = 'claude' | 'codex';
+export type ProviderRuntime = 'claude' | 'codex' | 'pi';
 
 export interface ProviderExecutorOptions {
   /** Which host CLI is the reviewer executor. */
@@ -113,6 +114,36 @@ function buildCodexArgs(model: string | undefined, lastMessagePath: string): str
     '-o',
     lastMessagePath,
     ...(model !== undefined ? ['--model', model] : []),
+  ];
+}
+
+// The pi runtime, finalized against pi 1.10.0's real `--help` on the host
+// this feature was built on (ADR 0046): `-p/--print` non-interactive mode,
+// `--mode text` (default output mode), `--model`, `@files...` inclusion in
+// the initial message, and the tool-restriction flags `--no-tools` (disable
+// all tools), `--no-mcp`, `--no-extensions`, `--no-context-files`, plus
+// `--no-session` (ephemeral). The help never claims stdin prompt delivery,
+// and a positional prompt argument would break at the 4 MiB prompt budget
+// (Windows command-line limits), so the composed prompt travels as a
+// `@prompt.txt` file inside the per-execution temp cwd (see the pi branch
+// in `createProviderExecutor`). Pi offers no last-message file flag in its
+// help, so the admitted text is stdout in `--mode text`.
+const PI_DEFAULT_BIN = 'pi';
+
+const PI_PROMPT_FILE = 'prompt.txt';
+
+function buildPiArgs(model: string | undefined): string[] {
+  return [
+    '-p',
+    '--mode',
+    'text',
+    '--no-tools',
+    '--no-mcp',
+    '--no-session',
+    '--no-context-files',
+    '--no-extensions',
+    ...(model !== undefined ? ['--model', model] : []),
+    `@${PI_PROMPT_FILE}`,
   ];
 }
 
@@ -313,9 +344,11 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
  * The provider adapter for the lens-execution port: spawn the host CLI named
  * by `runtime` (shell-less argv, never a shell string; `claude` captured
  * tool-less via `--tools ""`, `codex` captured in its read-only sandbox from
- * a fresh empty temp cwd — see ADR 0042), feed it the composed lens prompt on
- * stdin, and admit what it prints (claude) or writes to its `-o` last-message
- * file (codex) through the same extraction and shape checks as the command
+ * a fresh empty temp cwd — see ADR 0042; `pi` captured tool-less via
+ * `--no-tools` with the prompt delivered as `@prompt.txt` in its temp cwd —
+ * see ADR 0046), feed it the composed lens prompt (stdin for claude/codex,
+ * `@file` for pi), and admit what it prints (claude, pi) or writes to its
+ * `-o` last-message file (codex) through the same extraction and shape checks as the command
  * adapter. Every failure maps onto the closed refusal set and nothing else:
  * an over-budget prompt is refused before any spawn
  * (`context_budget_exceeded`), a spawn error or non-zero exit is
@@ -326,13 +359,14 @@ function parseProviderResult(extracted: unknown, runtime: ProviderRuntime, attes
  * exactly as on the command and relay transports.
  */
 export function createProviderExecutor(options: ProviderExecutorOptions): ExecuteLens {
-  if (options.runtime !== 'claude' && options.runtime !== 'codex') {
-    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude, codex)`);
+  if (options.runtime !== 'claude' && options.runtime !== 'codex' && options.runtime !== 'pi') {
+    throw new Error(`unknown lens provider runtime: ${String(options.runtime)} (supported providers: claude, codex, pi)`);
   }
   const model = options.model?.trim();
   const effectiveModel = model !== undefined && model.length > 0 ? model : undefined;
   const timeoutMs = options.timeoutMs ?? PROVIDER_DEFAULT_TIMEOUT_MS;
-  const defaultBin = options.runtime === 'codex' ? CODEX_DEFAULT_BIN : CLAUDE_DEFAULT_BIN;
+  const defaultBin =
+    options.runtime === 'codex' ? CODEX_DEFAULT_BIN : options.runtime === 'pi' ? PI_DEFAULT_BIN : CLAUDE_DEFAULT_BIN;
   const [command, ...binArgs] = splitBinCommandLine(options.bin?.trim() ?? defaultBin);
   if (command === undefined || command.length === 0) {
     throw new Error(`lens provider \"${options.runtime}\" names no binary: ${JSON.stringify(options.bin)}`);
@@ -378,6 +412,24 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
         // Stdout is kept only for error tails inside the runner (non-zero
         // exit, timeout, stdout cap); the admitted result comes from `-o`.
         await runProvider(command, args, prompt, timeoutMs, label, tempDir);
+        // Bound the `-o` read by stat before reading, mirroring the stdout
+        // cap: an oversized last-message file is refused by size, not by
+        // being read whole into memory first.
+        let resultSize: number;
+        try {
+          resultSize = (await stat(lastMessagePath)).size;
+        } catch {
+          throw new LensExecutionRefusedError(
+            'malformed_result',
+            `${label} result file is missing or unreadable after a successful exit`,
+          );
+        }
+        if (resultSize > MAX_RESULT_BYTES) {
+          throw new LensExecutionRefusedError(
+            'malformed_result',
+            `${label} result file is ${resultSize} bytes (limit ${MAX_RESULT_BYTES})`,
+          );
+        }
         let text: string;
         try {
           text = await readFile(lastMessagePath, 'utf8');
@@ -392,6 +444,42 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
         await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
+    if (options.runtime === 'pi') {
+      // A fresh temp dir per execution is the spawn cwd and holds the
+      // `@prompt.txt` prompt file — the only entry at spawn. Pi's help
+      // verifies `@files...` inclusion in the initial message but never
+      // claims stdin delivery, and a positional prompt would break at the
+      // 4 MiB budget on Windows command-line limits, so `@file` is the
+      // delivery surface (ADR 0046). `--no-tools`/`--no-mcp`/
+      // `--no-extensions` leave the reviewer tool-less; `--no-session`
+      // keeps it ephemeral and `--no-context-files` stops AGENTS.md /
+      // CLAUDE.md discovery from the temp cwd. The dir is removed in
+      // `finally` on every outcome, after the child has settled on close.
+      let tempDir: string;
+      try {
+        tempDir = await mkdtemp(join(tmpdir(), 'gentle-mcp-pi-'));
+      } catch (error) {
+        throw new LensExecutionRefusedError(
+          'executor_unavailable',
+          `${label} could not create its temp working directory: ${describeError(error)}`,
+        );
+      }
+      try {
+        try {
+          await writeFile(join(tempDir, PI_PROMPT_FILE), prompt, 'utf8');
+        } catch (error) {
+          throw new LensExecutionRefusedError(
+            'executor_unavailable',
+            `${label} could not write its prompt file: ${describeError(error)}`,
+          );
+        }
+        const args = [...binArgs, ...buildPiArgs(effectiveModel)];
+        const stdout = await runProvider(command, args, null, timeoutMs, label, tempDir);
+        return parseProviderResult(extractFindingsJson(stdout), options.runtime, attestedBy);
+      } finally {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
     const args = [...binArgs, ...buildClaudeArgs(effectiveModel)];
     const stdout = await runProvider(command, args, prompt, timeoutMs, label);
     const text = extractClaudeText(stdout);
@@ -401,7 +489,7 @@ export function createProviderExecutor(options: ProviderExecutorOptions): Execut
 
 /**
  * Resolve the provider lens executor from the environment. Three variables:
- * `GENTLE_MCP_LENS_PROVIDER` names the runtime (`claude` or `codex`;
+ * `GENTLE_MCP_LENS_PROVIDER` names the runtime (`claude`, `codex` or `pi`;
  * trimmed and case-insensitive); `GENTLE_MCP_LENS_PROVIDER_MODEL` optionally
  * names the model (trimmed); `GENTLE_MCP_LENS_PROVIDER_BIN` optionally names
  * the binary command line (trimmed, tokenized exactly like the `bin` option:
@@ -423,9 +511,9 @@ export function providerExecutorFromEnv(
   const raw = env[LENS_PROVIDER_ENV]?.trim();
   if (raw === undefined || raw.length === 0) return undefined;
   const runtime = raw.toLowerCase();
-  if (runtime !== 'claude' && runtime !== 'codex') {
+  if (runtime !== 'claude' && runtime !== 'codex' && runtime !== 'pi') {
     throw new Error(
-      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude", "codex"; refusing to misbind the lens reviewer`,
+      `unknown ${LENS_PROVIDER_ENV} "${raw}": supported providers are "claude", "codex", "pi"; refusing to misbind the lens reviewer`,
     );
   }
   const model = env[LENS_PROVIDER_MODEL_ENV]?.trim();
