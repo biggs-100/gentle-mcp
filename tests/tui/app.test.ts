@@ -73,10 +73,10 @@ async function pickHost(
 }
 
 describe('TUI app shell', () => {
-  test('renders the header, the 7 menu items and the footer keys', async () => {
+  test('renders the header, the 8 menu items and the footer keys', async () => {
     const { lastFrame } = await renderApp();
     const frame = lastFrame();
-    for (const label of ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Uninstall', 'Exit']) {
+    for (const label of ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Backups', 'Uninstall', 'Exit']) {
       assert.ok(frame.includes(label), `menu must render ${label}; frame:\n${frame}`);
     }
     assert.ok(frame.includes('gentle-mcp'), 'header must name the tool');
@@ -395,13 +395,13 @@ describe('Context screen', () => {
       },
     });
     const menu = lastFrame().split('\n').map((line) => line.trim());
-    const order = ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Uninstall', 'Exit'].map((label) =>
+    const order = ['Setup', 'Status', 'Context', 'Tasks', 'Reviews', 'Backups', 'Uninstall', 'Exit'].map((label) =>
       menu.findIndex((line) => line.includes(label)),
     );
     assert.deepEqual(
       [...order].sort((a, b) => a - b),
       order,
-      `menu order must be Setup, Status, Context, Tasks, Reviews, Uninstall, Exit; frame:\n${lastFrame()}`,
+      `menu order must be Setup, Status, Context, Tasks, Reviews, Backups, Uninstall, Exit; frame:\n${lastFrame()}`,
     );
     await openContext(stdin, waitFor);
     const frame = await waitFor((current) => current.includes('a short context'));
@@ -522,6 +522,8 @@ describe('Uninstall flow', () => {
     await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Reviews') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Backups') !== undefined);
     stdin.write('j');
     await waitFor((frame) => pointerLine(frame, 'Uninstall') !== undefined);
     stdin.write('\r');
@@ -1019,6 +1021,228 @@ describe('Reviews screen', () => {
   });
 });
 
+describe('Backups screen', () => {
+  const FAKE_BACKUPS = [
+    { id: '2026-01-02-000001', host: 'claude', createdAt: '2026-01-02T03:04:05.000Z', pinned: false, fileCount: 3 },
+    { id: '2026-01-01-000000', host: 'claude', createdAt: '2026-01-01T03:04:05.000Z', pinned: true, fileCount: 1 },
+  ];
+
+  /** The panel content lines, with border and padding stripped (mirrors the Tasks helper). */
+  const panelLines = (frame: string) =>
+    frame
+      .split('\n')
+      .filter((line) => line.startsWith('│'))
+      .map((line) => line.replaceAll('│', '').trim());
+
+  /** From the menu, open Backups and stop on its host picker. */
+  async function openBackupsHostPicker(stdin: { write: (data: string) => void }, waitFor: (predicate: (frame: string) => boolean) => Promise<string>) {
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Status') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Context') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Tasks') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Reviews') !== undefined);
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, 'Backups') !== undefined);
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('Backups · host') && frame.includes('Claude Code') && frame.includes('OpenCode'));
+  }
+
+  /** Open Backups, pick Claude Code (first row) and wait for `marker` on the list screen. */
+  async function openBackupList(
+    stdin: { write: (data: string) => void },
+    waitFor: (predicate: (frame: string) => boolean) => Promise<string>,
+    marker: string,
+  ) {
+    await openBackupsHostPicker(stdin, waitFor);
+    stdin.write('\r');
+    return waitFor((frame) => frame.includes(marker));
+  }
+
+  test('host picker then list renders id, createdAt, pinned marker and file count per backup', async () => {
+    const listCalls: string[] = [];
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: (host: string) => {
+        listCalls.push(host);
+        return FAKE_BACKUPS;
+      },
+    });
+    await openBackupsHostPicker(stdin, waitFor);
+    stdin.write('\r');
+    const list = await waitFor((frame) => frame.includes('2026-01-02-000001'));
+    assert.ok(list.includes('Backups'), `the panel must be titled; frame:\n${list}`);
+    assert.ok(list.includes('2026-01-02T03:04:05.000Z'), `the list must show createdAt; frame:\n${list}`);
+    assert.ok(list.includes('3 file(s)'), `the list must show the file count; frame:\n${list}`);
+    assert.ok(list.includes('2026-01-01-000000'), `every backup must list; frame:\n${list}`);
+    const pinnedLine = panelLines(list).find((line) => line.includes('2026-01-01-000000'));
+    assert.ok(pinnedLine?.includes('· pinned ·'), `a pinned backup must carry the pinned marker; frame:\n${list}`);
+    assert.deepEqual(listCalls, ['claude'], 'picking Claude Code loads its backups once');
+    assert.ok(list.includes('esc back'), `the list footer must list its keys; frame:\n${list}`);
+  });
+
+  test('no managed backups shows the explicit empty state', async () => {
+    const { stdin, waitFor } = await renderApp({ runListBackups: () => [] });
+    const list = await openBackupList(stdin, waitFor, 'no managed backups');
+    assert.ok(list.includes('(no managed backups)'), `the empty state must say so plainly; frame:\n${list}`);
+  });
+
+  test('a throwing runListBackups shows the error with the retry hint, and r retries', async () => {
+    let calls = 0;
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('manifest unreadable');
+        return FAKE_BACKUPS;
+      },
+    });
+    const errorFrame = await openBackupList(stdin, waitFor, 'manifest unreadable');
+    assert.ok(errorFrame.includes('Could not read the managed backups'), `the error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the error must hint that r retries; frame:\n${errorFrame}`);
+    stdin.write('r');
+    await waitFor((frame) => frame.includes('2026-01-02-000001'));
+    assert.equal(calls, 2, 'r must retry after a load error');
+  });
+
+  test('p calls the pin runner with the flipped value and the refreshed list shows the new pin state', async () => {
+    let pinned = false;
+    const pinCalls: Array<{ host: string; backupId: string; pinned: boolean }> = [];
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => [{ ...FAKE_BACKUPS[0], pinned }],
+      runSetBackupPinned: async (host: string, backupId: string, next: boolean) => {
+        pinCalls.push({ host, backupId, pinned: next });
+        pinned = next;
+        return { ...FAKE_BACKUPS[0], pinned: next };
+      },
+    });
+    await openBackupList(stdin, waitFor, '2026-01-02-000001');
+    stdin.write('p');
+    const result = await waitFor((frame) => frame.includes('Backup pinned'));
+    assert.deepEqual(pinCalls, [{ host: 'claude', backupId: '2026-01-02-000001', pinned: true }], 'p must pin the selected backup once');
+    assert.ok(panelLines(result).some((line) => line.includes('2026-01-02-000001')), `the confirmation must name the backup; frame:\n${result}`);
+
+    stdin.write('\r');
+    // The result screen names the id too, so wait for the list row shape.
+    const list = await waitFor((frame) => frame.includes('2026-01-02-000001') && frame.includes('file(s)'));
+    const row = panelLines(list).find((line) => line.includes('2026-01-02-000001') && line.includes('file(s)'));
+    assert.ok(row?.includes('· pinned ·') && !row.includes('unpinned'), `the refreshed list must show the backup pinned; frame:\n${list}`);
+  });
+
+  test('d opens a delete confirm that does not call delete until Enter, and Enter returns to the refreshed list', async () => {
+    let deleted = false;
+    const deleteCalls: Array<{ host: string; backupId: string }> = [];
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => (deleted ? [FAKE_BACKUPS[1]] : FAKE_BACKUPS),
+      runDeleteBackup: async (host: string, backupId: string) => {
+        deleteCalls.push({ host, backupId });
+        deleted = true;
+        return { host, backupId, deleted: true };
+      },
+    });
+    await openBackupList(stdin, waitFor, '2026-01-02-000001');
+    stdin.write('d');
+    const confirm = await waitFor((frame) => frame.includes('enter confirm'));
+    assert.ok(confirm.includes('2026-01-02-000001'), `the confirm must name the backup; frame:\n${confirm}`);
+    assert.deepEqual(deleteCalls, [], 'nothing is deleted before the explicit confirm');
+
+    stdin.write('\r');
+    const result = await waitFor((frame) => frame.includes('Backup deleted'));
+    assert.deepEqual(deleteCalls, [{ host: 'claude', backupId: '2026-01-02-000001' }], 'Enter must delete the selected backup once');
+
+    stdin.write('\r');
+    const list = await waitFor((frame) => frame.includes('2026-01-01-000000'));
+    assert.ok(!list.includes('2026-01-02-000001'), `the refreshed list must no longer list the deleted backup; frame:\n${list}`);
+    assert.ok(result.includes('enter return'), `the result must offer Enter back; frame:\n${result}`);
+  });
+
+  test('r opens a restore confirm warning about overwrites, and Enter restores and shows the counts', async () => {
+    const restoreCalls: Array<{ host: string; backupId: string }> = [];
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => FAKE_BACKUPS,
+      runRestoreBackup: async (host: string, backupId: string) => {
+        restoreCalls.push({ host, backupId });
+        return {
+          host,
+          backupId,
+          dryRun: false,
+          restored: ['/a/config.json', '/b/plugin.ts'],
+          removed: ['/c/skill.md'],
+          keptModified: [{ path: '/d/kept.ts', expectedSha256: 'x', actualSha256: 'y' }],
+          alreadyAbsent: [],
+          ledgerProtection: 'active',
+        };
+      },
+    });
+    await openBackupList(stdin, waitFor, '2026-01-02-000001');
+    stdin.write('r');
+    const confirm = await waitFor((frame) => frame.includes('enter confirm'));
+    assert.ok(confirm.includes('2026-01-02-000001'), `the confirm must name the backup; frame:\n${confirm}`);
+    assert.ok(confirm.includes('Claude Code'), `the confirm must name the host; frame:\n${confirm}`);
+    assert.ok(confirm.includes('3'), `the confirm must show the file count; frame:\n${confirm}`);
+    assert.ok(confirm.includes('overwritten'), `the confirm must warn that destinations are overwritten; frame:\n${confirm}`);
+    assert.ok(confirm.includes('modified'), `the confirm must say user-modified files are kept; frame:\n${confirm}`);
+    assert.deepEqual(restoreCalls, [], 'nothing is restored before the explicit confirm');
+
+    stdin.write('\r');
+    const result = await waitFor((frame) => frame.includes('Restore complete'));
+    assert.deepEqual(restoreCalls, [{ host: 'claude', backupId: '2026-01-02-000001' }], 'Enter must restore the selected backup once');
+    for (const line of ['Restored: 2', 'Removed: 1', 'Kept modified: 1', 'Already absent: 0']) {
+      assert.ok(result.includes(line), `the result must show ${line}; frame:\n${result}`);
+    }
+
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('2026-01-02-000001') && frame.includes('file(s)'));
+  });
+
+  test('deleting a pinned backup surfaces the service refusal on a result panel instead of crashing', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => FAKE_BACKUPS,
+      runDeleteBackup: async () => {
+        throw new Error('backup 2026-01-01-000000 is pinned; unpin it before deleting');
+      },
+    });
+    await openBackupList(stdin, waitFor, '2026-01-01-000000');
+    stdin.write('j');
+    await waitFor((frame) => pointerLine(frame, '2026-01-01-000000') !== undefined);
+    stdin.write('d');
+    await waitFor((frame) => frame.includes('enter confirm'));
+    stdin.write('\r');
+    const result = await waitFor((frame) => frame.includes('Backup action failed'));
+    assert.ok(result.includes('is pinned; unpin it before deleting'), `the refusal must surface verbatim; frame:\n${result}`);
+
+    // Returning from the failure lands back on the still-listed backups.
+    stdin.write('\r');
+    await waitFor((frame) => frame.includes('2026-01-01-000000') && frame.includes('file(s)'));
+  });
+
+  test('a throwing restore runner renders its error on a result panel', async () => {
+    const { stdin, waitFor } = await renderApp({
+      runListBackups: () => FAKE_BACKUPS,
+      runRestoreBackup: async () => {
+        throw new Error('boom: hash mismatch');
+      },
+    });
+    await openBackupList(stdin, waitFor, '2026-01-02-000001');
+    stdin.write('r');
+    await waitFor((frame) => frame.includes('enter confirm'));
+    stdin.write('\r');
+    const result = await waitFor((frame) => frame.includes('boom: hash mismatch'));
+    assert.ok(result.includes('failed'), `the failure needs a heading; frame:\n${result}`);
+  });
+
+  test('Esc goes confirm -> list -> host picker', async () => {
+    const { stdin, waitFor } = await renderApp({ runListBackups: () => FAKE_BACKUPS });
+    await openBackupList(stdin, waitFor, '2026-01-02-000001');
+    stdin.write('d');
+    await waitFor((frame) => frame.includes('enter confirm'));
+    stdin.write('\u001B');
+    await waitFor((frame) => pointerLine(frame, '2026-01-02-000001') !== undefined);
+    stdin.write('\u001B');
+    await waitFor((frame) => frame.includes('Backups · host') && pointerLine(frame, 'Claude Code') !== undefined);
+  });
+});
+
 describe('runTui', () => {
   test('renders the shell on an interactive terminal, forwards its deps and resolves 0 once it exits', async () => {
     let captured: any;
@@ -1038,6 +1262,10 @@ describe('runTui', () => {
     const fakeRunTasks = () => [];
     const fakeRunReviews = () => [];
     const fakeRunUninstall = async () => ({});
+    const fakeRunListBackups = () => [];
+    const fakeRunRestoreBackup = async () => ({});
+    const fakeRunDeleteBackup = async () => ({});
+    const fakeRunSetBackupPinned = async () => ({});
     const code = await runTui({
       stdin: { isTTY: true } as any,
       stdout: { isTTY: true } as any,
@@ -1050,6 +1278,10 @@ describe('runTui', () => {
       runTasks: fakeRunTasks,
       runReviews: fakeRunReviews,
       runUninstall: fakeRunUninstall,
+      runListBackups: fakeRunListBackups,
+      runRestoreBackup: fakeRunRestoreBackup,
+      runDeleteBackup: fakeRunDeleteBackup,
+      runSetBackupPinned: fakeRunSetBackupPinned,
     });
     assert.equal(code, 0);
     assert.equal(captured.type, TuiApp);
@@ -1063,6 +1295,10 @@ describe('runTui', () => {
     assert.equal(captured.props.runTasks, fakeRunTasks, 'the injected runTasks must reach the app');
     assert.equal(captured.props.runReviews, fakeRunReviews, 'the injected runReviews must reach the app');
     assert.equal(captured.props.runUninstall, fakeRunUninstall, 'the injected runUninstall must reach the app');
+    assert.equal(captured.props.runListBackups, fakeRunListBackups, 'the injected runListBackups must reach the app');
+    assert.equal(captured.props.runRestoreBackup, fakeRunRestoreBackup, 'the injected runRestoreBackup must reach the app');
+    assert.equal(captured.props.runDeleteBackup, fakeRunDeleteBackup, 'the injected runDeleteBackup must reach the app');
+    assert.equal(captured.props.runSetBackupPinned, fakeRunSetBackupPinned, 'the injected runSetBackupPinned must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');
   });

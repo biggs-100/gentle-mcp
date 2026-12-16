@@ -13,6 +13,7 @@ const MENU_ITEMS: MenuItem[] = [
   { label: 'Context', description: 'Show the project context as text' },
   { label: 'Tasks', description: 'Show workflow tasks and their evidence' },
   { label: 'Reviews', description: 'Show reviews, verdicts and findings' },
+  { label: 'Backups', description: 'List, restore, pin and delete host backups' },
   { label: 'Uninstall', description: 'Remove the registration from a host' },
   { label: 'Exit', description: 'Leave the interactive shell' },
 ];
@@ -122,6 +123,43 @@ export interface StatusSummary {
 type SetupOutcome = { ok: true; result: SetupSummary } | { ok: false; error: string };
 type UninstallOutcome = { ok: true; result: UninstallSummary } | { ok: false; error: string };
 
+/**
+ * One managed backup as the backups list reads it, structurally (the TUI
+ * never imports the server module): every field optional, coerced at the seam
+ * like tasks and reviews.
+ */
+export interface BackupView {
+  id?: string;
+  host?: string;
+  createdAt?: string;
+  pinned?: boolean;
+  fileCount?: number;
+}
+
+/**
+ * The fields of a backup action result the result screen reads, structurally:
+ * restore counts arrive as destination arrays from the real service (their
+ * lengths are the counts), but a fake may hand over plain numbers instead.
+ */
+export interface BackupResultView {
+  host?: string;
+  backupId?: string;
+  id?: string;
+  dryRun?: boolean;
+  deleted?: boolean;
+  pinned?: boolean;
+  restored?: unknown;
+  removed?: unknown;
+  keptModified?: unknown;
+  alreadyAbsent?: unknown;
+  ledgerProtection?: string;
+}
+
+type BackupActionKind = 'restore' | 'delete' | 'pin';
+type BackupOutcome =
+  | { ok: true; action: BackupActionKind; result: BackupResultView }
+  | { ok: false; action: BackupActionKind; error: string };
+
 /** Which screen is showing; `menu` is the shell's main list. */
 type Screen =
   | 'menu'
@@ -139,7 +177,13 @@ type Screen =
   | 'uninstall-host'
   | 'uninstall-confirm'
   | 'uninstall-running'
-  | 'uninstall-done';
+  | 'uninstall-done'
+  | 'backup-host'
+  | 'backup-list'
+  | 'backup-restore-confirm'
+  | 'backup-delete-confirm'
+  | 'backup-running'
+  | 'backup-result';
 
 const hostLabel = (host: SetupHostChoice | undefined): string =>
   HOSTS.find((candidate) => candidate.value === host)?.label ?? '(none)';
@@ -360,6 +404,48 @@ const reviewDetailLines = (review: ReviewView): string[] => {
   return lines;
 };
 
+const toBackups = (result: unknown): BackupView[] => {
+  if (!Array.isArray(result)) return [];
+  const backups: BackupView[] = [];
+  for (const entry of result) {
+    const item = asObject(entry);
+    if (item === null) continue;
+    backups.push({
+      ...(asOptString(item.id) !== undefined ? { id: asOptString(item.id) } : {}),
+      ...(asOptString(item.host) !== undefined ? { host: asOptString(item.host) } : {}),
+      ...(asOptString(item.createdAt) !== undefined ? { createdAt: asOptString(item.createdAt) } : {}),
+      pinned: item.pinned === true,
+      fileCount: asCount(item.fileCount) ?? (Array.isArray(item.files) ? item.files.length : 0),
+    });
+  }
+  return backups;
+};
+
+const toBackupResult = (result: unknown): BackupResultView => {
+  const item = asObject(result);
+  if (item === null) return {};
+  const view: BackupResultView = {};
+  const host = asOptString(item.host);
+  if (host !== undefined) view.host = host;
+  const backupId = asOptString(item.backupId);
+  if (backupId !== undefined) view.backupId = backupId;
+  const id = asOptString(item.id);
+  if (id !== undefined) view.id = id;
+  if (typeof item.dryRun === 'boolean') view.dryRun = item.dryRun;
+  if (typeof item.deleted === 'boolean') view.deleted = item.deleted;
+  if (typeof item.pinned === 'boolean') view.pinned = item.pinned;
+  if (Array.isArray(item.restored) || typeof item.restored === 'number') view.restored = item.restored;
+  if (Array.isArray(item.removed) || typeof item.removed === 'number') view.removed = item.removed;
+  if (Array.isArray(item.keptModified) || typeof item.keptModified === 'number') view.keptModified = item.keptModified;
+  if (Array.isArray(item.alreadyAbsent) || typeof item.alreadyAbsent === 'number') view.alreadyAbsent = item.alreadyAbsent;
+  const ledgerProtection = asOptString(item.ledgerProtection);
+  if (ledgerProtection !== undefined) view.ledgerProtection = ledgerProtection;
+  return view;
+};
+
+/** How many destinations one restore lane names: an array's length, or the number itself. */
+const countOf = (value: unknown): number | undefined => (Array.isArray(value) ? value.length : asCount(value));
+
 const shortId = (id: string): string => (id.length > 8 ? id.slice(0, 8) : id);
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -393,6 +479,14 @@ export interface TuiAppProps {
   runReviews?: () => unknown;
   /** Runs one uninstall request. Injected by `runTui` (and by tests). */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
+  /** Loads one host's managed backups, newest first. Injected by `runTui` (and by tests). */
+  runListBackups?: (host: SetupHostChoice) => unknown;
+  /** Restores one managed backup. Injected by `runTui` (and by tests). */
+  runRestoreBackup?: (host: SetupHostChoice, backupId: string) => Promise<unknown>;
+  /** Deletes one managed backup. Injected by `runTui` (and by tests). */
+  runDeleteBackup?: (host: SetupHostChoice, backupId: string) => Promise<unknown>;
+  /** Pins or unpins one managed backup. Injected by `runTui` (and by tests). */
+  runSetBackupPinned?: (host: SetupHostChoice, backupId: string, pinned: boolean) => Promise<unknown>;
 }
 
 /** A footer line: the keys that do something on the current screen. */
@@ -448,30 +542,33 @@ function ResultPanel({
   title,
   ok,
   heading,
+  footer = 'enter return to the menu',
   children,
 }: {
   title: string;
   ok: boolean;
   heading: string;
+  footer?: string;
   children: ReactNode;
 }) {
   return (
     <Panel title={title}>
       <Text color={ok ? 'green' : 'red'}>{heading}</Text>
       {children}
-      <Keys>enter return to the menu</Keys>
+      <Keys>{footer}</Keys>
     </Panel>
   );
 }
 
 /**
  * The shell: a main menu plus the setup flow (host, components, review,
- * running, done), the read-only status, context, tasks and reviews screens
- * and the uninstall flow (host, confirm, running, done). One question per
+ * running, done), the read-only status, context, tasks and reviews screens,
+ * the backups flow (host, list, restore/delete confirm, running, done) and
+ * the uninstall flow (host, confirm, running, done). One question per
  * screen; Esc always goes
  * back one screen; a request runs only after an explicit confirm.
  */
-export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runTasks, runReviews, runUninstall }: TuiAppProps) {
+export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runTasks, runReviews, runUninstall, runListBackups, runRestoreBackup, runDeleteBackup, runSetBackupPinned }: TuiAppProps) {
   const { exit } = useApp();
   const [selected, setSelected] = useState(0);
   const [screen, setScreen] = useState<Screen>('menu');
@@ -495,6 +592,14 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
   const [reviewOffset, setReviewOffset] = useState(0);
   const [uninstallHostIndex, setUninstallHostIndex] = useState(0);
   const [uninstallOutcome, setUninstallOutcome] = useState<UninstallOutcome | null>(null);
+  const [backupHostIndex, setBackupHostIndex] = useState(0);
+  const [backups, setBackups] = useState<BackupView[] | null>(null);
+  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const [backupIndex, setBackupIndex] = useState(0);
+  const [backupOutcome, setBackupOutcome] = useState<BackupOutcome | null>(null);
+  const [backupAction, setBackupAction] = useState<BackupActionKind>('restore');
+  const [backupActionId, setBackupActionId] = useState('');
+  const [backupActionPinned, setBackupActionPinned] = useState(false);
 
   const leave = () => {
     onExit();
@@ -630,6 +735,80 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       );
   };
 
+  // Backups load like tasks and reviews: Promise.resolve().then(...) turns a
+  // synchronous throw into the rejection the error panel renders. The rows
+  // arrive newest-first from the service and are shown exactly as returned.
+  const refreshBackups = (host: SetupHostChoice = HOSTS[backupHostIndex].value) => {
+    if (runListBackups === undefined) {
+      setBackups(null);
+      setBackupsError('backups are not available in this build');
+      return;
+    }
+    setBackups(null);
+    setBackupsError(null);
+    Promise.resolve()
+      .then(() => runListBackups(host))
+      .then(
+        (result) => {
+          const list = toBackups(result);
+          setBackups(list);
+          // A refresh can shrink the list past the selection (a deleted row):
+          // clamp it onto the last surviving row instead of stranding it.
+          setBackupIndex((current) => Math.min(current, Math.max(0, list.length - 1)));
+        },
+        (error: unknown) => {
+          setBackups(null);
+          setBackupsError(errorMessage(error));
+        },
+      );
+  };
+
+  const startBackupAction = (action: BackupActionKind) => {
+    const backup = backups?.[backupIndex];
+    if (backup === undefined) return;
+    const host = HOSTS[backupHostIndex].value;
+    const backupId = backup.id ?? '';
+    const pinned = !(backup.pinned === true);
+    setBackupOutcome(null);
+    setBackupAction(action);
+    setBackupActionId(backupId);
+    setBackupActionPinned(pinned);
+    setScreen('backup-running');
+    // Like setup/uninstall, a synchronous throw becomes the rejection the
+    // result screen renders instead of escaping Ink's stdin handler.
+    Promise.resolve()
+      .then(() => {
+        if (action === 'restore') {
+          if (runRestoreBackup === undefined) throw new Error('backup restore is not available in this build');
+          return runRestoreBackup(host, backupId);
+        }
+        if (action === 'delete') {
+          if (runDeleteBackup === undefined) throw new Error('backup delete is not available in this build');
+          return runDeleteBackup(host, backupId);
+        }
+        if (runSetBackupPinned === undefined) throw new Error('backup pin is not available in this build');
+        return runSetBackupPinned(host, backupId, pinned);
+      })
+      .then(
+        (result) => {
+          setBackupOutcome({ ok: true, action, result: toBackupResult(result) });
+          // Refresh behind the result screen, so Enter back lands on the
+          // list as the action left it (pin flipped, deleted row gone).
+          refreshBackups(host);
+          setScreen('backup-result');
+        },
+        (error: unknown) => {
+          setBackupOutcome({ ok: false, action, error: errorMessage(error) });
+          setScreen('backup-result');
+        },
+      );
+  };
+
+  const backFromBackupResult = () => {
+    setBackupOutcome(null);
+    setScreen('backup-list');
+  };
+
   const backFromDone = () => {
     setOutcome(null);
     setDraft(EMPTY_DRAFT);
@@ -651,7 +830,7 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     const down = key.downArrow || input === 'j';
 
     // A running operation ignores every key: no cancel, no exit, no navigation.
-    if (screen === 'running' || screen === 'uninstall-running') return;
+    if (screen === 'running' || screen === 'uninstall-running' || screen === 'backup-running') return;
 
     if (screen === 'status') {
       if (input === 'r') refreshStatus();
@@ -738,6 +917,51 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       return;
     }
 
+    if (screen === 'backup-host') {
+      if (up || down) setBackupHostIndex((current) => (current + (up ? -1 : 1) + HOSTS.length) % HOSTS.length);
+      else if (key.return) {
+        setBackupIndex(0);
+        refreshBackups(HOSTS[backupHostIndex].value);
+        setScreen('backup-list');
+      } else if (back) setScreen('menu');
+      return;
+    }
+
+    if (screen === 'backup-list') {
+      if (backupsError !== null) {
+        if (input === 'r') refreshBackups();
+        else if (back) setScreen('backup-host');
+        return;
+      }
+      const count = backups?.length ?? 0;
+      if ((up || down) && count > 0) setBackupIndex((current) => (current + (up ? -1 : 1) + count) % count);
+      // r restores here (not refresh, as on the read-only lists): with nothing
+      // selected there is nothing to restore, so it refreshes instead.
+      else if (input === 'r' && count > 0) setScreen('backup-restore-confirm');
+      else if (input === 'r') refreshBackups();
+      else if (input === 'p' && count > 0) startBackupAction('pin');
+      else if (input === 'd' && count > 0) setScreen('backup-delete-confirm');
+      else if (back) setScreen('backup-host');
+      return;
+    }
+
+    if (screen === 'backup-restore-confirm') {
+      if (key.return) startBackupAction('restore');
+      else if (back) setScreen('backup-list');
+      return;
+    }
+
+    if (screen === 'backup-delete-confirm') {
+      if (key.return) startBackupAction('delete');
+      else if (back) setScreen('backup-list');
+      return;
+    }
+
+    if (screen === 'backup-result') {
+      if (key.return || back) backFromBackupResult();
+      return;
+    }
+
     if (screen === 'done') {
       if (key.return) backFromDone();
       return;
@@ -790,7 +1014,8 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       } else if (MENU_ITEMS[selected].label === 'Reviews') {
         refreshReviews();
         setScreen('reviews');
-      } else if (MENU_ITEMS[selected].label === 'Uninstall') setScreen('uninstall-host');
+      } else if (MENU_ITEMS[selected].label === 'Backups') setScreen('backup-host');
+      else if (MENU_ITEMS[selected].label === 'Uninstall') setScreen('uninstall-host');
     } else if (back || input === 'q') leave();
   });
 
@@ -1104,6 +1329,138 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     );
   };
 
+  const renderBackups = () => {
+    const host = HOSTS[backupHostIndex].value;
+    if (screen === 'backup-host') {
+      return (
+        <Panel title="Backups · host">
+          {HOSTS.map((candidate, index) => (
+            <Row key={candidate.value} active={index === backupHostIndex}>
+              {candidate.label}
+            </Row>
+          ))}
+          <Keys>↑/↓ or k/j move · enter select · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (screen === 'backup-running') {
+      const verb = backupAction === 'restore' ? 'Restoring' : backupAction === 'delete' ? 'Deleting' : backupActionPinned ? 'Pinning' : 'Unpinning';
+      return <RunningPanel title="Backups · running" label={`${verb} backup ${backupActionId} for ${hostLabel(host)}...`} />;
+    }
+    if (screen === 'backup-result') {
+      if (backupOutcome === null) return null;
+      const footer = 'enter return to the backups list · esc back';
+      if (!backupOutcome.ok) {
+        return (
+          <ResultPanel title="Backups · result" ok={false} heading="Backup action failed" footer={footer}>
+            <Text>{backupOutcome.error}</Text>
+            <Text dimColor>Fix the error above (a pinned backup must be unpinned before deleting) and try again.</Text>
+          </ResultPanel>
+        );
+      }
+      const result = backupOutcome.result;
+      const backupId = result.backupId ?? result.id ?? backupActionId;
+      if (backupOutcome.action === 'restore') {
+        const restored = countOf(result.restored);
+        const removed = countOf(result.removed);
+        const keptModified = countOf(result.keptModified);
+        const alreadyAbsent = countOf(result.alreadyAbsent);
+        return (
+          <ResultPanel title="Backups · result" ok heading="Restore complete" footer={footer}>
+            <Text>Backup: {backupId}</Text>
+            {result.dryRun ? <Text dimColor>Dry run: nothing was written.</Text> : null}
+            {restored !== undefined ? <Text>Restored: {restored}</Text> : null}
+            {removed !== undefined ? <Text>Removed: {removed}</Text> : null}
+            {keptModified !== undefined ? <Text>Kept modified: {keptModified}</Text> : null}
+            {alreadyAbsent !== undefined ? <Text>Already absent: {alreadyAbsent}</Text> : null}
+            {result.ledgerProtection === 'unavailable' ? (
+              <Text dimColor>Ledger protection unavailable: user-modified files could not be preserved by this restore.</Text>
+            ) : null}
+          </ResultPanel>
+        );
+      }
+      if (backupOutcome.action === 'delete') {
+        return (
+          <ResultPanel title="Backups · result" ok heading="Backup deleted" footer={footer}>
+            <Text>Deleted backup {backupId} for {hostLabel(host)}</Text>
+          </ResultPanel>
+        );
+      }
+      const pinned = result.pinned ?? backupActionPinned;
+      return (
+        <ResultPanel title="Backups · result" ok heading={pinned ? 'Backup pinned' : 'Backup unpinned'} footer={footer}>
+          <Text>{pinned ? 'Pinned' : 'Unpinned'} backup {backupId} for {hostLabel(host)}</Text>
+        </ResultPanel>
+      );
+    }
+    if (screen === 'backup-restore-confirm' || screen === 'backup-delete-confirm') {
+      const backup = backups?.[backupIndex];
+      if (backup === undefined) {
+        return (
+          <Panel title={screen === 'backup-restore-confirm' ? 'Backups · restore' : 'Backups · delete'}>
+            <Text dimColor>This backup is no longer available</Text>
+            <Keys>esc back</Keys>
+          </Panel>
+        );
+      }
+      const restore = screen === 'backup-restore-confirm';
+      return (
+        <Panel title={restore ? 'Backups · restore' : 'Backups · delete'}>
+          <Text>Backup: {backup.id || '(unnamed backup)'}</Text>
+          <Text>Host: {hostLabel(host)}</Text>
+          <Text>Files: {backup.fileCount ?? 0}</Text>
+          {restore ? (
+            <Text dimColor>
+              Destinations are overwritten from the backup. Files you modified since setup are kept untouched.
+            </Text>
+          ) : (
+            <Text dimColor>This permanently deletes the managed backup and its stored files. It cannot be undone.</Text>
+          )}
+          <Text dimColor>Press Enter to confirm, Esc to go back.</Text>
+          <Keys>enter confirm · esc back</Keys>
+        </Panel>
+      );
+    }
+    // backup-list
+    if (backupsError !== null) {
+      return (
+        <Panel title="Backups">
+          <Text color="red">Could not read the managed backups</Text>
+          <Text>{backupsError}</Text>
+          <Text dimColor>Check that the project path exists and is readable, then press r to retry.</Text>
+          <Keys>r retry · esc back</Keys>
+        </Panel>
+      );
+    }
+    if (backups === null) {
+      return (
+        <Panel title="Backups">
+          <Text dimColor>Loading...</Text>
+          <Keys>esc back</Keys>
+        </Panel>
+      );
+    }
+    if (backups.length === 0) {
+      return (
+        <Panel title="Backups">
+          <Text dimColor>(no managed backups)</Text>
+          <Keys>r refresh · esc back</Keys>
+        </Panel>
+      );
+    }
+    return (
+      <Panel title={`Backups · ${hostLabel(host)}`}>
+        {backups.map((backup, index) => (
+          <Row key={backup.id || index} active={index === backupIndex}>
+            {backup.id || '(unnamed backup)'} · {backup.createdAt ?? '(unknown date)'} · {backup.pinned === true ? 'pinned' : 'unpinned'} ·{' '}
+            {backup.fileCount ?? 0} file(s)
+          </Row>
+        ))}
+        <Keys>↑/↓ or k/j move · p pin/unpin · r restore · d delete · esc back</Keys>
+      </Panel>
+    );
+  };
+
   const renderSetup = () => {
     if (screen === 'host') {
       return (
@@ -1186,6 +1543,16 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     if (screen === 'reviews' || screen === 'review-detail') return renderReviews();
     if (screen === 'uninstall-host' || screen === 'uninstall-confirm' || screen === 'uninstall-running' || screen === 'uninstall-done') {
       return renderUninstall();
+    }
+    if (
+      screen === 'backup-host' ||
+      screen === 'backup-list' ||
+      screen === 'backup-restore-confirm' ||
+      screen === 'backup-delete-confirm' ||
+      screen === 'backup-running' ||
+      screen === 'backup-result'
+    ) {
+      return renderBackups();
     }
     return renderSetup();
   };

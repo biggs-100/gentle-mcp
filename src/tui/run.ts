@@ -11,6 +11,10 @@ import { createTaskService } from '../server/tasks.js';
 import {
   defaultCodegraphCommand,
   defaultEngramCommand,
+  deleteBackup,
+  listBackups,
+  restoreBackup,
+  setBackupPinned,
   setupHost,
   uninstallHost,
   type SetupOptions,
@@ -64,6 +68,14 @@ export interface RunTuiDeps {
   runReviews?: () => unknown;
   /** Runs one uninstall request; defaults to `uninstallHost` with the CLI's options. */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
+  /** Loads one host's managed backups; defaults to `listBackups` on this project. */
+  runListBackups?: (host: SetupHostChoice) => unknown;
+  /** Restores one managed backup; defaults to `restoreBackup` (never a dry run) on this project. */
+  runRestoreBackup?: (host: SetupHostChoice, backupId: string) => Promise<unknown>;
+  /** Deletes one managed backup; defaults to `deleteBackup` on this project. */
+  runDeleteBackup?: (host: SetupHostChoice, backupId: string) => Promise<unknown>;
+  /** Pins or unpins one managed backup; defaults to `setBackupPinned` on this project. */
+  runSetBackupPinned?: (host: SetupHostChoice, backupId: string, pinned: boolean) => Promise<unknown>;
 }
 
 /**
@@ -141,6 +153,13 @@ export async function runTui({
   // Uninstall takes the same options the CLI builds for its branch: the
   // project and entrypoint, with config and plugins dir left to their defaults.
   runUninstall = async (host) => uninstallHost(host, { projectPath, entrypoint, dryRun: false }),
+  // Backups take the same options the CLI `backup` branch builds when no
+  // config/plugins/backups-dir flags are given: just the project path, with
+  // every root left to its per-host default. Restore is never a dry run here.
+  runListBackups = (host) => listBackups(host, { projectPath }),
+  runRestoreBackup = async (host, backupId) => restoreBackup(host, { projectPath, backupId, dryRun: false }),
+  runDeleteBackup = async (host, backupId) => deleteBackup(host, { projectPath, backupId }),
+  runSetBackupPinned = async (host, backupId, pinned) => setBackupPinned(host, { projectPath, backupId, pinned }),
 }: RunTuiDeps = {}): Promise<number> {
   if (!stdin.isTTY || !stdout.isTTY) {
     process.stderr.write('gentle-mcp: the TUI needs an interactive terminal; use the setup flags instead\n');
@@ -161,6 +180,10 @@ export async function runTui({
       runTasks,
       runReviews,
       runUninstall,
+      runListBackups,
+      runRestoreBackup,
+      runDeleteBackup,
+      runSetBackupPinned,
     }),
     { stdin, stdout },
   );

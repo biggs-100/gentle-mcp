@@ -494,7 +494,7 @@ the variable is unset); the clone preference lives in project state.
 
 `node dist/cli.js tui` opens an interactive terminal UI built with
 [Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
-menu with Setup, Status, Context, Uninstall and Exit, moved with the arrow keys or
+menu with Setup, Status, Context, Tasks, Reviews, Backups, Uninstall and Exit, moved with the arrow keys or
 `k`/`j`, selected with Enter, and left with `q` or Escape. Setup runs a
 five-screen flow: pick the host (Claude Code or OpenCode), tick the components
 to register (Engram, CodeGraph, Context7) and optionally a dry run, review the
