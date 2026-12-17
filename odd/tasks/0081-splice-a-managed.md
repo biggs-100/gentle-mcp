@@ -9,7 +9,7 @@ R1 · "Splice a managed marker block into owned files, preserving user bytes"
 ## Done when
 
 ## Steps
-- [ ] T1 · Splice a managed marker block into owned files, preserving user bytes   R1 · S1
+- [x] T1 · Splice a managed marker block into owned files, preserving user bytes   R1 · S1 · tree:8c3e66827614a03c8376e8ad909adb84a373ac5b
 
 ## History
 L1 · "Splice a managed marker block into owned files, preserving user bytes"
