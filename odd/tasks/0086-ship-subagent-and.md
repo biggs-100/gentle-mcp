@@ -9,7 +9,7 @@ R1 · "Ship subagent and command component kinds from their trees"
 ## Done when
 
 ## Steps
-- [ ] T1 · Ship subagent and command component kinds from their trees   R1 · S1
+- [x] T1 · Ship subagent and command component kinds from their trees   R1 · S1 · tree:d24b8a852776ac547e0fa5423893d9c20bf372cb
 
 ## History
 L1 · "Ship subagent and command component kinds from their trees"
