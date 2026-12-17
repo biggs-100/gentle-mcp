@@ -34,7 +34,8 @@ const HOSTS: Array<{ value: SetupHostChoice; label: string }> = [
 
 /**
  * What the review screen summarizes and the run executes. `host` is chosen on
- * the first screen; the component flags and the dry-run flag default to off.
+ * the first screen; the component flags and the dry-run flag default to off,
+ * and `components` starts empty, which means the default (every shipped skill).
  */
 export interface SetupDraft {
   host?: SetupHostChoice;
@@ -42,9 +43,11 @@ export interface SetupDraft {
   codegraph: boolean;
   context7: boolean;
   dryRun: boolean;
+  /** Selected catalog component ids; empty means the default (all shipped skills). */
+  components: string[];
 }
 
-const EMPTY_DRAFT: SetupDraft = { engram: false, codegraph: false, context7: false, dryRun: false };
+const EMPTY_DRAFT: SetupDraft = { engram: false, codegraph: false, context7: false, dryRun: false, components: [] };
 
 /** The toggle rows of the components screen, in display order. */
 const COMPONENTS: Array<{ key: 'engram' | 'codegraph' | 'context7' | 'dryRun'; label: string }> = [
@@ -161,11 +164,23 @@ type BackupOutcome =
   | { ok: true; action: BackupActionKind; result: BackupResultView }
   | { ok: false; action: BackupActionKind; error: string };
 
+/**
+ * One catalog entry as the catalog picker reads it, structurally: the TUI
+ * never imports the server module, so the entry is only what the screen shows
+ * (id, human name, description) and every field but the id is optional.
+ */
+export interface CatalogEntryView {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
 /** Which screen is showing; `menu` is the shell's main list. */
 type Screen =
   | 'menu'
   | 'host'
   | 'components'
+  | 'skills'
   | 'review'
   | 'running'
   | 'done'
@@ -405,6 +420,28 @@ const reviewDetailLines = (review: ReviewView): string[] => {
   return lines;
 };
 
+/**
+ * The catalog entries the picker lists, coerced at the seam like tasks and
+ * backups: an entry without an id names nothing selectable and is dropped, and
+ * a missing name or description simply renders absent.
+ */
+const toCatalog = (result: unknown): CatalogEntryView[] => {
+  if (!Array.isArray(result)) return [];
+  const entries: CatalogEntryView[] = [];
+  for (const entry of result) {
+    const item = asObject(entry);
+    if (item === null) continue;
+    const id = asOptString(item.id);
+    if (id === undefined) continue;
+    entries.push({
+      id,
+      ...(asOptString(item.name) !== undefined ? { name: asOptString(item.name) } : {}),
+      ...(asOptString(item.description) !== undefined ? { description: asOptString(item.description) } : {}),
+    });
+  }
+  return entries;
+};
+
 const toBackups = (result: unknown): BackupView[] => {
   if (!Array.isArray(result)) return [];
   const backups: BackupView[] = [];
@@ -478,6 +515,8 @@ export interface TuiAppProps {
   runTasks?: () => unknown;
   /** Loads the project reviews (list rows plus their findings). Injected by `runTui` (and by tests). */
   runReviews?: () => unknown;
+  /** Loads the shipped component catalog for the setup picker. Injected by `runTui` (and by tests). */
+  runComponents?: () => unknown;
   /** Runs one uninstall request. Injected by `runTui` (and by tests). */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
   /** Loads one host's managed backups, newest first. Injected by `runTui` (and by tests). */
@@ -562,19 +601,22 @@ function ResultPanel({
 }
 
 /**
- * The shell: a main menu plus the setup flow (host, components, review,
- * running, done), the read-only status, context, tasks and reviews screens,
- * the backups flow (host, list, restore/delete confirm, running, done) and
- * the uninstall flow (host, confirm, running, done). One question per
- * screen; Esc always goes
+ * The shell: a main menu plus the setup flow (host, components, skills,
+ * review, running, done), the read-only status, context, tasks and reviews
+ * screens, the backups flow (host, list, restore/delete confirm, running,
+ * done) and the uninstall flow (host, confirm, running, done). One question
+ * per screen; Esc always goes
  * back one screen; a request runs only after an explicit confirm.
  */
-export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runTasks, runReviews, runUninstall, runListBackups, runRestoreBackup, runDeleteBackup, runSetBackupPinned }: TuiAppProps) {
+export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, runStatus, runContext, runTasks, runReviews, runComponents, runUninstall, runListBackups, runRestoreBackup, runDeleteBackup, runSetBackupPinned }: TuiAppProps) {
   const { exit } = useApp();
   const [selected, setSelected] = useState(0);
   const [screen, setScreen] = useState<Screen>('menu');
   const [hostIndex, setHostIndex] = useState(0);
   const [componentIndex, setComponentIndex] = useState(0);
+  const [catalog, setCatalog] = useState<CatalogEntryView[] | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogIndex, setCatalogIndex] = useState(0);
   const [reviewIndex, setReviewIndex] = useState(0);
   const [draft, setDraft] = useState<SetupDraft>(EMPTY_DRAFT);
   const [outcome, setOutcome] = useState<SetupOutcome | null>(null);
@@ -714,6 +756,32 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       );
   };
 
+  // The catalog loads like tasks and reviews: Promise.resolve().then(...)
+  // turns a synchronous throw into the rejection the error panel renders. The
+  // pointer clamps onto the trailing "Continue" row when the list shrinks.
+  const refreshComponents = () => {
+    if (runComponents === undefined) {
+      setCatalog(null);
+      setCatalogError('components are not available in this build');
+      return;
+    }
+    setCatalog(null);
+    setCatalogError(null);
+    Promise.resolve()
+      .then(() => runComponents())
+      .then(
+        (result) => {
+          const list = toCatalog(result);
+          setCatalog(list);
+          setCatalogIndex((current) => Math.min(current, list.length));
+        },
+        (error: unknown) => {
+          setCatalog(null);
+          setCatalogError(errorMessage(error));
+        },
+      );
+  };
+
   const startUninstall = (host: SetupHostChoice) => {
     setUninstallOutcome(null);
     setScreen('uninstall-running');
@@ -815,6 +883,7 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
     setDraft(EMPTY_DRAFT);
     setHostIndex(0);
     setComponentIndex(0);
+    setCatalogIndex(0);
     setReviewIndex(0);
     setScreen('menu');
   };
@@ -983,9 +1052,42 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
         const toggle = COMPONENTS[componentIndex].key;
         setDraft((current) => ({ ...current, [toggle]: !current[toggle] }));
       } else if (key.return) {
-        setReviewIndex(0);
-        setScreen('review');
+        setCatalogIndex(0);
+        refreshComponents();
+        setScreen('skills');
       } else if (back) setScreen('host');
+      return;
+    }
+
+    if (screen === 'skills') {
+      if (catalogError !== null) {
+        if (input === 'r') refreshComponents();
+        else if (back) setScreen('components');
+        return;
+      }
+      if (catalog === null) {
+        if (back) setScreen('components');
+        return;
+      }
+      // The rows are the catalog entries plus one trailing "Continue to review".
+      const rows = catalog.length + 1;
+      if (up || down) setCatalogIndex((current) => (current + (up ? -1 : 1) + rows) % rows);
+      else if (key.return || input === ' ') {
+        if (catalogIndex >= catalog.length) {
+          if (key.return) {
+            setReviewIndex(0);
+            setScreen('review');
+          }
+        } else {
+          const id = catalog[catalogIndex].id;
+          setDraft((current) => ({
+            ...current,
+            components: current.components.includes(id)
+              ? current.components.filter((entry) => entry !== id)
+              : [...current.components, id],
+          }));
+        }
+      } else if (back) setScreen('components');
       return;
     }
 
@@ -993,8 +1095,8 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
       if (up || down) setReviewIndex((current) => (current + (up ? -1 : 1) + REVIEW_ACTIONS.length) % REVIEW_ACTIONS.length);
       else if (key.return) {
         if (reviewIndex === 0) startSetup();
-        else setScreen('components');
-      } else if (back) setScreen('components');
+        else setScreen('skills');
+      } else if (back) setScreen('skills');
       return;
     }
 
@@ -1487,6 +1589,50 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
         </Panel>
       );
     }
+    if (screen === 'skills') {
+      if (catalogError !== null) {
+        return (
+          <Panel title="Setup · skills">
+            <Text color="red">Could not read the component catalog</Text>
+            <Text>{catalogError}</Text>
+            <Text dimColor>Check that the skills directory is readable, then press r to retry.</Text>
+            <Keys>r retry · esc back</Keys>
+          </Panel>
+        );
+      }
+      if (catalog === null) {
+        return (
+          <Panel title="Setup · skills">
+            <Text dimColor>Loading...</Text>
+            <Keys>esc back</Keys>
+          </Panel>
+        );
+      }
+      const header = `Selected: ${draft.components.length} · none selected means the default (all shipped skills)`;
+      if (catalog.length === 0) {
+        return (
+          <Panel title="Setup · skills">
+            <Text dimColor>{header}</Text>
+            <Text dimColor>(no components in the catalog)</Text>
+            <Row active>Continue to review</Row>
+            <Keys>enter continue · esc back</Keys>
+          </Panel>
+        );
+      }
+      return (
+        <Panel title="Setup · skills">
+          <Text dimColor>{header}</Text>
+          {catalog.map((entry, index) => (
+            <Row key={entry.id} active={index === catalogIndex}>
+              [{draft.components.includes(entry.id) ? 'x' : ' '}] {entry.name ?? entry.id}
+              {entry.description !== undefined ? ` · ${entry.description}` : ''}
+            </Row>
+          ))}
+          <Row active={catalogIndex === catalog.length}>Continue to review</Row>
+          <Keys>↑/↓ or k/j move · space/enter toggle · enter continue · esc back</Keys>
+        </Panel>
+      );
+    }
     if (screen === 'review') {
       return (
         <Panel title="Setup · review">
@@ -1496,6 +1642,7 @@ export function TuiApp({ version, onExit, projectPath, entrypoint, runSetup, run
           <Text>Register Engram: {yesNo(draft.engram)}</Text>
           <Text>Register CodeGraph: {yesNo(draft.codegraph)}</Text>
           <Text>Register Context7: {yesNo(draft.context7)}</Text>
+          <Text>Components: {draft.components.length > 0 ? draft.components.join(', ') : 'default: all shipped skills'}</Text>
           <Text>Dry run: {yesNo(draft.dryRun)}</Text>
           <Box marginTop={1} flexDirection="column">
             {REVIEW_ACTIONS.map((action, index) => (

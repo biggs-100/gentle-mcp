@@ -13,7 +13,12 @@ import { VERSION } from '../../dist/version.js';
  * instance plus a `waitFor` bound to its latest committed frame.
  */
 async function renderApp(props: Partial<Omit<TuiAppProps, 'version'>> = {}) {
-  const instance = render(createElement(TuiApp, { version: '1.2.0', onExit: () => {}, ...props }));
+  // The catalog picker sits between components and review; most tests do not
+  // care about it, so the default fake catalog is empty and a test that does
+  // injects its own loader.
+  const instance = render(
+    createElement(TuiApp, { version: '1.2.0', onExit: () => {}, runComponents: () => [], ...props }),
+  );
   const lastFrame = () => instance.lastFrame() ?? '';
   // Ink parses input on its own stream events and commits frames asynchronously,
   // so poll the predicate instead of sleeping a fixed amount: fast when the frame
@@ -75,6 +80,16 @@ async function pickHost(
   }
   stdin.write('\r');
   await waitFor((frame) => frame.includes('Register Engram'));
+}
+
+/** From the components screen: Enter opens the catalog picker, Enter continues to review (empty catalog). */
+async function continueToReview(
+  stdin: { write: (data: string) => void },
+  waitFor: (predicate: (frame: string) => boolean) => Promise<string>,
+) {
+  stdin.write('\r');
+  await waitFor((frame) => frame.includes('Setup · skills'));
+  stdin.write('\r');
 }
 
 describe('TUI app shell', () => {
@@ -159,8 +174,9 @@ describe('Setup flow', () => {
     stdin.write(' ');
     await waitFor((frame) => frame.includes('[x] Register Engram'));
 
-    // Enter moves to the review screen, which shows the COMPLETE request.
-    stdin.write('\r');
+    // Enter moves to the review screen (through the catalog picker), which
+    // shows the COMPLETE request.
+    await continueToReview(stdin, waitFor);
     const review = await waitFor((frame) => frame.includes('Host: OpenCode'));
     assert.ok(review.includes('Register Engram: yes'), `review must show the Engram toggle; frame:\n${review}`);
     assert.ok(review.includes('Register CodeGraph: no'), `review must show the CodeGraph toggle; frame:\n${review}`);
@@ -172,7 +188,7 @@ describe('Setup flow', () => {
     // Enter on "Run setup" is the confirm.
     stdin.write('\r');
     const done = await waitFor((frame) => frame.includes('Setup complete'));
-    assert.deepEqual(calls, [{ host: 'opencode', engram: true, codegraph: false, context7: false, dryRun: false }]);
+    assert.deepEqual(calls, [{ host: 'opencode', engram: true, codegraph: false, context7: false, dryRun: false, components: [] }]);
     for (const line of [
       FAKE_RESULT.configPath,
       FAKE_RESULT.pluginPath,
@@ -202,12 +218,12 @@ describe('Setup flow', () => {
     await waitFor((frame) => pointerLine(frame, 'Pi') !== undefined);
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Register Engram'));
-    stdin.write('\r');
+    await continueToReview(stdin, waitFor);
     const review = await waitFor((frame) => frame.includes('Host: Pi'));
     assert.ok(review.includes('Host: Pi'), `review must show the Pi host; frame:\n${review}`);
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Setup complete'));
-    assert.deepEqual(calls, [{ host: 'pi', engram: false, codegraph: false, context7: false, dryRun: false }], 'picking Pi must reach runSetup as host pi');
+    assert.deepEqual(calls, [{ host: 'pi', engram: false, codegraph: false, context7: false, dryRun: false, components: [] }], 'picking Pi must reach runSetup as host pi');
   });
 
   test('a rejected runSetup shows the error and what to do next', async () => {
@@ -218,7 +234,7 @@ describe('Setup flow', () => {
     });
     await openHostPicker(stdin, waitFor);
     await pickHost(stdin, waitFor, 'Claude Code');
-    stdin.write('\r');
+    await continueToReview(stdin, waitFor);
     await waitFor((frame) => frame.includes('Run setup'));
     stdin.write('\r');
 
@@ -236,7 +252,7 @@ describe('Setup flow', () => {
     });
     await openHostPicker(stdin, waitFor);
     await pickHost(stdin, waitFor, 'Claude Code');
-    stdin.write('\r');
+    await continueToReview(stdin, waitFor);
     await waitFor((frame) => frame.includes('Run setup'));
     stdin.write('\r');
 
@@ -262,7 +278,7 @@ describe('Setup flow', () => {
     });
     await openHostPicker(stdin, waitFor);
     await pickHost(stdin, waitFor, 'Claude Code');
-    stdin.write('\r');
+    await continueToReview(stdin, waitFor);
     await waitFor((frame) => frame.includes('Run setup'));
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Running setup for Claude Code'));
@@ -281,13 +297,17 @@ describe('Setup flow', () => {
     await waitFor((frame) => frame.includes('Uninstall'));
   });
 
-  test('Esc goes back one screen: review -> components -> host', async () => {
+  test('Esc goes back one screen: review -> skills -> components -> host', async () => {
     const { stdin, waitFor } = await renderApp();
     await openHostPicker(stdin, waitFor);
     await pickHost(stdin, waitFor, 'Claude Code');
     stdin.write('\r');
+    await waitFor((frame) => frame.includes('Setup · skills'));
+    stdin.write('\r');
     await waitFor((frame) => frame.includes('Host: Claude Code'));
 
+    stdin.write('\u001B');
+    await waitFor((frame) => frame.includes('Setup · skills'));
     stdin.write('\u001B');
     await waitFor((frame) => frame.includes('[ ] Register Engram'));
     stdin.write('\u001B');
@@ -302,7 +322,7 @@ describe('Setup flow', () => {
     await pickHost(stdin, waitFor, 'OpenCode');
     stdin.write(' ');
     await waitFor((frame) => frame.includes('[x] Register Engram'));
-    stdin.write('\r');
+    await continueToReview(stdin, waitFor);
     await waitFor((frame) => frame.includes('Host: OpenCode'));
     stdin.write('\r');
     await waitFor((frame) => frame.includes('Setup complete'));
@@ -314,6 +334,94 @@ describe('Setup flow', () => {
     await waitFor((frame) => pointerLine(frame, 'Claude Code') !== undefined);
     stdin.write('\r');
     await waitFor((frame) => frame.includes('[ ] Register Engram'));
+  });
+});
+
+describe('Setup · catalog picker', () => {
+  const FAKE_CATALOG = [
+    { id: 'skill/alpha', kind: 'skill', name: 'Alpha skill', description: 'Does the alpha thing', assets: ['skills/alpha'] },
+    { id: 'skill/beta', kind: 'skill', name: 'Beta skill', description: 'Does the beta thing', assets: ['skills/beta'] },
+  ];
+
+  /** Open Setup, pick Claude Code and land on the catalog picker. */
+  async function openCatalogPicker(runComponents: () => unknown = () => FAKE_CATALOG) {
+    const view = await renderApp({ runComponents });
+    await openHostPicker(view.stdin, view.waitFor);
+    await pickHost(view.stdin, view.waitFor, 'Claude Code');
+    view.stdin.write('\r');
+    await view.waitFor((frame) => frame.includes('Setup · skills'));
+    return view;
+  }
+
+  test('the picker lists the catalog entries from the injected loader with their name, description and the selection count', async () => {
+    const { waitFor } = await openCatalogPicker();
+    const frame = await waitFor((current) => current.includes('Alpha skill'));
+    assert.ok(frame.includes('Does the alpha thing'), `the picker must show the description; frame:\n${frame}`);
+    assert.ok(frame.includes('Beta skill'), `every entry must list; frame:\n${frame}`);
+    assert.ok(frame.includes('Does the beta thing'), `every description must list; frame:\n${frame}`);
+    assert.ok(frame.includes('Selected: 0'), `the header must count the selection; frame:\n${frame}`);
+    assert.ok(frame.includes('default (all shipped skills)'), `the header must say none means the default; frame:\n${frame}`);
+  });
+
+  test('space selects an entry and Enter deselects it, the header counting each change', async () => {
+    const view = await openCatalogPicker();
+    await view.waitFor((current) => current.includes('[ ] Alpha skill'));
+    view.stdin.write(' ');
+    let frame = await view.waitFor((current) => current.includes('[x] Alpha skill'));
+    assert.ok(frame.includes('Selected: 1'), `a selected entry must count; frame:\n${frame}`);
+    view.stdin.write('\r');
+    frame = await view.waitFor((current) => current.includes('[ ] Alpha skill'));
+    assert.ok(frame.includes('Selected: 0'), `a deselected entry must stop counting; frame:\n${frame}`);
+  });
+
+  test('the review screen lists the selected component ids', async () => {
+    const view = await openCatalogPicker();
+    await view.waitFor((current) => current.includes('Alpha skill'));
+    view.stdin.write(' ');
+    await view.waitFor((current) => current.includes('[x] Alpha skill'));
+    view.stdin.write('j');
+    await view.waitFor((current) => pointerLine(current, 'Beta skill') !== undefined);
+    view.stdin.write(' ');
+    await view.waitFor((current) => current.includes('[x] Beta skill'));
+    view.stdin.write('j');
+    await view.waitFor((current) => pointerLine(current, 'Continue to review') !== undefined);
+    view.stdin.write('\r');
+    const review = await view.waitFor((current) => current.includes('Setup · review'));
+    assert.ok(review.includes('Components: skill/alpha, skill/beta'), `review must list the selected ids; frame:\n${review}`);
+  });
+
+  test('the review screen says the default when no component is selected', async () => {
+    const view = await openCatalogPicker();
+    await view.waitFor((current) => current.includes('Continue to review'));
+    view.stdin.write('j');
+    view.stdin.write('j');
+    await view.waitFor((current) => pointerLine(current, 'Continue to review') !== undefined);
+    view.stdin.write('\r');
+    const review = await view.waitFor((current) => current.includes('Setup · review'));
+    assert.ok(review.includes('Components: default: all shipped skills'), `review must name the default; frame:\n${review}`);
+  });
+
+  test('an empty catalog says so plainly and still continues to review', async () => {
+    const view = await openCatalogPicker(() => []);
+    const frame = await view.waitFor((current) => current.includes('no components in the catalog'));
+    assert.ok(frame.includes('Continue to review'), `an empty catalog must still offer the way forward; frame:\n${frame}`);
+    view.stdin.write('\r');
+    await view.waitFor((current) => current.includes('Setup · review'));
+  });
+
+  test('a throwing loader shows the error panel, and r retries', async () => {
+    let calls = 0;
+    const view = await openCatalogPicker(() => {
+      calls += 1;
+      if (calls === 1) throw new Error('skills tree unreadable');
+      return FAKE_CATALOG;
+    });
+    const errorFrame = await view.waitFor((current) => current.includes('skills tree unreadable'));
+    assert.ok(errorFrame.includes('Could not read the component catalog'), `the error needs a heading; frame:\n${errorFrame}`);
+    assert.ok(errorFrame.includes('press r to retry'), `the error must hint that r retries; frame:\n${errorFrame}`);
+    view.stdin.write('r');
+    await view.waitFor((current) => current.includes('Alpha skill'));
+    assert.equal(calls, 2, 'r must retry after a load error');
   });
 });
 
@@ -1326,6 +1434,7 @@ describe('runTui', () => {
     const fakeRunContext = () => ({ text: 'fake context' });
     const fakeRunTasks = () => [];
     const fakeRunReviews = () => [];
+    const fakeRunComponents = () => [];
     const fakeRunUninstall = async () => ({});
     const fakeRunListBackups = () => [];
     const fakeRunRestoreBackup = async () => ({});
@@ -1342,6 +1451,7 @@ describe('runTui', () => {
       runContext: fakeRunContext,
       runTasks: fakeRunTasks,
       runReviews: fakeRunReviews,
+      runComponents: fakeRunComponents,
       runUninstall: fakeRunUninstall,
       runListBackups: fakeRunListBackups,
       runRestoreBackup: fakeRunRestoreBackup,
@@ -1359,6 +1469,7 @@ describe('runTui', () => {
     assert.equal(captured.props.runContext, fakeRunContext, 'the injected runContext must reach the app');
     assert.equal(captured.props.runTasks, fakeRunTasks, 'the injected runTasks must reach the app');
     assert.equal(captured.props.runReviews, fakeRunReviews, 'the injected runReviews must reach the app');
+    assert.equal(captured.props.runComponents, fakeRunComponents, 'the injected runComponents must reach the app');
     assert.equal(captured.props.runUninstall, fakeRunUninstall, 'the injected runUninstall must reach the app');
     assert.equal(captured.props.runListBackups, fakeRunListBackups, 'the injected runListBackups must reach the app');
     assert.equal(captured.props.runRestoreBackup, fakeRunRestoreBackup, 'the injected runRestoreBackup must reach the app');
@@ -1366,5 +1477,23 @@ describe('runTui', () => {
     assert.equal(captured.props.runSetBackupPinned, fakeRunSetBackupPinned, 'the injected runSetBackupPinned must reach the app');
     captured.props.onExit();
     assert.equal(unmounted, 1, 'the Exit path must actually tear the app down');
+  });
+
+  test('optionsForDraft forwards the selected components and leaves an empty selection undefined', async () => {
+    const { optionsForDraft } = await import('../../dist/tui/run.js');
+    assert.equal(typeof optionsForDraft, 'function', 'run.ts must expose the draft-to-options mapping');
+    const draft: SetupDraft = { host: 'claude', engram: false, codegraph: false, context7: false, dryRun: true, components: [] };
+    const plain = optionsForDraft(draft, '/work/project', '/work/dist/index.js');
+    assert.equal(plain.componentSelection, undefined, 'none selected means the default, not an empty selection');
+    assert.equal(plain.projectPath, '/work/project');
+    assert.equal(plain.entrypoint, '/work/dist/index.js');
+    assert.equal(plain.dryRun, true);
+
+    const selected = optionsForDraft(
+      { ...draft, components: ['skill/alpha', 'skill/beta'] },
+      '/work/project',
+      '/work/dist/index.js',
+    );
+    assert.deepEqual(selected.componentSelection, ['skill/alpha', 'skill/beta']);
   });
 });

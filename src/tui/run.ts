@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 
 import { JsonStateStore } from '../adapters/json-state-store.js';
+import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { buildContextText } from '../server/context.js';
 import { createReviewService } from '../server/review.js';
 import { summarizeStatus } from '../server/status.js';
@@ -13,6 +14,7 @@ import {
   defaultEngramCommand,
   deleteBackup,
   listBackups,
+  repoRootDir,
   restoreBackup,
   setBackupPinned,
   setupHost,
@@ -26,8 +28,11 @@ import { TuiApp, type SetupDraft, type SetupHostChoice } from './app.js';
  * Build the SetupOptions for one TUI request: exactly what the CLI builds
  * from its flags (same defaults, same preflight order), so the TUI and
  * `gentle-mcp setup <host>` register the same thing.
+ *
+ * Exported for the TUI test: the mapping from the draft to the setup options
+ * (including `componentSelection`) is the seam the CLI parity is judged on.
  */
-function optionsForDraft(draft: SetupDraft, projectPath: string, entrypoint: string): SetupOptions {
+export function optionsForDraft(draft: SetupDraft, projectPath: string, entrypoint: string): SetupOptions {
   const opts: SetupOptions = {
     projectPath,
     entrypoint,
@@ -44,6 +49,9 @@ function optionsForDraft(draft: SetupDraft, projectPath: string, entrypoint: str
     opts.codegraphCommand = defaultCodegraphCommand();
   }
   if (draft.context7) opts.registerContext7 = true;
+  // The picker's selection narrows the shipped catalog; an empty selection is
+  // the default (every shipped skill), exactly what an omitted option means.
+  if (draft.components.length > 0) opts.componentSelection = draft.components;
   return opts;
 }
 
@@ -66,6 +74,8 @@ export interface RunTuiDeps {
   runTasks?: () => unknown;
   /** Loads the reviews view data; defaults to the review service's list+get payloads on this project. */
   runReviews?: () => unknown;
+  /** Loads the shipped component catalog; defaults to the adapter loader over `<repo>/skills`. */
+  runComponents?: () => unknown;
   /** Runs one uninstall request; defaults to `uninstallHost` with the CLI's options. */
   runUninstall?: (host: SetupHostChoice) => Promise<unknown>;
   /** Loads one host's managed backups; defaults to `listBackups` on this project. */
@@ -150,6 +160,12 @@ export async function runTui({
       };
     });
   },
+  // The same shipped catalog the CLI reads for --component: the repository
+  // root two levels up from this built file, with skills/ under it.
+  runComponents = () => {
+    const repoRoot = repoRootDir();
+    return loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+  },
   // Uninstall takes the same options the CLI builds for its branch: the
   // project and entrypoint, with config and plugins dir left to their defaults.
   runUninstall = async (host) => uninstallHost(host, { projectPath, entrypoint, dryRun: false }),
@@ -179,6 +195,7 @@ export async function runTui({
       runContext,
       runTasks,
       runReviews,
+      runComponents,
       runUninstall,
       runListBackups,
       runRestoreBackup,

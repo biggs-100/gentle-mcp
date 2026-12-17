@@ -510,8 +510,10 @@ the variable is unset); the clone preference lives in project state.
 [Ink](https://github.com/vadimdemedes/ink) (React for CLIs): a navigable main
 menu with Setup, Status, Context, Tasks, Reviews, Backups, Uninstall and Exit, moved with the arrow keys or
 `k`/`j`, selected with Enter, and left with `q` or Escape. Setup runs a
-five-screen flow: pick the host (Claude Code, OpenCode or Pi), tick the components
-to register (Engram, CodeGraph, Context7) and optionally a dry run, review the
+six-screen flow: pick the host (Claude Code, OpenCode or Pi), tick the components
+to register (Engram, CodeGraph, Context7) and optionally a dry run, pick skills
+from the shipped catalog (space or Enter toggles an entry; selecting none keeps
+the default, every shipped skill), review the
 complete request, confirm, and read the result. The review screen is the only
 place that executes: nothing is written before its explicit confirm, and the
 running screen ignores every key (a setup cannot be cancelled halfway). The
