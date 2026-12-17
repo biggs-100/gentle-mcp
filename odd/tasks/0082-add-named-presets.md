@@ -9,7 +9,7 @@ R1 · "Add named presets that expand to explicit component selections"
 ## Done when
 
 ## Steps
-- [ ] T1 · Add named presets that expand to explicit component selections   R1 · S1
+- [x] T1 · Add named presets that expand to explicit component selections   R1 · S1 · tree:551f3f1555e638546ec9be2b40a9b9a8138629a9
 
 ## History
 L1 · "Add named presets that expand to explicit component selections"
