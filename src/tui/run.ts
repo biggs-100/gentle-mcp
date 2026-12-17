@@ -167,6 +167,8 @@ export async function runTui({
     return loadComponentCatalog({
       skillsRoot: join(repoRoot, 'skills'),
       personasRoot: join(repoRoot, 'personas'),
+      subagentsRoot: join(repoRoot, 'subagents'),
+      commandsRoot: join(repoRoot, 'commands'),
       rootDir: repoRoot,
     });
   },

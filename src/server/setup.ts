@@ -30,7 +30,7 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
-import { ComponentSelectionError, deliverableKinds, expandPreset, resolvePreset, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
+import { ComponentSelectionError, componentId, deliverableKinds, expandPreset, resolvePreset, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
 import { loadComponentCatalog, loadComponentPresets } from '../adapters/component-catalog.js';
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import {
@@ -153,6 +153,8 @@ export interface SetupResult {
 }
 
 const DEFAULT_CONTEXT7_URL = 'https://mcp.context7.com/mcp';
+/** The workflow skill's catalog id: setup reports its copied files by name. */
+const WORKFLOW_COMPONENT = componentId('skill', 'workflow');
 
 /**
  * The per-host adapter registry (feature 0061, ADR 0043). Setup
@@ -588,6 +590,10 @@ export interface BackupServiceOptions {
   pluginsDir?: string;
   /** Skills root setup copies into; defaults to `<configDir>/skills`, as in setup. */
   skillsDir?: string;
+  /** Subagents directory setup copies into; defaults to the host layout's, as in setup. */
+  subagentsDir?: string;
+  /** Commands directory setup copies into; defaults to the host layout's, as in setup. */
+  commandsDir?: string;
   /** Root holding the per-host backup directories; defaults beside the host config. */
   backupsDir?: string;
   store?: StateStore;
@@ -648,6 +654,8 @@ function layoutFor(host: HostKind, opts: BackupServiceOptions) {
     configPath: opts.configPath,
     pluginsDir: opts.pluginsDir,
     skillsDir: opts.skillsDir,
+    subagentsDir: opts.subagentsDir,
+    commandsDir: opts.commandsDir,
     backupsDir: opts.backupsDir,
   });
 }
@@ -1225,9 +1233,10 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // Component selection (feature 0078): validated against this host's
   // capabilities BEFORE the transaction reads or writes anything, so an
   // unknown, duplicated or undeliverable id leaves the machine untouched.
-  // The catalog is the shipped skills and personas trees; a selection narrows
-  // which of its entries are delivered, never how a skill's files are copied.
-  let selectedSkills: ReadonlySet<string> | undefined;
+  // The catalog is the shipped skills, personas, subagents and commands trees;
+  // a selection narrows which of its entries are delivered, never how a
+  // component's files are copied.
+  let selectedComponentSet: ReadonlySet<ComponentId> | undefined;
   let selectedComponents: ComponentId[] | undefined;
   // Personas are not owned files: they are managed blocks inside the host's
   // instruction file, planned separately below.
@@ -1243,6 +1252,8 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     const catalog = loadComponentCatalog({
       skillsRoot: join(repoRoot, 'skills'),
       personasRoot: join(repoRoot, 'personas'),
+      subagentsRoot: join(repoRoot, 'subagents'),
+      commandsRoot: join(repoRoot, 'commands'),
       rootDir: repoRoot,
     });
     const presets = loadComponentPresets(catalog);
@@ -1269,7 +1280,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     // Explicit ids stay strict: validateSelection still refuses an
     // undeliverable explicit component with the typed error.
     const expanded = validateSelection(catalog, selection, capabilities);
-    selectedSkills = new Set(expanded.map((entry) => entry.name));
+    selectedComponentSet = new Set(expanded.map((entry) => entry.id));
     selectedComponents = [...new Set(expanded.map((entry) => entry.id))].sort();
     // The persona text is read now, once, from the shipped asset: the same
     // text the managed block records and sync later refreshes against.
@@ -1306,17 +1317,21 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     configChanged ||= plan.changed;
   }
   const ownedPlans = adapter.planOwnedFiles(layout, entrypoint, repoRootDir());
-  // A component selection narrows only the skill plans: the host plugin is not
-  // a catalog component and keeps installing as today. Filtering here (one
-  // skill group per plan) is the same planning the adapters already do, so no
+  // A component selection narrows only the component plans: the host plugin is
+  // not a catalog component and keeps installing as today. Filtering here (one
+  // component per plan) is the same planning the adapters already do, so no
   // copy mechanism is duplicated.
   const selectedOwnedPlans =
-    selectedSkills === undefined
+    selectedComponentSet === undefined
       ? ownedPlans
       : ownedPlans.filter(
-          (file) => file.kind !== 'skill' || (file.skill !== undefined && selectedSkills.has(file.skill)),
+          (file) => file.kind === 'plugin' || (file.component !== undefined && selectedComponentSet.has(file.component)),
         );
   const plugin = selectedOwnedPlans.find((file) => file.kind === 'plugin');
+  // Every wholesale file the run writes: skills, subagents and commands. The
+  // plugin has its own path/snapshot handling, and `skillPlan` stays the
+  // skill-only view the result reports.
+  const wholesalePlan = selectedOwnedPlans.filter((file) => file.kind !== 'plugin');
   const skillPlan = selectedOwnedPlans.filter((file) => file.kind === 'skill');
   // Files setup owns wholesale — copied whole, never merged into shared
   // state: the plugin copy and every copied skill file on hosts that
@@ -1374,7 +1389,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     ...(context7Url !== undefined ? { context7Url } : {}),
       ...(skillPlan.length > 0
         ? {
-            workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path),
+            workflowSkillPaths: skillPlan.filter((file) => file.component === WORKFLOW_COMPONENT).map((file) => file.path),
             skillPaths: skillPlan.map((file) => file.path),
           }
         : {}),
@@ -1446,7 +1461,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     const snapshotDestinations: SnapshotDestination[] = [
       ...(configChanged ? [{ path: configPath, existed: existing.exists }] : []),
       ...(plugin?.changed ? [{ path: plugin.path, existed: plugin.previous !== undefined }] : []),
-      ...skillPlan.filter((file) => file.changed).map((file) => ({ path: file.path, existed: file.previous !== undefined })),
+      ...wholesalePlan.filter((file) => file.changed).map((file) => ({ path: file.path, existed: file.previous !== undefined })),
       ...(managedBlock?.changed ? [{ path: managedBlock.path, existed: managedBlock.previous !== undefined }] : []),
     ];
     if (snapshotDestinations.length > 0) {
@@ -1460,7 +1475,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       atomicWrite(configPath, serialize(plan.config));
     }
     if (plugin?.changed) atomicWrite(plugin.path, plugin.desired);
-    for (const file of skillPlan) {
+    for (const file of wholesalePlan) {
       if (file.changed) atomicWrite(file.path, file.desired);
     }
     if (managedBlock?.changed) atomicWrite(managedBlock.path, managedBlock.desired);
@@ -1502,7 +1517,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       if (plugin.previous !== undefined) atomicWrite(plugin.path, plugin.previous);
       else if (existsSync(plugin.path)) unlinkSync(plugin.path);
     }
-    for (const file of skillPlan) {
+    for (const file of wholesalePlan) {
       if (!file.changed) continue;
       if (file.previous !== undefined) atomicWrite(file.path, file.previous);
       else if (existsSync(file.path)) unlinkSync(file.path);
@@ -1565,7 +1580,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     ...(context7Url !== undefined ? { context7Url } : {}),
     ...(skillPlan.length > 0
       ? {
-          workflowSkillPaths: skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path),
+          workflowSkillPaths: skillPlan.filter((file) => file.component === WORKFLOW_COMPONENT).map((file) => file.path),
           skillPaths: skillPlan.map((file) => file.path),
         }
       : {}),
@@ -1592,6 +1607,8 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     configPath: layout.configPath,
     ...(layout.pluginsDir !== undefined ? { pluginsDir: layout.pluginsDir } : {}),
     ...(layout.skillsDir !== undefined ? { skillsDir: layout.skillsDir } : {}),
+    ...(layout.subagentsDir !== undefined ? { subagentsDir: layout.subagentsDir } : {}),
+    ...(layout.commandsDir !== undefined ? { commandsDir: layout.commandsDir } : {}),
     ...(opts.backupsDir !== undefined ? { backupsDir: opts.backupsDir } : {}),
   };
 
@@ -1622,15 +1639,11 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     const catalog = loadComponentCatalog({
       skillsRoot: join(repoRoot, 'skills'),
       personasRoot: join(repoRoot, 'personas'),
+      subagentsRoot: join(repoRoot, 'subagents'),
+      commandsRoot: join(repoRoot, 'commands'),
       rootDir: repoRoot,
     });
     const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
-    // Only a skill owns wholesale copied files; a persona owns a managed block.
-    const skillOfComponent = new Map<ComponentId, string>();
-    for (const id of installedComponents) {
-      const entry = catalogById.get(id);
-      if (entry !== undefined && entry.kind === 'skill') skillOfComponent.set(id, basename(entry.assets[0]));
-    }
     // Catalog drift: a component recorded in state but no longer shipped has
     // no derivable delivery, so a scoped removal would silently drop it from
     // state while leaving its ledger behind. Refuse before any write instead.
@@ -1643,17 +1656,15 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
         );
       }
     }
-    const plannedSkills = adapter
-      .planOwnedFiles(layout, entrypoint, repoRoot)
-      .filter((file) => file.kind === 'skill' && file.skill !== undefined)
-      .map((file) => ({ skill: file.skill as string, path: normalizePathForComparison(file.path) }));
+    // Ownership of a planned path is the component the adapter filed it under:
+    // one map, so a path and its component can never disagree.
+    const plannedComponents = new Map<string, ComponentId>();
+    for (const file of adapter.planOwnedFiles(layout, entrypoint, repoRoot)) {
+      if (file.component !== undefined) plannedComponents.set(normalizePathForComparison(file.path), file.component);
+    }
     const ownersOf = (path: string): ComponentId[] => {
-      const normalized = normalizePathForComparison(path);
-      const owners: ComponentId[] = [];
-      for (const [id, skill] of skillOfComponent) {
-        if (plannedSkills.some((planned) => planned.skill === skill && planned.path === normalized)) owners.push(id);
-      }
-      return owners;
+      const owner = plannedComponents.get(normalizePathForComparison(path));
+      return owner === undefined ? [] : [owner];
     };
     const removing = new Set<ComponentId>(requestedComponents);
     const ledgerRecords = hostRecord?.installedFiles ?? [];
@@ -1813,6 +1824,8 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     const catalog = loadComponentCatalog({
       skillsRoot: join(repoRoot, 'skills'),
       personasRoot: join(repoRoot, 'personas'),
+      subagentsRoot: join(repoRoot, 'subagents'),
+      commandsRoot: join(repoRoot, 'commands'),
       rootDir: repoRoot,
     });
     const byId = new Map(catalog.map((entry) => [entry.id, entry]));
@@ -1836,7 +1849,9 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   let pluginRemoved = false;
   let pluginKept = false;
   let pluginContent: string | undefined;
-  let skillPlans = ownedPlans.filter((file) => file.kind === 'skill');
+  // Every wholesale component file (skills, subagents, commands): the plugin
+  // has its own verified path above.
+  let wholesalePlans = ownedPlans.filter((file) => file.kind !== 'plugin');
   const pluginPlan = ownedPlans.find((file) => file.kind === 'plugin');
   if (pluginPlan !== undefined) {
     pluginPath = pluginPlan.path;
@@ -1853,27 +1868,31 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     }
   }
 
-  // Copied skills are removed per skill, all-or-nothing: a skill's existing
-  // files are removed only when every one is byte-identical to canonical. If
-  // any file of that skill differs, every file of that skill is kept and
-  // reported, never a half-removed skill; other untouched skills still go.
+  // Copied components are removed per component, all-or-nothing: a
+  // component's existing files are removed only when every one is
+  // byte-identical to canonical. If any file differs, every file of that
+  // component is kept, never a half-removed one; other untouched components
+  // still go. Only skills are reported by name in `skillsRemoved`/`skillsKept`.
   let workflowSkillPaths: string[] | undefined;
   let workflowSkillRemoved = false;
   let workflowSkillKept = false;
   let skillsRemoved: string[] = [];
   let skillsKept: string[] = [];
-  const skillRemovals: string[] = [];
-  if (skillPlans.length > 0) {
-    const skillPlan = skillPlans;
-    workflowSkillPaths = skillPlan.filter((file) => file.skill === 'workflow').map((file) => file.path);
-    const bySkill = new Map<string, typeof skillPlan>();
+  const wholesaleRemovals: string[] = [];
+  if (wholesalePlans.length > 0) {
+    const skillPlan = wholesalePlans;
+    workflowSkillPaths = skillPlan.filter((file) => file.component === WORKFLOW_COMPONENT).map((file) => file.path);
+    const byComponent = new Map<string, typeof skillPlan>();
     for (const file of skillPlan) {
-      const skill = file.skill ?? '';
-      const group = bySkill.get(skill) ?? [];
+      const component = file.component ?? '';
+      const group = byComponent.get(component) ?? [];
       group.push(file);
-      bySkill.set(skill, group);
+      byComponent.set(component, group);
     }
-    for (const [skill, files] of bySkill) {
+    for (const [component, files] of byComponent) {
+      // Report the skill name, as this verb always has: the component id's
+      // segment after `skill/`.
+      const skill = component.slice(component.indexOf('/') + 1);
       const existingFiles = files.filter((file) => existsSync(file.path));
       if (existingFiles.length === 0) continue;
       const allIdentical = existingFiles.every((file) => readFileSync(file.path, 'utf8') === file.desired);
@@ -1884,10 +1903,12 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
         const removable = existingFiles.filter(
           (file) => !ledgerKeepModified.has(normalizePathForComparison(file.path)),
         );
-        skillRemovals.push(...removable.map((file) => file.path));
-        if (removable.length === existingFiles.length) skillsRemoved.push(skill);
-        else skillsKept.push(skill);
-      } else {
+        wholesaleRemovals.push(...removable.map((file) => file.path));
+        if (component.startsWith('skill/')) {
+          if (removable.length === existingFiles.length) skillsRemoved.push(skill);
+          else skillsKept.push(skill);
+        }
+      } else if (component.startsWith('skill/')) {
         skillsKept.push(skill);
       }
     }
@@ -1901,7 +1922,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   // sibling inside a skill kept whole) is reported through skillsKept, not
   // as removed.
   const plannedRemovals = new Set(
-    [...skillRemovals, ...(pluginRemoved && pluginPath ? [pluginPath] : [])].map((path) =>
+    [...wholesaleRemovals, ...(pluginRemoved && pluginPath ? [pluginPath] : [])].map((path) =>
       normalizePathForComparison(path),
     ),
   );
@@ -1928,7 +1949,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
         }
       : {};
 
-  const changed = configChanged || pluginRemoved || skillRemovals.length > 0 || blockPlan.writes.length > 0;
+  const changed = configChanged || pluginRemoved || wholesaleRemovals.length > 0 || blockPlan.writes.length > 0;
   if (opts.dryRun) {
     return {
       host,
@@ -1961,7 +1982,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       atomicWrite(configPath, serialize(plan.config));
     }
     if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
-    for (const destPath of skillRemovals) unlinkSync(destPath);
+    for (const destPath of wholesaleRemovals) unlinkSync(destPath);
     for (const write of blockPlan.writes) {
       blockOriginals.set(write.path, readFileSync(write.path));
       if (write.text === null) unlinkSync(write.path);
@@ -1986,8 +2007,8 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       else if (existsSync(configPath)) unlinkSync(configPath);
     }
     if (pluginRemoved && pluginPath && pluginContent !== undefined) atomicWrite(pluginPath, pluginContent);
-    for (const file of skillPlans) {
-      if (skillRemovals.includes(file.path)) atomicWrite(file.path, file.previous ?? file.desired);
+    for (const file of wholesalePlans) {
+      if (wholesaleRemovals.includes(file.path)) atomicWrite(file.path, file.previous ?? file.desired);
     }
     for (const [path, bytes] of blockOriginals) writeBytesAtomic(path, bytes);
     throw error;

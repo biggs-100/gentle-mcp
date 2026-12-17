@@ -1,3 +1,4 @@
+import type { ComponentId } from '../domain/component-catalog.js';
 import type { HostId, HostManifest } from '../domain/host-manifest.js';
 import type { ConfigObject, PlanResult } from '../domain/setup-plan.js';
 
@@ -19,6 +20,10 @@ export interface HostLayoutOptions {
   pluginsDir?: string;
   /** Explicit skills root (opencode layout only): one subdirectory per skill. */
   skillsDir?: string;
+  /** Explicit subagents directory, when the host layout has one. */
+  subagentsDir?: string;
+  /** Explicit commands directory, when the host layout has one. */
+  commandsDir?: string;
   /** Root holding the per-host managed-backup directories; the host id is appended. */
   backupsDir?: string;
   /** Home directory the default layout is resolved against; defaults to the OS home. */
@@ -37,6 +42,10 @@ export interface HostLayout {
   readonly pluginsDir?: string;
   /** Skills root setup copies canonical skills into, when the host takes skill delivery (opencode). */
   readonly skillsDir?: string;
+  /** Directory setup copies subagent Markdown into, when the host takes subagent delivery. */
+  readonly subagentsDir?: string;
+  /** Directory setup copies command Markdown into, when the host takes command delivery. */
+  readonly commandsDir?: string;
   /**
    * The host's instruction file (CLAUDE.md / AGENTS.md), where a persona is
    * delivered as a managed block. Present only when the manifest declares
@@ -60,9 +69,14 @@ export interface OwnedFilePlan {
   readonly desired: string;
   readonly previous?: string;
   readonly changed: boolean;
-  readonly kind: 'plugin' | 'skill';
-  /** Skill name for `kind: 'skill'` plans (all-or-nothing removal groups by it). */
-  readonly skill?: string;
+  readonly kind: 'plugin' | 'skill' | 'subagent' | 'command';
+  /**
+   * The catalog component this file belongs to, when it belongs to one: a
+   * skill's `skill/<dir name>`, a Markdown component's `<kind>/<file stem>`.
+   * All-or-nothing removal and selection filter group by it; the host plugin
+   * is not a component and carries none.
+   */
+  readonly component?: ComponentId;
 }
 
 /**

@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
+import { componentId } from '../../domain/component-catalog.js';
 import { matchesDetection, type HostManifest } from '../../domain/host-manifest.js';
 import {
   mergeNamedServerEntry,
@@ -269,7 +270,7 @@ export function createPiAdapter(manifest: HostManifest = piManifest): HostAdapte
           ...(previous !== undefined ? { previous } : {}),
           changed: previous !== desired,
           kind: 'skill',
-          skill: file.skill,
+          component: componentId('skill', file.skill),
         });
       }
       return plans;

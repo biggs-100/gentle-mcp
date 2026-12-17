@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { JsonStateStore } from '../adapters/json-state-store.js';
@@ -223,7 +223,13 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   const catalog = (
     opts.catalogLoader ??
     ((root: string) =>
-      loadComponentCatalog({ skillsRoot: join(root, 'skills'), personasRoot: join(root, 'personas'), rootDir: root }))
+      loadComponentCatalog({
+        skillsRoot: join(root, 'skills'),
+        personasRoot: join(root, 'personas'),
+        subagentsRoot: join(root, 'subagents'),
+        commandsRoot: join(root, 'commands'),
+        rootDir: root,
+      }))
   )(repoRoot);
   // A recorded selection plus an empty catalog is never a legitimate "every
   // component was retired": an unreadable or empty tree would turn every
@@ -242,39 +248,31 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   for (const id of recordedComponents ?? []) skillNameOf(id);
   const components = recordedComponents ?? catalog.map((entry) => entry.id);
   const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
-  const skillOfComponent = new Map<ComponentId, string>();
-  for (const id of components) {
-    const asset = catalogById.get(id)?.assets[0];
-    if (asset !== undefined) skillOfComponent.set(id, basename(asset));
-  }
-  const desiredSkills = new Set(skillOfComponent.values());
-  const desiredComponents = new Set(skillOfComponent.keys());
+  // What the host should have: the recorded (or whole-catalog) components that
+  // the catalog still defines. A recorded id the catalog lost is not desired -
+  // its files retire below - but the id stays in `components` for reporting.
+  const desiredComponents = new Set(components.filter((id) => catalogById.has(id)));
   const confinement: BackupServiceOptions = {
     configPath: layout.configPath,
     ...(layout.pluginsDir !== undefined ? { pluginsDir: layout.pluginsDir } : {}),
     ...(layout.skillsDir !== undefined ? { skillsDir: layout.skillsDir } : {}),
+    ...(layout.subagentsDir !== undefined ? { subagentsDir: layout.subagentsDir } : {}),
+    ...(layout.commandsDir !== undefined ? { commandsDir: layout.commandsDir } : {}),
     ...(opts.backupsDir !== undefined ? { backupsDir: opts.backupsDir } : {}),
   };
 
   const ownedPlans = adapter.planOwnedFiles(layout, opts.entrypoint, repoRoot);
   const desiredFiles = ownedPlans.filter(
-    (file) => file.kind === 'skill' && file.skill !== undefined && desiredSkills.has(file.skill),
+    (file) => file.component !== undefined && desiredComponents.has(file.component),
   );
   const desiredByPath = new Map(desiredFiles.map((file) => [normalizePathForComparison(file.path), file]));
 
-  // Ownership of every ledgered path is derived from the CURRENT catalog, not
-  // from the recorded component list: a component that left the catalog (or a
-  // selection) must still be recognizable as the owner of its old files.
-  const ownerBySkill = new Map<string, ComponentId>();
-  for (const entry of catalog) {
-    const asset = entry.assets[0];
-    if (asset !== undefined) ownerBySkill.set(basename(asset), entry.id);
-  }
+  // Ownership of every planned path comes from the adapter's own filing: a
+  // component that left the catalog (or a selection) is still recognizable as
+  // the owner of its old files, because the plan carries its id, not a lookup.
   const ownerByPath = new Map<string, ComponentId>();
   for (const file of ownedPlans) {
-    if (file.kind !== 'skill' || file.skill === undefined) continue;
-    const owner = ownerBySkill.get(file.skill);
-    if (owner !== undefined) ownerByPath.set(normalizePathForComparison(file.path), owner);
+    if (file.component !== undefined) ownerByPath.set(normalizePathForComparison(file.path), file.component);
   }
   // The merged config and the copied plugin are host infrastructure, not
   // component files: uninstall owns them, sync never retires them.
@@ -440,9 +438,9 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   }
 
   // 2. A desired component with no ledger records at all is missing: install
-  //    its files through the same plan setup uses, filtered to that skill group.
-  for (const skill of new Set(skillOfComponent.values())) {
-    const files = desiredFiles.filter((file) => file.skill === skill);
+  //    its files through the same plan setup uses, filtered to that component.
+  for (const component of new Set(desiredFiles.map((file) => file.component))) {
+    const files = desiredFiles.filter((file) => file.component === component);
     if (files.some((file) => ledgerPaths.has(normalizePathForComparison(file.path)))) continue;
     for (const file of files) {
       const catalogSha256 = sha256Text(file.desired);
@@ -462,14 +460,14 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   for (const entry of nextLedger) deduped.set(normalizePathForComparison(entry.path), entry);
   const savedLedger = [...deduped.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   // A persona component survives in state only while its block record does:
-  // the same rule skills follow through skillOfComponent.
+  // the same rule file-backed components follow through desiredComponents.
   const savedBlockIds = new Set(
     savedLedger.filter(isManagedBlockRecord).flatMap((entry) => entry.blockIds ?? []),
   );
   const savedComponents =
     recordedComponents === undefined
       ? undefined
-      : components.filter((id) => skillOfComponent.has(id) || savedBlockIds.has(id));
+      : components.filter((id) => desiredComponents.has(id) || savedBlockIds.has(id));
   const componentsChanged = JSON.stringify(savedComponents ?? null) !== JSON.stringify(record.components ?? null);
   const changed = writes.length > 0 || removals.length > 0 || componentsChanged || !sameLedger(ledger, savedLedger);
   const retiredReport = (backupId?: string): RetiredFileReport[] =>
