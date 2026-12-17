@@ -9,7 +9,7 @@ R1 · "Make uninstall component-aware and keep the ownership ledger across parti
 ## Done when
 
 ## Steps
-- [ ] T1 · Make uninstall component-aware and keep the ownership ledger across partial selections   R1 · S1
+- [x] T1 · Make uninstall component-aware and keep the ownership ledger across partial selections   R1 · S1 · tree:e6c175efc23840eb67b8dad5043ba62d309a18e7
 
 ## History
 L1 · "Make uninstall component-aware and keep the ownership ledger across partial selections"
