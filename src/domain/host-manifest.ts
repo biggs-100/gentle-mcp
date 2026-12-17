@@ -34,6 +34,17 @@ export interface HostCapabilities {
    * capability existed keeps validating and no host is offered personas.
    */
   readonly instructionBlock?: boolean;
+  /**
+   * Whether setup can deliver subagent definitions into a host directory.
+   * Optional tag: absent means false, so a manifest written before the
+   * capability existed keeps validating and no host is offered subagents.
+   */
+  readonly subagentDir?: boolean;
+  /**
+   * Whether setup can deliver command definitions into a host directory.
+   * Optional tag: absent means false, exactly like `subagentDir`.
+   */
+  readonly commandDir?: boolean;
   /** Agent argument handed to `engram setup <agent>` for this host. */
   readonly engramPluginSetupAgent: string;
 }
@@ -122,6 +133,12 @@ export function validateHostManifests(manifests: readonly HostManifest[]): void 
     }
     if (caps.instructionBlock !== undefined && typeof caps.instructionBlock !== 'boolean') {
       throw invalid(`${at}.capabilities.instructionBlock must be a boolean when present`);
+    }
+    if (caps.subagentDir !== undefined && typeof caps.subagentDir !== 'boolean') {
+      throw invalid(`${at}.capabilities.subagentDir must be a boolean when present`);
+    }
+    if (caps.commandDir !== undefined && typeof caps.commandDir !== 'boolean') {
+      throw invalid(`${at}.capabilities.commandDir must be a boolean when present`);
     }
     if (typeof caps.engramPluginSetupAgent !== 'string' || caps.engramPluginSetupAgent.trim().length === 0) {
       throw invalid(`${at}.capabilities.engramPluginSetupAgent must be a non-empty string`);

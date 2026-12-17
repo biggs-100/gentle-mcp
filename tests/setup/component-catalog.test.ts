@@ -62,6 +62,39 @@ function personaIds(rootDir: string): string[] {
     .sort();
 }
 
+/** Write one fixture Markdown component file under a tree such as subagents/. */
+function writeMarkdownComponent(rootDir: string, tree: string, name: string, text = `The ${name} fixture.\n`): void {
+  const dir = join(rootDir, tree);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.md`), text);
+}
+
+/** Load every kind the loader knows, with each tree rooted under the sandbox. */
+function loadWithAllKinds(rootDir: string): readonly ComponentEntry[] {
+  return loadComponentCatalog({
+    skillsRoot: join(rootDir, 'skills'),
+    rootDir,
+    subagentsRoot: join(rootDir, 'subagents'),
+    commandsRoot: join(rootDir, 'commands'),
+  });
+}
+
+/** Ids of one kind the trees yield, sorted, for the drift check. */
+function kindIds(rootDir: string, kind: 'subagent' | 'command'): string[] {
+  return loadWithAllKinds(rootDir)
+    .filter((entry) => entry.kind === kind)
+    .map((entry) => entry.id)
+    .sort();
+}
+
+/** The Markdown file stems a shipped tree actually holds. */
+function markdownNames(rootDir: string, tree: string): string[] {
+  return readdirSync(join(rootDir, tree), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.md'))
+    .map((entry) => entry.name.slice(0, -'.md'.length))
+    .sort();
+}
+
 /** The drift check the shipped-tree tests and the fixtures share: ids match exactly. */
 function assertNoDrift(rootDir: string, expectedIds: readonly string[]): void {
   assert.deepEqual(load(rootDir).map((entry) => entry.id), [...expectedIds].sort());
@@ -156,6 +189,115 @@ describe('shipped persona catalog', () => {
       assert.deepEqual([...entry.assets], [`personas/${entry.name}.md`]);
       assert.ok(entry.description.length > 0, `${entry.id} has an empty description`);
     }
+  });
+});
+
+describe('shipped subagent and command catalog', () => {
+  test('every subagents/*.md appears, with its file as asset and a first-line description', () => {
+    const catalog = loadWithAllKinds(root).filter((entry) => entry.kind === 'subagent');
+    const names = markdownNames(root, 'subagents');
+    assert.ok(names.length > 0, 'the shipped subagents tree is empty; an empty walk is never a pass');
+    assert.deepEqual(catalog.map((entry) => entry.name), names);
+    for (const entry of catalog) {
+      assert.equal(entry.id, `subagent/${entry.name}`);
+      assert.deepEqual([...entry.assets], [`subagents/${entry.name}.md`]);
+      assert.ok(entry.description.length > 0, `${entry.id} has an empty description`);
+      for (const asset of entry.assets) assert.ok(existsSync(join(root, asset)), `${entry.id} asset "${asset}" does not exist`);
+    }
+  });
+
+  test('every commands/*.md appears, with its file as asset and a first-line description', () => {
+    const catalog = loadWithAllKinds(root).filter((entry) => entry.kind === 'command');
+    const names = markdownNames(root, 'commands');
+    assert.ok(names.length > 0, 'the shipped commands tree is empty; an empty walk is never a pass');
+    assert.deepEqual(catalog.map((entry) => entry.name), names);
+    for (const entry of catalog) {
+      assert.equal(entry.id, `command/${entry.name}`);
+      assert.deepEqual([...entry.assets], [`commands/${entry.name}.md`]);
+      assert.ok(entry.description.length > 0, `${entry.id} has an empty description`);
+      for (const asset of entry.assets) assert.ok(existsSync(join(root, asset)), `${entry.id} asset "${asset}" does not exist`);
+    }
+  });
+
+  test('without the subagent and command roots, no subagent or command entries load', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'subagents', 'explorer');
+    writeMarkdownComponent(dir, 'commands', 'check');
+    assert.deepEqual(load(dir), []);
+  });
+});
+
+describe('subagent and command drift detection on a fixture', () => {
+  test('a matching fixture tree loads sorted entries with repo-relative assets', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'subagents', 'zeta');
+    writeMarkdownComponent(dir, 'subagents', 'alpha');
+    assert.deepEqual(kindIds(dir, 'subagent'), ['subagent/alpha', 'subagent/zeta']);
+    const catalog = loadWithAllKinds(dir).filter((entry) => entry.kind === 'subagent');
+    assert.deepEqual(catalog.map((entry) => [...entry.assets]), [['subagents/alpha.md'], ['subagents/zeta.md']]);
+    assert.equal(catalog[0]?.description, 'The alpha fixture.');
+  });
+
+  test('an extra subagent file fails the drift check', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'subagents', 'alpha');
+    writeMarkdownComponent(dir, 'subagents', 'beta');
+    assert.deepEqual(kindIds(dir, 'subagent'), ['subagent/alpha', 'subagent/beta']);
+    assert.throws(() => assert.deepEqual(kindIds(dir, 'subagent'), ['subagent/alpha']), /deep-equal/);
+  });
+
+  test('a missing subagent file fails the drift check', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'subagents', 'alpha');
+    assert.deepEqual(kindIds(dir, 'subagent'), ['subagent/alpha']);
+    assert.throws(() => assert.deepEqual(kindIds(dir, 'subagent'), ['subagent/alpha', 'subagent/beta']), /deep-equal/);
+  });
+
+  test('an extra command file fails the drift check', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'commands', 'alpha');
+    writeMarkdownComponent(dir, 'commands', 'beta');
+    assert.deepEqual(kindIds(dir, 'command'), ['command/alpha', 'command/beta']);
+    assert.throws(() => assert.deepEqual(kindIds(dir, 'command'), ['command/alpha']), /deep-equal/);
+  });
+
+  test('a missing command file fails the drift check', () => {
+    const dir = sandbox();
+    writeMarkdownComponent(dir, 'commands', 'alpha');
+    assert.deepEqual(kindIds(dir, 'command'), ['command/alpha']);
+    assert.throws(() => assert.deepEqual(kindIds(dir, 'command'), ['command/alpha', 'command/beta']), /deep-equal/);
+  });
+});
+
+describe('subagent and command catalog refusals', () => {
+  test('a subagents root outside the repository root is refused as asset_escapes_root', () => {
+    const outside = sandbox();
+    writeMarkdownComponent(outside, 'subagents', 'alpha');
+    const rootDir = sandbox();
+    assert.throws(
+      () =>
+        loadComponentCatalog({
+          skillsRoot: join(rootDir, 'skills'),
+          rootDir,
+          subagentsRoot: join(outside, 'subagents'),
+        }),
+      (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'subagent/alpha'),
+    );
+  });
+
+  test('a commands root outside the repository root is refused as asset_escapes_root', () => {
+    const outside = sandbox();
+    writeMarkdownComponent(outside, 'commands', 'alpha');
+    const rootDir = sandbox();
+    assert.throws(
+      () =>
+        loadComponentCatalog({
+          skillsRoot: join(rootDir, 'skills'),
+          rootDir,
+          commandsRoot: join(outside, 'commands'),
+        }),
+      (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'command/alpha'),
+    );
   });
 });
 

@@ -57,6 +57,10 @@ export interface LoadComponentCatalogOptions {
    * working unchanged.
    */
   personasRoot?: string;
+  /** The shipped subagents tree, normally `<rootDir>/subagents`. Optional like `personasRoot`. */
+  subagentsRoot?: string;
+  /** The shipped commands tree, normally `<rootDir>/commands`. Optional like `personasRoot`. */
+  commandsRoot?: string;
   /** Repository root that `assets` paths are relative to. */
   rootDir: string;
 }
@@ -87,24 +91,71 @@ function requireAsset(asset: string, rootReal: string, id: ComponentId): void {
   throw new ComponentCatalogError('missing_asset', id, `catalog asset "${asset}" does not exist under the repository root`);
 }
 
-/** Longest description kept from a persona's first non-empty line, in characters. */
-const PERSONA_DESCRIPTION_LIMIT = 160;
+/** Longest description kept from a Markdown component's first non-empty line, in characters. */
+const MARKDOWN_DESCRIPTION_LIMIT = 160;
 
 /**
- * A persona file is plain Markdown: no frontmatter is required or parsed, so
- * its description is the first non-empty line, trimmed and truncated to
- * `PERSONA_DESCRIPTION_LIMIT` characters with a trailing ellipsis. An empty
- * file yields an empty description rather than a refusal.
+ * A persona, subagent or command file is plain Markdown: no frontmatter is
+ * required or parsed, so its description is the first non-empty line, trimmed
+ * and truncated to `MARKDOWN_DESCRIPTION_LIMIT` characters with a trailing
+ * ellipsis. An empty file yields an empty description rather than a refusal.
  */
-function personaDescription(text: string): string {
+function markdownDescription(text: string): string {
   const line =
     text
       .split(/\r?\n/)
       .map((candidate) => candidate.trim())
       .find((candidate) => candidate.length > 0) ?? '';
-  return line.length <= PERSONA_DESCRIPTION_LIMIT
+  return line.length <= MARKDOWN_DESCRIPTION_LIMIT
     ? line
-    : line.slice(0, PERSONA_DESCRIPTION_LIMIT - 3) + '...';
+    : line.slice(0, MARKDOWN_DESCRIPTION_LIMIT - 3) + '...';
+}
+
+/** One Markdown-file component tree: the kind it yields and where it lives. */
+interface MarkdownComponentTree {
+  readonly kind: 'persona' | 'subagent' | 'command';
+  /** Absolute tree root, normally `<rootDir>/<kind>s`. */
+  readonly root: string;
+}
+
+/**
+ * Load one Markdown-file component tree into `entries`: one entry per
+ * `*.md` file, named by the file stem, with the repo-relative file as its
+ * asset. Reads stay realpath-confined under the repository root, and the same
+ * drift rules as skills apply - enumerating the tree and then requiring each
+ * asset means an extra file shows up in the catalog and a catalogued file that
+ * vanished refuses as `missing_asset`.
+ */
+function loadMarkdownTree(tree: MarkdownComponentTree, rootReal: string, entries: ComponentEntry[]): void {
+  const treeRoot = resolve(tree.root);
+  if (!existsSync(treeRoot)) return;
+  const treeReal = realpathSync(treeRoot);
+  const dirents = readdirSync(treeReal, { withFileTypes: true }).sort((a, b) => compareStrings(a.name, b.name));
+  for (const dirent of dirents) {
+    if (dirent.name.startsWith('.') || !dirent.name.endsWith('.md')) continue;
+    const name = dirent.name.slice(0, -'.md'.length);
+    if (name.length === 0) continue;
+    const id = componentId(tree.kind, name);
+    const filePath = join(treeReal, dirent.name);
+    confined(filePath, rootReal, id, tree.kind + ' file "' + dirent.name + '"');
+    if (!existsSync(filePath)) {
+      requireAsset(relative(rootReal, filePath).split(sep).join('/'), rootReal, id);
+      continue;
+    }
+    if (!statSync(filePath).isFile()) continue;
+    const fileReal = realpathSync(filePath);
+    confined(fileReal, rootReal, id, tree.kind + ' file "' + dirent.name + '"');
+
+    const asset = relative(rootReal, filePath).split(sep).join('/');
+    requireAsset(asset, rootReal, id);
+    entries.push({
+      id,
+      kind: tree.kind,
+      name,
+      description: markdownDescription(readFileSync(fileReal, 'utf8')),
+      assets: [asset],
+    });
+  }
 }
 
 /**
@@ -114,12 +165,12 @@ function personaDescription(text: string): string {
  * described by its frontmatter exactly as the skill catalog parses it, with
  * the skill directory as its asset.
  *
- * Personas (only when `personasRoot` is given): one `persona` entry per
- * `personas/*.md` file, named by the file stem and described by its first
- * non-empty line, with the file as its asset. Enumerating the tree and then
- * requiring each asset means an extra file shows up in the catalog and a
- * catalogued file that vanished refuses as `missing_asset`, so the tree and
- * the catalog cannot drift apart silently.
+ * Personas, subagents and commands (each only when its root is given): one
+ * entry per `*.md` file under that tree, named by the file stem and described
+ * by its first non-empty line, with the file as its asset. Enumerating the
+ * tree and then requiring each asset means an extra file shows up in the
+ * catalog and a catalogued file that vanished refuses as `missing_asset`, so
+ * the tree and the catalog cannot drift apart silently.
  *
  * Entries are sorted by id, so the same trees always yield the same catalog.
  * Refuses (typed, closed set) a skill directory without SKILL.md, an asset
@@ -170,39 +221,13 @@ export function loadComponentCatalog(options: LoadComponentCatalogOptions): Comp
     }
   }
 
-  if (options.personasRoot !== undefined) {
-    const personasRoot = resolve(options.personasRoot);
-    if (existsSync(personasRoot)) {
-      const personasReal = realpathSync(personasRoot);
-      const dirents = readdirSync(personasReal, { withFileTypes: true }).sort((a, b) =>
-        compareStrings(a.name, b.name),
-      );
-      for (const dirent of dirents) {
-        if (dirent.name.startsWith('.') || !dirent.name.endsWith('.md')) continue;
-        const name = dirent.name.slice(0, -'.md'.length);
-        if (name.length === 0) continue;
-        const id = componentId('persona', name);
-        const personaPath = join(personasReal, dirent.name);
-        confined(personaPath, rootReal, id, `persona file "${dirent.name}"`);
-        if (!existsSync(personaPath)) {
-          requireAsset(relative(rootReal, personaPath).split(sep).join('/'), rootReal, id);
-          continue;
-        }
-        if (!statSync(personaPath).isFile()) continue;
-        const personaReal = realpathSync(personaPath);
-        confined(personaReal, rootReal, id, `persona file "${dirent.name}"`);
-
-        const asset = relative(rootReal, personaPath).split(sep).join('/');
-        requireAsset(asset, rootReal, id);
-        entries.push({
-          id,
-          kind: 'persona',
-          name,
-          description: personaDescription(readFileSync(personaReal, 'utf8')),
-          assets: [asset],
-        });
-      }
-    }
+  const markdownTrees: readonly (MarkdownComponentTree | undefined)[] = [
+    options.personasRoot === undefined ? undefined : { kind: 'persona', root: options.personasRoot },
+    options.subagentsRoot === undefined ? undefined : { kind: 'subagent', root: options.subagentsRoot },
+    options.commandsRoot === undefined ? undefined : { kind: 'command', root: options.commandsRoot },
+  ];
+  for (const tree of markdownTrees) {
+    if (tree !== undefined) loadMarkdownTree(tree, rootReal, entries);
   }
 
   return entries.sort((a, b) => compareStrings(a.id, b.id));

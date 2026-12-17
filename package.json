@@ -24,6 +24,8 @@
     "plugins",
     "skills",
     "personas",
+    "subagents",
+    "commands",
     "contracts",
     "README.md",
     "LICENSE"

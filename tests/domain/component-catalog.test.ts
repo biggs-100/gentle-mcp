@@ -19,7 +19,7 @@ import {
   type ComponentSelection,
   type Preset,
 } from '../../src/domain/component-catalog.ts';
-import type { HostCapabilities } from '../../src/domain/host-manifest.ts';
+import { validateHostManifests, type HostCapabilities, type HostManifest } from '../../src/domain/host-manifest.ts';
 
 // Deliberately not alphabetical: catalog order is the order entries were declared.
 const catalog: readonly ComponentEntry[] = [
@@ -39,6 +39,14 @@ const capabilities = (
   skillDelivery,
   ...(instructionBlock === undefined ? {} : { instructionBlock }),
   engramPluginSetupAgent: 'fake-host',
+});
+
+/** One manifest carrying the given capabilities, for validation tests. */
+const hostFixture = (capabilities: HostCapabilities): HostManifest => ({
+  id: 'claude',
+  displayName: 'Claude Code',
+  capabilities,
+  detection: [{ kind: 'config-file', relativePath: '.claude.json' }],
 });
 
 /** Run a validation expected to refuse and hand back the typed error for assertion. */
@@ -70,8 +78,8 @@ const presets: readonly Preset[] = [
 ];
 
 describe('component catalog vocabulary', () => {
-  test('the kind set is closed: skill and persona', () => {
-    assert.deepEqual([...COMPONENT_KINDS], ['skill', 'persona']);
+  test('the kind set is closed: skill, persona, subagent and command', () => {
+    assert.deepEqual([...COMPONENT_KINDS], ['skill', 'persona', 'subagent', 'command']);
   });
 
   test('a component id is <kind>/<name>', () => {
@@ -86,6 +94,11 @@ describe('component catalog vocabulary', () => {
 
   test('a persona token parses back through the id constructor', () => {
     assert.equal(parseComponentId('persona/neutral'), componentId('persona', 'neutral'));
+  });
+
+  test('a subagent token and a command token parse back through the id constructor', () => {
+    assert.equal(parseComponentId('subagent/explorer'), componentId('subagent', 'explorer'));
+    assert.equal(parseComponentId('command/check'), componentId('command', 'check'));
   });
 
   test('a token with an unknown kind is refused as unknown_component naming the token', () => {
@@ -139,6 +152,48 @@ describe('deliverable kinds per host', () => {
     const error = refusal(() => validateSelection(personaCatalog, ['persona/neutral'], capabilities('wholesale-copy')));
     assert.equal(error.code, 'undeliverable_component');
     assert.equal(error.componentId, 'persona/neutral');
+  });
+
+  test('subagentDir and commandDir absent means no subagent or command is offered', () => {
+    assert.deepEqual(deliverableKinds(capabilities('none')), []);
+  });
+
+  test('a host declaring subagentDir accepts subagents', () => {
+    assert.deepEqual(deliverableKinds({ ...capabilities('none'), subagentDir: true }), ['subagent']);
+  });
+
+  test('a host declaring commandDir accepts commands', () => {
+    assert.deepEqual(deliverableKinds({ ...capabilities('none'), commandDir: true }), ['command']);
+  });
+
+  test('subagentDir false is the same as absent: no subagent is offered', () => {
+    assert.deepEqual(deliverableKinds({ ...capabilities('none'), subagentDir: false }), []);
+  });
+
+  test('a subagent selected for a host without subagentDir is refused as undeliverable_component', () => {
+    const subagentCatalog: readonly ComponentEntry[] = [
+      { id: 'subagent/explorer', kind: 'subagent', name: 'explorer', description: 'Map the repo.', assets: ['subagents/explorer.md'] },
+    ];
+    const error = refusal(() => validateSelection(subagentCatalog, ['subagent/explorer'], capabilities('none')));
+    assert.equal(error.code, 'undeliverable_component');
+    assert.equal(error.componentId, 'subagent/explorer');
+  });
+});
+
+describe('host capability tags for subagent and command delivery', () => {
+  test('subagentDir and commandDir must be booleans when present', () => {
+    assert.throws(
+      () => validateHostManifests([hostFixture({ ...capabilities('none'), subagentDir: 'yes' as never })]),
+      /subagentDir/,
+    );
+    assert.throws(
+      () => validateHostManifests([hostFixture({ ...capabilities('none'), commandDir: 'yes' as never })]),
+      /commandDir/,
+    );
+  });
+
+  test('subagentDir and commandDir true are accepted', () => {
+    validateHostManifests([hostFixture({ ...capabilities('none'), subagentDir: true, commandDir: true })]);
   });
 });
 
