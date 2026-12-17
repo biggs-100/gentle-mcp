@@ -145,7 +145,14 @@ function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
     ...(record.codegraph !== undefined ? { codegraph: cloneExternal(record.codegraph) } : {}),
     ...(record.context7 !== undefined ? { context7: cloneExternal(record.context7) } : {}),
     ...(record.installedFiles !== undefined
-      ? { installedFiles: record.installedFiles.map((file) => ({ path: file.path, sha256: file.sha256 })) }
+      ? {
+          installedFiles: record.installedFiles.map((file) => ({
+            path: file.path,
+            sha256: file.sha256,
+            ...(file.kind !== undefined ? { kind: file.kind } : {}),
+            ...(file.blockIds !== undefined ? { blockIds: [...file.blockIds] } : {}),
+          })),
+        }
       : {}),
     ...(record.components !== undefined ? { components: [...record.components] } : {}),
   };
@@ -1201,7 +1208,26 @@ function parseInstalledFiles(value: unknown, at: string): InstalledFileRecord[] 
     if (typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
       throw invalid(`${atIndex}.sha256 must be a 64-character lowercase hex digest`);
     }
-    return { path: entry.path, sha256: entry.sha256 };
+    if (entry.kind === undefined) {
+      if (entry.blockIds !== undefined) throw invalid(`${atIndex}.blockIds is only valid on a managed-block record`);
+      return { path: entry.path, sha256: entry.sha256 };
+    }
+    if (entry.kind !== 'managed-block') throw invalid(`${atIndex}.kind must be "managed-block" when present`);
+    // A managed-block record owns named blocks, not the file: the ids are the
+    // ownership proof, so they must be present, non-empty, sorted and unique.
+    if (
+      !Array.isArray(entry.blockIds) ||
+      entry.blockIds.length === 0 ||
+      entry.blockIds.some((id) => typeof id !== 'string' || id.length === 0)
+    ) {
+      throw invalid(`${atIndex}.blockIds must be a non-empty array of block ids on a managed-block record`);
+    }
+    const blockIds = entry.blockIds as string[];
+    const canonical = [...new Set(blockIds)].sort();
+    if (blockIds.length !== canonical.length || blockIds.some((id, blockIndex) => id !== canonical[blockIndex])) {
+      throw invalid(`${atIndex}.blockIds must be sorted and unique`);
+    }
+    return { path: entry.path, sha256: entry.sha256, kind: 'managed-block', blockIds: [...blockIds] };
   });
 }
 

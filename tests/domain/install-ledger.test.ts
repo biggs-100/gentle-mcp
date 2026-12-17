@@ -194,6 +194,41 @@ describe('planComponentUninstall (component-aware removal)', () => {
   });
 });
 
+describe('managed-block records in persisted setup state', () => {
+  const BLOCK_RECORD = {
+    configPath: '/home/u/.config/opencode/opencode.json',
+    entrypoint: '/repo/dist/index.js',
+    registeredAt: '2026-01-02T00:00:00.000Z',
+    installedFiles: [
+      { path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'managed-block', blockIds: ['persona/neutral'] },
+    ],
+  };
+
+  test('kind and block ids roundtrip through withSetup and parseProjectState', () => {
+    const state = withSetup(initialState('/work/p', '2026-01-01T00:00:00.000Z'), 'claude', BLOCK_RECORD);
+    assert.deepEqual(state.setups.claude?.installedFiles?.[0], BLOCK_RECORD.installedFiles[0]);
+    assert.deepEqual(parseProjectState(state).setups.claude?.installedFiles, BLOCK_RECORD.installedFiles);
+  });
+
+  test('a managed-block record without block ids is refused', () => {
+    const base = { ...initialState('/work/p', '2026-01-01T00:00:00.000Z'), setups: { claude: BLOCK_RECORD } };
+    for (const installedFiles of [
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'managed-block' }],
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'managed-block', blockIds: [] }],
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'managed-block', blockIds: ['b', 'a'] }],
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'managed-block', blockIds: ['a', 'a'] }],
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, blockIds: ['persona/neutral'] }],
+      [{ path: '/home/u/.claude/CLAUDE.md', sha256: HASH_A, kind: 'whole-file' }],
+    ]) {
+      assert.throws(
+        () => parseProjectState({ ...base, setups: { claude: { ...BLOCK_RECORD, installedFiles } } }),
+        /blockIds|kind|installedFiles/,
+        `installedFiles ${JSON.stringify(installedFiles)} must reject`,
+      );
+    }
+  });
+});
+
 describe('installedFiles in persisted setup state', () => {
   const RECORD = {
     configPath: '/home/u/.config/opencode/opencode.json',

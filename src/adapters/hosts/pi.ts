@@ -48,6 +48,7 @@ export const piManifest: HostManifest = {
     remoteEntryStyle: 'url',
     pluginDelivery: 'none',
     skillDelivery: 'wholesale-copy',
+    instructionBlock: true,
     engramPluginSetupAgent: 'pi',
   },
   detection: [
@@ -167,6 +168,9 @@ export function createPiAdapter(manifest: HostManifest = piManifest): HostAdapte
       configPath,
       configDir,
       skillsDir: resolve(options.skillsDir ?? join(configDir, 'skills')),
+      // Pi reads AGENTS.md from its agent directory - the same directory its
+      // mcp.json lives in - so the instruction path follows configDir.
+      ...(manifest.capabilities.instructionBlock === true ? { instructionsPath: join(configDir, 'AGENTS.md') } : {}),
       backupsRoot:
         options.backupsDir !== undefined
           ? join(resolve(options.backupsDir), manifest.id)
@@ -216,7 +220,10 @@ export function createPiAdapter(manifest: HostManifest = piManifest): HostAdapte
 
     ownedRoots(layout: HostLayout): HostOwnedRoots {
       return {
-        exactFiles: [layout.configPath],
+        exactFiles: [
+          layout.configPath,
+          ...(layout.instructionsPath !== undefined ? [layout.instructionsPath] : []),
+        ],
         subtrees: deliversSkills ? [layout.skillsDir ?? join(layout.configDir, 'skills')] : [],
       };
     },

@@ -6,7 +6,8 @@ import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { JsonStateStore } from '../adapters/json-state-store.js';
 import { BACKUP_RETENTION_DEFAULT } from '../domain/backup-policy.js';
 import { parseComponentId, type ComponentEntry, type ComponentId } from '../domain/component-catalog.js';
-import type { InstalledFileRecord, KeptModifiedFile } from '../domain/install-ledger.js';
+import { isManagedBlockRecord, type InstalledFileRecord, type KeptModifiedFile } from '../domain/install-ledger.js';
+import { removeManagedBlock, spliceManagedBlock } from '../domain/managed-block.js';
 import { withSetup, type HostKind } from '../domain/project-state.js';
 import type { StateStore } from '../ports/state-store.js';
 import {
@@ -15,6 +16,7 @@ import {
   createManagedBackup,
   discardManagedBackup,
   getHostAdapter,
+  managedBlockDigest,
   normalizePathForComparison,
   pruneManagedBackups,
   repoRootDir,
@@ -116,7 +118,16 @@ function sameLedger(a: readonly InstalledFileRecord[], b: readonly InstalledFile
   const sort = (records: readonly InstalledFileRecord[]) => [...records].sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
   const left = sort(a);
   const right = sort(b);
-  return left.length === right.length && left.every((record, index) => record.path === right[index].path && record.sha256 === right[index].sha256);
+  return (
+    left.length === right.length &&
+    left.every(
+      (record, index) =>
+        record.path === right[index].path &&
+        record.sha256 === right[index].sha256 &&
+        record.kind === right[index].kind &&
+        JSON.stringify(record.blockIds ?? null) === JSON.stringify(right[index].blockIds ?? null),
+    )
+  );
 }
 
 function failedReport(host: HostKind, dryRun: boolean, error: unknown): SyncHostReport {
@@ -270,6 +281,10 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   const exactHostFiles = new Set(adapter.ownedRoots(layout).exactFiles.map((path) => normalizePathForComparison(path)));
 
   const ledger = record.installedFiles ?? [];
+  // Managed-block records own a block inside a shared file, not the file, so
+  // they reconcile by splicing below instead of the whole-file loop.
+  const wholeFileLedger = ledger.filter((entry) => !isManagedBlockRecord(entry));
+  const blockLedger = ledger.filter(isManagedBlockRecord);
   const ledgerPaths = new Set(ledger.map((entry) => normalizePathForComparison(entry.path)));
   const added: string[] = [];
   const refreshed: string[] = [];
@@ -283,7 +298,7 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
 
   // 1. Reconcile every ledgered file against its catalog source, or retire it
   //    when no desired component owns it any more.
-  for (const entry of ledger) {
+  for (const entry of wholeFileLedger) {
     const key = normalizePathForComparison(entry.path);
     const owner = ownerByPath.get(key);
     const plan = desiredByPath.get(key);
@@ -345,6 +360,85 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
     retiredPaths.push(entry.path);
   }
 
+  // 1b. Managed blocks: the persona lives inside a file the user also edits,
+  //     so reconcile splices the owned block only - refresh when the shipped
+  //     text moved ahead, keep a user-edited block, retire a block whose
+  //     component left the selection or the catalog. A full install
+  //     (components undefined) keeps every block it already has, exactly as
+  //     it neither adds nor drops skill files.
+  for (const record of blockLedger) {
+    const ids = [...(record.blockIds ?? [])].sort();
+    if (ids.length === 0) {
+      nextLedger.push(record);
+      continue;
+    }
+    // State is input, exactly as in the orphan branch above: the managed-block
+    // path must be confined to the host's owned roots before it is read,
+    // rewritten, backed up or unlinked. The legitimate instruction file is an
+    // owned root, so only a corrupted or hand-edited ledger is refused here.
+    assertOwnedDestination(host, confinement, record.path);
+    const text = existsSync(record.path) ? readFileSync(record.path, 'utf8') : null;
+    const desiredIds =
+      recordedComponents === undefined
+        ? ids
+        : ids.filter((id) => recordedComponents.includes(id) && catalogById.has(id));
+    const shipped = new Map<ComponentId, string>();
+    for (const id of ids) {
+      const entry = catalogById.get(id);
+      if (entry?.kind === 'persona' && entry.assets[0] !== undefined) {
+        shipped.set(id, readFileSync(resolve(repoRoot, entry.assets[0]), 'utf8'));
+      }
+    }
+    if (text === null) {
+      // The instruction file vanished: absence is damage, not a decision.
+      let rebuilt = '';
+      for (const id of desiredIds) {
+        const content = shipped.get(id);
+        if (content !== undefined) rebuilt = spliceManagedBlock(rebuilt, id, content);
+      }
+      if (rebuilt.length === 0) continue;
+      snapshots.push({ path: record.path, existed: false });
+      writes.push({ path: record.path, content: rebuilt });
+      added.push(record.path);
+      nextLedger.push({ ...record, sha256: managedBlockDigest(rebuilt, desiredIds), blockIds: desiredIds });
+      continue;
+    }
+    const currentDigest = managedBlockDigest(text, ids);
+    let shippedText = '';
+    for (const [id, content] of shipped) shippedText = spliceManagedBlock(shippedText, id, content);
+    const matchesShipped = shipped.size > 0 && currentDigest === managedBlockDigest(shippedText, ids);
+    if (currentDigest !== record.sha256 && !matchesShipped) {
+      // Differs from BOTH the recorded and the shipped text: the user's now.
+      keptModified.push({ path: record.path, expectedSha256: record.sha256, actualSha256: currentDigest });
+      nextLedger.push(record);
+      continue;
+    }
+    let desiredText = text;
+    for (const id of ids) if (!desiredIds.includes(id)) desiredText = removeManagedBlock(desiredText, id).text;
+    for (const id of desiredIds) {
+      const content = shipped.get(id);
+      if (content !== undefined) desiredText = spliceManagedBlock(desiredText, id, content);
+    }
+    if (desiredIds.length === 0 && desiredText.trim().length === 0) {
+      snapshots.push({ path: record.path, existed: true });
+      removals.push(record.path);
+      retiredPaths.push(record.path);
+      continue;
+    }
+    if (desiredText === text) {
+      unchanged.push(record.path);
+      nextLedger.push({ ...record, sha256: managedBlockDigest(text, desiredIds), blockIds: desiredIds });
+      continue;
+    }
+    snapshots.push({ path: record.path, existed: true });
+    writes.push({ path: record.path, content: desiredText });
+    if (desiredIds.length === 0) retiredPaths.push(record.path);
+    else refreshed.push(record.path);
+    if (desiredIds.length > 0) {
+      nextLedger.push({ ...record, sha256: managedBlockDigest(desiredText, desiredIds), blockIds: desiredIds });
+    }
+  }
+
   // 2. A desired component with no ledger records at all is missing: install
   //    its files through the same plan setup uses, filtered to that skill group.
   for (const skill of new Set(skillOfComponent.values())) {
@@ -367,7 +461,15 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   const deduped = new Map<string, InstalledFileRecord>();
   for (const entry of nextLedger) deduped.set(normalizePathForComparison(entry.path), entry);
   const savedLedger = [...deduped.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const savedComponents = recordedComponents === undefined ? undefined : components.filter((id) => skillOfComponent.has(id));
+  // A persona component survives in state only while its block record does:
+  // the same rule skills follow through skillOfComponent.
+  const savedBlockIds = new Set(
+    savedLedger.filter(isManagedBlockRecord).flatMap((entry) => entry.blockIds ?? []),
+  );
+  const savedComponents =
+    recordedComponents === undefined
+      ? undefined
+      : components.filter((id) => skillOfComponent.has(id) || savedBlockIds.has(id));
   const componentsChanged = JSON.stringify(savedComponents ?? null) !== JSON.stringify(record.components ?? null);
   const changed = writes.length > 0 || removals.length > 0 || componentsChanged || !sameLedger(ledger, savedLedger);
   const retiredReport = (backupId?: string): RetiredFileReport[] =>

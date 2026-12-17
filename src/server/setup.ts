@@ -13,12 +13,14 @@ import {
   type HostKind,
 } from '../domain/project-state.js';
 import {
+  isManagedBlockRecord,
   mergeInstalledFiles,
   planComponentUninstall,
   planUninstall,
   type InstalledFileRecord,
   type KeptModifiedFile,
 } from '../domain/install-ledger.js';
+import { findManagedBlock, removeManagedBlock, spliceManagedBlock } from '../domain/managed-block.js';
 import {
   BACKUP_RETENTION_DEFAULT,
   planRetention,
@@ -110,6 +112,8 @@ export interface SetupResult {
   pluginPath?: string;
   pluginRemoved?: boolean;
   pluginKept?: boolean;
+  /** The instruction file a persona was delivered into (managed block), when one was selected. */
+  instructionPath?: string;
   workflowSkillPaths?: string[];
   workflowSkillRemoved?: boolean;
   workflowSkillKept?: boolean;
@@ -427,6 +431,135 @@ function assertContext7Url(value: string | undefined): string {
  * Exported for `sync`, which hashes the same owned files against the ledger. */
 export function sha256FileHex(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+/** SHA-256 over the exact text bytes, the sibling of `sha256FileHex` for content proved in memory. */
+export function sha256TextHex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * The bytes one managed block currently owns inside `text`, or null when the
+ * file carries no block for `id`. A malformed marker layout throws
+ * `ManagedBlockError` from the domain - never repaired here.
+ */
+function managedBlockContent(text: string, id: ComponentId): string | null {
+  const span = findManagedBlock(text, id);
+  return span === null ? null : text.slice(span.contentStart, span.contentEnd);
+}
+
+/**
+ * One block content reduced to what ownership can compare: line endings and
+ * trailing whitespace normalised (a splice canonicalises both, so the same
+ * authored text may be on disk with CRLF or LF and must still match).
+ */
+function managedBlockSignature(content: string | null): string {
+  if (content === null) return '\u0000absent';
+  return content.replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').trim();
+}
+
+/**
+ * The digest a managed-block ledger record stores: SHA-256 over each owned
+ * block's id and normalised content, ids sorted. It proves the exact owned
+ * bytes without claiming anything about the surrounding file.
+ */
+export function managedBlockDigest(text: string, blockIds: readonly string[]): string {
+  const parts = [...blockIds]
+    .sort()
+    .map((id) => JSON.stringify([id, managedBlockSignature(managedBlockContent(text, id))]));
+  return sha256TextHex(parts.join('\n'));
+}
+
+/**
+ * Whether every named block still holds exactly the shipped text. A block the
+ * user restored to the shipped content is ours to manage again even though its
+ * digest differs from the recorded one (a reformat, not an edit).
+ */
+function blocksMatchShipped(text: string, shipped: ReadonlyMap<string, string>): boolean {
+  if (shipped.size === 0) return false;
+  for (const [id, content] of shipped) {
+    if (managedBlockSignature(managedBlockContent(text, id)) !== managedBlockSignature(content)) return false;
+  }
+  return true;
+}
+
+/** Remove the named blocks from a file text, preserving every other byte. */
+function removeBlocks(text: string, ids: readonly ComponentId[]): string {
+  let out = text;
+  for (const id of ids) out = removeManagedBlock(out, id).text;
+  return out;
+}
+
+/** The outcome of planning managed-block removals for uninstall. */
+interface ManagedBlockUninstallPlan {
+  /** File rewrites: the new text, or null when nothing but the blocks remained. */
+  readonly writes: Array<{ path: string; text: string | null }>;
+  readonly removed: string[];
+  readonly keepModified: KeptModifiedFile[];
+  readonly alreadyAbsent: string[];
+  /** Records that survive: unrequested blocks, and edited blocks left alone. */
+  readonly remaining: InstalledFileRecord[];
+}
+
+/**
+ * Plan removal of managed blocks: only the requested block ids leave, and
+ * only when the record proves the bytes are still ours (the recorded digest
+ * matches, or every requested block holds the shipped text). A block the user
+ * edited is kept-modified and stays owned. A file left with nothing but
+ * whitespace is deleted; a file with any user byte survives.
+ */
+function planManagedBlockUninstall(
+  records: readonly InstalledFileRecord[],
+  removing: ReadonlySet<ComponentId>,
+  shippedText: (id: ComponentId) => string | undefined,
+  readText: (path: string) => string | null,
+  assertPath: (path: string) => void,
+): ManagedBlockUninstallPlan {
+  const writes: Array<{ path: string; text: string | null }> = [];
+  const removed: string[] = [];
+  const keepModified: KeptModifiedFile[] = [];
+  const alreadyAbsent: string[] = [];
+  const remaining: InstalledFileRecord[] = [];
+  for (const record of records) {
+    const ids = record.blockIds ?? [];
+    const removingIds = ids.filter((id) => removing.has(id));
+    if (removingIds.length === 0) {
+      remaining.push(record);
+      continue;
+    }
+    // The record comes from persisted state, which is input like a backup
+    // manifest: its path is confined before it is read, rewritten or removed.
+    assertPath(record.path);
+    const text = readText(record.path);
+    if (text === null) {
+      alreadyAbsent.push(record.path);
+      continue;
+    }
+    const keepIds = ids.filter((id) => !removing.has(id));
+    const current = managedBlockDigest(text, ids);
+    const shipped = new Map<ComponentId, string>();
+    for (const id of removingIds) {
+      const content = shippedText(id);
+      if (content !== undefined) shipped.set(id, content);
+    }
+    // Whole-record removal may trust the shipped text; a partial one must match
+    // the recorded digest, because the digest covers the kept blocks too.
+    const trusted =
+      current === record.sha256 || (keepIds.length === 0 && blocksMatchShipped(text, shipped));
+    if (!trusted) {
+      keepModified.push({ path: record.path, expectedSha256: record.sha256, actualSha256: current });
+      remaining.push(record);
+      continue;
+    }
+    const nextText = removeBlocks(text, removingIds);
+    const empty = nextText.trim().length === 0;
+    writes.push({ path: record.path, text: empty ? null : nextText });
+    removed.push(record.path);
+    if (keepIds.length > 0 && !empty) {
+      remaining.push({ ...record, sha256: managedBlockDigest(nextText, keepIds), blockIds: [...keepIds].sort() });
+    }
+  }
+  return { writes, removed, keepModified, alreadyAbsent, remaining };
 }
 
 function backupPathFor(configPath: string, nowIso: string): string {
@@ -902,6 +1035,11 @@ export async function restoreBackup(host: HostKind, opts: RestoreBackupOptions =
     const setupRecord = state?.setups[kind];
     if (setupRecord !== undefined) ledgerProtection = 'active';
     for (const entry of setupRecord?.installedFiles ?? []) {
+      // A managed-block record hashes the block, not the file: comparing it
+      // against the destination's whole-file hash would always report a
+      // false "modified" and block the restore. The block's own ownership is
+      // enforced by uninstall/sync; an explicit restore writes the snapshot.
+      if (isManagedBlockRecord(entry)) continue;
       ledger.set(normalizePathForComparison(entry.path), entry.sha256);
     }
   }
@@ -1091,6 +1229,9 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // which of its entries are delivered, never how a skill's files are copied.
   let selectedSkills: ReadonlySet<string> | undefined;
   let selectedComponents: ComponentId[] | undefined;
+  // Personas are not owned files: they are managed blocks inside the host's
+  // instruction file, planned separately below.
+  let selectedPersonas: Array<{ id: ComponentId; text: string }> = [];
   const skippedComponents = new Set<ComponentId>();
   // An empty selection means no components, exactly what an omitted one means
   // (the CLI cannot produce it: --component always carries an id). Uninstall
@@ -1130,6 +1271,11 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     const expanded = validateSelection(catalog, selection, capabilities);
     selectedSkills = new Set(expanded.map((entry) => entry.name));
     selectedComponents = [...new Set(expanded.map((entry) => entry.id))].sort();
+    // The persona text is read now, once, from the shipped asset: the same
+    // text the managed block records and sync later refreshes against.
+    selectedPersonas = expanded
+      .filter((entry) => entry.kind === 'persona')
+      .map((entry) => ({ id: entry.id, text: readFileSync(resolve(repoRoot, entry.assets[0]), 'utf8') }));
   }
 
   // Engram preflight happens before any backup/write/state: an unresolvable
@@ -1178,7 +1324,40 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // setup writes only a merged entry into the shared config, and merged
   // bytes are never ledgered.
   const ledgerPaths: string[] = selectedOwnedPlans.map((file) => file.path);
-  const changed = configChanged || selectedOwnedPlans.some((file) => file.changed);
+
+  // Persona delivery (feature 0085): a managed block inside the host's
+  // instruction file, planned from the file as it is on disk (absent = '').
+  // Reading and splicing happen before any write, so a malformed marker
+  // layout refuses here with nothing touched. Without a persona selection
+  // this stays undefined and the instruction file is never read or written.
+  interface ManagedBlockPlan {
+    path: string;
+    blockIds: ComponentId[];
+    desired: string;
+    previous?: string;
+    changed: boolean;
+  }
+  let managedBlock: ManagedBlockPlan | undefined;
+  if (selectedPersonas.length > 0) {
+    const instructionsPath = layout.instructionsPath;
+    if (instructionsPath === undefined) {
+      throw new Error(`host ${host} delivers personas but its layout declares no instruction file; run gentle-mcp setup ${host} from a complete installation`);
+    }
+    const existed = existsSync(instructionsPath);
+    const previous = existed ? readFileSync(instructionsPath, 'utf8') : '';
+    let desired = previous;
+    for (const persona of selectedPersonas) desired = spliceManagedBlock(desired, persona.id, persona.text);
+    managedBlock = {
+      path: instructionsPath,
+      blockIds: selectedPersonas.map((persona) => persona.id),
+      desired,
+      ...(existed ? { previous } : {}),
+      changed: previous !== desired,
+    };
+  }
+
+  const changed =
+    configChanged || selectedOwnedPlans.some((file) => file.changed) || (managedBlock?.changed ?? false);
 
   if (opts.dryRun) {
     return {
@@ -1189,6 +1368,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       dryRun: true,
       skippedComponents: [...skippedComponents].sort(),
       pluginPath: plugin?.path,
+      ...(managedBlock !== undefined ? { instructionPath: managedBlock.path } : {}),
       ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
     ...(context7Url !== undefined ? { context7Url } : {}),
@@ -1267,6 +1447,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       ...(configChanged ? [{ path: configPath, existed: existing.exists }] : []),
       ...(plugin?.changed ? [{ path: plugin.path, existed: plugin.previous !== undefined }] : []),
       ...skillPlan.filter((file) => file.changed).map((file) => ({ path: file.path, existed: file.previous !== undefined })),
+      ...(managedBlock?.changed ? [{ path: managedBlock.path, existed: managedBlock.previous !== undefined }] : []),
     ];
     if (snapshotDestinations.length > 0) {
       managedBackup = createManagedBackup(host, managedBackupsRoot, snapshotDestinations, nowIso);
@@ -1282,6 +1463,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     for (const file of skillPlan) {
       if (file.changed) atomicWrite(file.path, file.desired);
     }
+    if (managedBlock?.changed) atomicWrite(managedBlock.path, managedBlock.desired);
     await verifyEntrypoint(entrypoint, projectRoot);
     if (engramCommand !== undefined) await verifyEngramCommand(engramCommand, projectRoot);
     if (codegraphCommand !== undefined) await verifyCodegraphCommand(codegraphCommand, projectRoot);
@@ -1290,7 +1472,21 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     // Record the ledger only once every write and verification above has
     // succeeded, hashing the exact bytes now on disk. A hashing failure
     // lands in the same catch as any other failure and rolls every byte back.
-    installedFiles = ledgerPaths.map((path) => ({ path, sha256: sha256FileHex(path) }));
+    installedFiles = [
+      ...ledgerPaths.map((path) => ({ path, sha256: sha256FileHex(path) })),
+      // A managed block is ledgered by its owned block bytes, never the whole
+      // file: the surrounding text is the user's and uninstall must not touch it.
+      ...(managedBlock !== undefined
+        ? [
+            {
+              path: managedBlock.path,
+              sha256: managedBlockDigest(managedBlock.desired, managedBlock.blockIds),
+              kind: 'managed-block' as const,
+              blockIds: [...managedBlock.blockIds].sort(),
+            },
+          ]
+        : []),
+    ];
     if (store.withLock) store.withLock(projectRoot, saveRecord);
     else saveRecord();
   } catch (error) {
@@ -1310,6 +1506,10 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       if (!file.changed) continue;
       if (file.previous !== undefined) atomicWrite(file.path, file.previous);
       else if (existsSync(file.path)) unlinkSync(file.path);
+    }
+    if (managedBlock?.changed) {
+      if (managedBlock.previous !== undefined) atomicWrite(managedBlock.path, managedBlock.previous);
+      else if (existsSync(managedBlock.path)) unlinkSync(managedBlock.path);
     }
     throw error;
   }
@@ -1359,6 +1559,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(skillRegistryPath !== undefined ? { skillRegistryPath } : {}),
     pluginPath: plugin?.path,
+    ...(managedBlock !== undefined ? { instructionPath: managedBlock.path } : {}),
     ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
     ...(context7Url !== undefined ? { context7Url } : {}),
@@ -1384,6 +1585,15 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     backupsDir: opts.backupsDir,
   });
   const configPath = layout.configPath;
+
+  // The roots every state-derived destination must stay inside before it is
+  // read, rewritten, backed up or removed (the same confinement sync applies).
+  const confinement: BackupServiceOptions = {
+    configPath: layout.configPath,
+    ...(layout.pluginsDir !== undefined ? { pluginsDir: layout.pluginsDir } : {}),
+    ...(layout.skillsDir !== undefined ? { skillsDir: layout.skillsDir } : {}),
+    ...(opts.backupsDir !== undefined ? { backupsDir: opts.backupsDir } : {}),
+  };
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot);
@@ -1414,16 +1624,18 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       personasRoot: join(repoRoot, 'personas'),
       rootDir: repoRoot,
     });
+    const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
+    // Only a skill owns wholesale copied files; a persona owns a managed block.
     const skillOfComponent = new Map<ComponentId, string>();
     for (const id of installedComponents) {
-      const asset = catalog.find((entry) => entry.id === id)?.assets[0];
-      if (asset !== undefined) skillOfComponent.set(id, basename(asset));
+      const entry = catalogById.get(id);
+      if (entry !== undefined && entry.kind === 'skill') skillOfComponent.set(id, basename(entry.assets[0]));
     }
     // Catalog drift: a component recorded in state but no longer shipped has
-    // no derivable files, so a scoped removal would silently drop it from
+    // no derivable delivery, so a scoped removal would silently drop it from
     // state while leaving its ledger behind. Refuse before any write instead.
     for (const id of requestedComponents) {
-      if (!skillOfComponent.has(id)) {
+      if (!catalogById.has(id)) {
         throw new ComponentSelectionError(
           'unknown_component',
           id,
@@ -1444,25 +1656,54 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       return owners;
     };
     const removing = new Set<ComponentId>(requestedComponents);
+    const ledgerRecords = hostRecord?.installedFiles ?? [];
+    // Whole-file records keep the hash-based planning; managed-block records
+    // are planned block by block below, because their hash covers the block,
+    // never the whole file the user also edits.
+    const fileRecords = ledgerRecords.filter((record) => !isManagedBlockRecord(record));
+    const blockRecords = ledgerRecords.filter(isManagedBlockRecord);
     const componentPlan = planComponentUninstall(
-      hostRecord?.installedFiles ?? [],
+      fileRecords,
       ownersOf,
       removing,
       (path) => (existsSync(path) ? sha256FileHex(path) : null),
     );
-    // A component whose file was preserved stays recorded: its ownership is
-    // unresolved until the human restores or deletes that file, and a repeat
-    // uninstall is how they retry (a no-op while the bytes still differ).
+    const shippedPersona = new Map<ComponentId, string>();
+    for (const id of requestedComponents) {
+      const entry = catalogById.get(id);
+      if (entry?.kind === 'persona' && entry.assets[0] !== undefined) {
+        shippedPersona.set(id, readFileSync(resolve(repoRoot, entry.assets[0]), 'utf8'));
+      }
+    }
+    const blockPlan = planManagedBlockUninstall(
+      blockRecords,
+      removing,
+      (id) => shippedPersona.get(id),
+      (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null),
+      (path) => assertOwnedDestination(host, confinement, path),
+    );
+    const remainingLedger = [...componentPlan.remaining, ...blockPlan.remaining].sort((a, b) =>
+      a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+    );
+    // A component whose file or block was preserved stays recorded: its
+    // ownership is unresolved until the human restores or deletes it, and a
+    // repeat uninstall is how they retry (a no-op while the bytes still differ).
+    const keptBlockIds = new Set(
+      blockPlan.keepModified.flatMap(
+        (file) => blockRecords.find((record) => record.path === file.path)?.blockIds ?? [],
+      ),
+    );
     const remainingComponents = installedComponents.filter(
       (id) =>
         !removing.has(id) ||
-        componentPlan.plan.keepModified.some((file) => ownersOf(file.path).includes(id)),
+        componentPlan.plan.keepModified.some((file) => ownersOf(file.path).includes(id)) ||
+        keptBlockIds.has(id),
     );
-    const changed = componentPlan.plan.remove.length > 0;
+    const changed = componentPlan.plan.remove.length > 0 || blockPlan.writes.length > 0;
     const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const stateChanged =
       !sameJson(remainingComponents, installedComponents) ||
-      !sameJson(componentPlan.remaining, hostRecord?.installedFiles ?? []);
+      !sameJson(remainingLedger, hostRecord?.installedFiles ?? []);
     if (opts.dryRun) {
       return {
         host,
@@ -1471,9 +1712,9 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
         changed,
         dryRun: true,
         ledgerRemoved: [],
-        ledgerKeptModified: componentPlan.plan.keepModified,
-        ledgerAlreadyAbsent: componentPlan.plan.alreadyAbsent,
-        ledgerWouldRemove: componentPlan.plan.remove,
+        ledgerKeptModified: [...componentPlan.plan.keepModified, ...blockPlan.keepModified],
+        ledgerAlreadyAbsent: [...componentPlan.plan.alreadyAbsent, ...blockPlan.alreadyAbsent],
+        ledgerWouldRemove: [...componentPlan.plan.remove, ...blockPlan.removed],
       };
     }
     const removedBytes = new Map<string, Buffer>();
@@ -1481,6 +1722,11 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       for (const path of componentPlan.plan.remove) {
         removedBytes.set(path, readFileSync(path));
         unlinkSync(path);
+      }
+      for (const write of blockPlan.writes) {
+        removedBytes.set(write.path, readFileSync(write.path));
+        if (write.text === null) unlinkSync(write.path);
+        else atomicWrite(write.path, write.text);
       }
       if (currentState && (changed || stateChanged)) {
         const saveUpdate = () => {
@@ -1490,7 +1736,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
           store.save(projectRoot, withSetup(fresh, host, {
             ...freshRecord,
             components: remainingComponents,
-            installedFiles: componentPlan.remaining,
+            installedFiles: remainingLedger,
           }));
         };
         if (store.withLock) store.withLock(projectRoot, saveUpdate);
@@ -1506,9 +1752,9 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       entrypoint,
       changed,
       dryRun: false,
-      ledgerRemoved: componentPlan.plan.remove,
-      ledgerKeptModified: componentPlan.plan.keepModified,
-      ledgerAlreadyAbsent: componentPlan.plan.alreadyAbsent,
+      ledgerRemoved: [...componentPlan.plan.remove, ...blockPlan.removed],
+      ledgerKeptModified: [...componentPlan.plan.keepModified, ...blockPlan.keepModified],
+      ledgerAlreadyAbsent: [...componentPlan.plan.alreadyAbsent, ...blockPlan.alreadyAbsent],
     };
   }
 
@@ -1541,9 +1787,14 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   // legacy checks already planned — it never expands the removal set — and
   // with no ledger (legacy install) nothing here changes today's behaviour.
   const ledger = currentState?.setups[host]?.installedFiles;
+  // Whole-file records go through the hash plan below; a managed-block record
+  // proves a block inside a shared file, so it is planned by splicing and
+  // never appears in the wholesale veto set.
+  const wholeFileLedger = ledger?.filter((record) => !isManagedBlockRecord(record));
+  const blockLedger = (ledger ?? []).filter(isManagedBlockRecord);
   const ledgerPlan =
-    ledger !== undefined
-      ? planUninstall(ledger, (path) => (existsSync(path) ? sha256FileHex(path) : null))
+    wholeFileLedger !== undefined
+      ? planUninstall(wholeFileLedger, (path) => (existsSync(path) ? sha256FileHex(path) : null))
       : undefined;
   // Audit (feature 0058 correction): planUninstall itself hashes each
   // record's own path, so it never joins an external destination against
@@ -1553,6 +1804,31 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   // sides with the same helper restore uses, or the veto misses.
   const ledgerKeepModified = new Set(
     ledgerPlan?.keepModified.map((file) => normalizePathForComparison(file.path)) ?? [],
+  );
+  // Managed blocks: a full uninstall removes every block the ledger owns,
+  // but only when the bytes still prove ours (recorded digest, or shipped text).
+  let shippedPersonaText: (id: ComponentId) => string | undefined = () => undefined;
+  if (blockLedger.length > 0) {
+    const repoRoot = repoRootDir();
+    const catalog = loadComponentCatalog({
+      skillsRoot: join(repoRoot, 'skills'),
+      personasRoot: join(repoRoot, 'personas'),
+      rootDir: repoRoot,
+    });
+    const byId = new Map(catalog.map((entry) => [entry.id, entry]));
+    shippedPersonaText = (id) => {
+      const entry = byId.get(id);
+      return entry?.kind === 'persona' && entry.assets[0] !== undefined
+        ? readFileSync(resolve(repoRoot, entry.assets[0]), 'utf8')
+        : undefined;
+    };
+  }
+  const blockPlan = planManagedBlockUninstall(
+    blockLedger,
+    new Set(blockLedger.flatMap((record) => record.blockIds ?? [])),
+    shippedPersonaText,
+    (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null),
+    (path) => assertOwnedDestination(host, confinement, path),
   );
 
   const ownedPlans = adapter.planOwnedFiles(layout, entrypoint, repoRootDir());
@@ -1631,21 +1907,28 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   );
   const ledgerRemoveSet = new Set((ledgerPlan?.remove ?? []).map((path) => normalizePathForComparison(path)));
   const ledgerRemoved =
-    ledgerPlan !== undefined && ledger !== undefined
-      ? ledger
-          .filter(
-            (record) =>
-              ledgerRemoveSet.has(normalizePathForComparison(record.path)) &&
-              plannedRemovals.has(normalizePathForComparison(record.path)),
-          )
-          .map((record) => record.path)
+    wholeFileLedger !== undefined
+      ? [
+          ...wholeFileLedger
+            .filter(
+              (record) =>
+                ledgerRemoveSet.has(normalizePathForComparison(record.path)) &&
+                plannedRemovals.has(normalizePathForComparison(record.path)),
+            )
+            .map((record) => record.path),
+          ...blockPlan.removed,
+        ]
       : undefined;
   const ledgerGroups = (removed: string[]) =>
-    ledgerPlan !== undefined
-      ? { ledgerRemoved: removed, ledgerKeptModified: ledgerPlan.keepModified, ledgerAlreadyAbsent: ledgerPlan.alreadyAbsent }
+    wholeFileLedger !== undefined
+      ? {
+          ledgerRemoved: removed,
+          ledgerKeptModified: [...(ledgerPlan?.keepModified ?? []), ...blockPlan.keepModified],
+          ledgerAlreadyAbsent: [...(ledgerPlan?.alreadyAbsent ?? []), ...blockPlan.alreadyAbsent],
+        }
       : {};
 
-  const changed = configChanged || pluginRemoved || skillRemovals.length > 0;
+  const changed = configChanged || pluginRemoved || skillRemovals.length > 0 || blockPlan.writes.length > 0;
   if (opts.dryRun) {
     return {
       host,
@@ -1668,6 +1951,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
   }
 
   let backupPath: string | undefined;
+  const blockOriginals = new Map<string, Buffer>();
   try {
     if (configChanged) {
       if (existing.exists) {
@@ -1678,6 +1962,11 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     }
     if (pluginRemoved && pluginPath) unlinkSync(pluginPath);
     for (const destPath of skillRemovals) unlinkSync(destPath);
+    for (const write of blockPlan.writes) {
+      blockOriginals.set(write.path, readFileSync(write.path));
+      if (write.text === null) unlinkSync(write.path);
+      else atomicWrite(write.path, write.text);
+    }
     if (currentState) {
       // Reload inside the lock so concurrent writes from another process
       // (tasks/reviews saved while we planned) are not overwritten.
@@ -1700,6 +1989,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     for (const file of skillPlans) {
       if (skillRemovals.includes(file.path)) atomicWrite(file.path, file.previous ?? file.desired);
     }
+    for (const [path, bytes] of blockOriginals) writeBytesAtomic(path, bytes);
     throw error;
   }
   return {

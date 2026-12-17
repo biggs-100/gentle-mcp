@@ -36,6 +36,7 @@ export const claudeManifest: HostManifest = {
     remoteEntryStyle: 'http',
     pluginDelivery: 'none',
     skillDelivery: 'none',
+    instructionBlock: true,
     engramPluginSetupAgent: 'claude-code',
   },
   detection: [
@@ -85,9 +86,19 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
     const env = options.env ?? process.env;
     const configPath = resolveConfigPath(homeDir, env, options.configPath);
     const configDir = dirname(configPath);
+    // The instruction file is CLAUDE.md, a directory-sibling of Claude Code's
+    // state: `<CLAUDE_CONFIG_DIR>/CLAUDE.md` when that env names the config
+    // directory, else `~/.claude/CLAUDE.md`. It is deliberately NOT derived
+    // from configPath: Claude reads CLAUDE.md from its config directory even
+    // when the MCP config file was pointed elsewhere with --config.
+    const configDirEnv = envValue(env[CONFIG_DIR_ENV]);
+    const instructionsDir = configDirEnv !== undefined ? resolve(configDirEnv) : join(homeDir, '.claude');
     return {
       configPath,
       configDir,
+      ...(manifest.capabilities.instructionBlock === true
+        ? { instructionsPath: join(instructionsDir, 'CLAUDE.md') }
+        : {}),
       backupsRoot:
         options.backupsDir !== undefined
           ? join(resolve(options.backupsDir), manifest.id)
@@ -129,7 +140,13 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
     resolveLayout,
 
     ownedRoots(layout: HostLayout): HostOwnedRoots {
-      return { exactFiles: [layout.configPath], subtrees: [] };
+      // The instruction file is an exact owned destination when the host has
+      // one: setup writes a managed block there, so its backup/restore and
+      // removal paths must be confined to it like the config.
+      return {
+        exactFiles: [...(layout.instructionsPath !== undefined ? [layout.instructionsPath] : []), layout.configPath],
+        subtrees: [],
+      };
     },
 
     mergeOwnEntry(config: ConfigObject, entrypoint: string): PlanResult {

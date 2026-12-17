@@ -12,8 +12,30 @@
 export interface InstalledFileRecord {
   /** Absolute path, exactly as setup wrote the file. */
   readonly path: string;
-  /** Lowercase hex SHA-256 of the exact installed bytes. */
+  /**
+   * Lowercase hex SHA-256 of the exact installed bytes. For a
+   * `managed-block` record this is the digest of the owned blocks' contents,
+   * never the whole file's: the surrounding bytes belong to the user.
+   */
   readonly sha256: string;
+  /**
+   * What this record owns. Absent is the legacy whole-file record: setup
+   * wrote every byte at `path`. `managed-block` means setup owns only the
+   * named marker-delimited blocks inside a file the user also edits, so
+   * removal splices those blocks out and never deletes the file's other
+   * bytes.
+   */
+  readonly kind?: 'managed-block';
+  /**
+   * For a `managed-block` record: the block ids owned inside `path`, sorted.
+   * One record per file, so block ownership never duplicates a path.
+   */
+  readonly blockIds?: readonly string[];
+}
+
+/** Whether a ledger record owns managed blocks inside a shared file rather than the whole file. */
+export function isManagedBlockRecord(record: InstalledFileRecord): boolean {
+  return record.kind === 'managed-block';
 }
 
 /** A ledgered file whose current bytes no longer match what setup installed. */

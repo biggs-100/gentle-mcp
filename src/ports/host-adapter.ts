@@ -37,6 +37,12 @@ export interface HostLayout {
   readonly pluginsDir?: string;
   /** Skills root setup copies canonical skills into, when the host takes skill delivery (opencode). */
   readonly skillsDir?: string;
+  /**
+   * The host's instruction file (CLAUDE.md / AGENTS.md), where a persona is
+   * delivered as a managed block. Present only when the manifest declares
+   * `instructionBlock`; absent means the host has no instruction surface.
+   */
+  readonly instructionsPath?: string;
   /** The per-host managed-backups root (beside the config unless overridden). */
   readonly backupsRoot: string;
   /** Home directory this layout was resolved against. */

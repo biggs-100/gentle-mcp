@@ -1060,10 +1060,13 @@ describe('per-host adapters (feature 0061)', () => {
     assert.deepEqual(piAdapter.stdioEntry(['engram', 'mcp']), { command: 'engram', args: ['mcp'] });
     assert.deepEqual(piAdapter.remoteEntry('https://example.test/mcp'), { url: 'https://example.test/mcp' });
     assert.deepEqual(piAdapter.engramPluginSetupTokens(['engram', 'mcp']), ['engram', 'setup', 'pi']);
-    // Owned roots: exact config file plus the skills subtree, and no plugin.
+    // Owned roots: exact config file and instruction file plus the skills
+    // subtree, and no plugin.
     const piLayout = piAdapter.resolveLayout({ homeDir: '/home/tester' });
     const piRoots = piAdapter.ownedRoots(piLayout);
-    assert.deepEqual(piRoots.exactFiles, [piLayout.configPath]);
+    assert.deepEqual(piRoots.exactFiles, [piLayout.configPath, piLayout.instructionsPath]);
+    assert.equal(piLayout.instructionsPath, join(piLayout.configDir, 'AGENTS.md'));
+    assert.ok(piLayout.instructionsPath?.endsWith(join('.pi', 'agent', 'AGENTS.md')));
     assert.deepEqual(piRoots.subtrees, [piLayout.skillsDir]);
   });
 
@@ -1239,31 +1242,43 @@ describe('Pi host setup / uninstall (ADR 0048)', () => {
 });
 
 describe('named presets in setup (feature 0082)', () => {
-  test('setup opencode --preset full installs every shipped skill and reports the undeliverable persona as skipped', () => {
+  test('setup opencode --preset full installs every shipped skill and the persona', () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
     const pluginsDir = join(base, 'plugins');
     const res = runCli(['setup', 'opencode', '--json', '--project', project, '--config', config, '--plugins-dir', pluginsDir, '--preset', 'full']);
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
-    assert.deepEqual(out.skippedComponents, ['persona/neutral'], 'the persona is skipped, not installed or refused');
+    assert.deepEqual(out.skippedComponents, [], 'every catalogued kind is deliverable on opencode now');
 
     const skills = loadComponentCatalog({ skillsRoot: join(root, 'skills'), rootDir: root });
     assert.ok(skills.length > 0);
     for (const entry of skills) {
       assert.ok(existsSync(join(base, 'skills', entry.name, 'SKILL.md')), `${entry.id} must be installed by --preset full`);
     }
+    const instructions = join(base, 'AGENTS.md');
+    assert.match(readFileSync(instructions, 'utf8'), /<!-- gentle-mcp:begin persona\/neutral -->/, 'the persona lands as a managed block');
     const state = readJson(join(project, '.gentle-mcp', 'state.json'));
-    assert.deepEqual(state.setups.opencode.components, skills.map((entry) => entry.id).sort(), 'state records only what was installed');
-    assert.equal(state.setups.opencode.components.length, 5);
+    assert.deepEqual(
+      state.setups.opencode.components,
+      [...skills.map((entry) => entry.id), 'persona/neutral'].sort(),
+      'state records only what was installed',
+    );
+    assert.equal(state.setups.opencode.components.length, 6);
   });
 
-  test('a preset whose every component is undeliverable for the host is skipped, not refused', () => {
+  test('setup claude --preset full delivers the persona and skips the undeliverable skills', () => {
     const { base, project } = sandbox();
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
     const config = join(base, 'claude.json');
-    // Claude delivers neither skills nor instruction blocks, so --preset full
-    // has nothing to install: that is a reported no-op, never a refusal.
-    const res = runCli(['setup', 'claude', '--json', '--project', project, '--config', config, '--preset', 'full']);
+    // Claude delivers instruction blocks but no skills, so --preset full
+    // installs the persona and reports the skills as skipped, never refused.
+    const res = runCli(['setup', 'claude', '--json', '--project', project, '--config', config, '--preset', 'full'], {
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: '',
+    });
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
     const catalog = loadComponentCatalog({
@@ -1271,11 +1286,13 @@ describe('named presets in setup (feature 0082)', () => {
       personasRoot: join(root, 'personas'),
       rootDir: root,
     });
-    assert.deepEqual(out.skippedComponents, catalog.map((entry) => entry.id).sort());
-    assert.equal(out.skillPaths, undefined, 'nothing was installed');
+    const skills = catalog.filter((entry) => entry.kind === 'skill');
+    assert.deepEqual(out.skippedComponents, skills.map((entry) => entry.id).sort());
+    assert.equal(out.skillPaths, undefined, 'no skill was installed');
+    assert.ok(existsSync(join(home, '.claude', 'CLAUDE.md')), 'the persona lands in the instruction file');
     assert.deepEqual(
       readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.components,
-      [],
+      ['persona/neutral'],
       'state records only what was installed',
     );
   });
@@ -1393,19 +1410,16 @@ describe('component selection in setup (feature 0078)', () => {
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a refused selection must not record state');
   });
 
-  test('setup opencode --component persona/neutral is refused as undeliverable, not unknown, and writes nothing', () => {
+  test('setup opencode --component persona/neutral delivers a managed block into AGENTS.md', () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
     const res = runCli([
       'setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'),
       '--component', 'persona/neutral',
     ]);
-    assert.equal(res.status, 1);
-    assert.match(res.stderr, /undeliverable_component/, 'the persona is catalogued, so the refusal is about delivery');
-    assert.doesNotMatch(res.stderr, /unknown_component/, 'a persona in the catalog is never refused as unknown');
-    assert.equal(existsSync(config), false, 'a refused selection must not write the config');
-    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a refused selection must not record state');
-    assert.equal(existsSync(join(base, '.gentle-mcp-backups')), false, 'a refused selection must not take a backup');
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(readFileSync(join(base, 'AGENTS.md'), 'utf8'), /<!-- gentle-mcp:begin persona\/neutral -->/);
+    assert.deepEqual(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.components, ['persona/neutral']);
   });
 
   test('an unknown component id is refused before any write', () => {
@@ -1706,6 +1720,256 @@ describe('component-aware uninstall (feature 0079)', () => {
     await uninstallHost('opencode', opts);
     assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, undefined, 'uninstall with [] is the full uninstall, same meaning');
     assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+  });
+});
+
+describe('persona delivery as a managed block (feature 0085)', () => {
+  const blockCount = (text: string, id = 'persona/neutral') =>
+    (text.match(new RegExp(`<!-- gentle-mcp:begin ${id.replace('/', '\\/')} -->`, 'g')) ?? []).length;
+
+  /** A temp home and the CLAUDE.md path Claude resolves from it. */
+  function claudeHome(base: string) {
+    const home = join(base, 'home');
+    const configDir = join(home, '.claude');
+    mkdirSync(configDir, { recursive: true });
+    return { home, configDir, instructions: join(configDir, 'CLAUDE.md'), env: { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: '' } };
+  }
+
+  test('setup claude splices a managed block into CLAUDE.md, preserving user text before and after it', () => {
+    const { base, project } = sandbox();
+    const { instructions, env } = claudeHome(base);
+    const config = join(base, 'claude.json');
+    const userText = 'user text before\n\nkeep me after\n';
+    writeFileSync(instructions, userText);
+
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--component', 'persona/neutral'], env);
+    assert.equal(res.status, 0, res.stderr);
+    const text = readFileSync(instructions, 'utf8');
+    assert.ok(text.startsWith('user text before'), 'bytes before the block are preserved');
+    assert.ok(text.includes('keep me after'), 'bytes after the block are preserved');
+    assert.equal(blockCount(text), 1);
+    assert.ok(text.includes(readFileSync(join(root, 'personas', 'neutral.md'), 'utf8').split('\n')[0]), 'the shipped persona text is inside the block');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.claude.components, ['persona/neutral']);
+    const record = state.setups.claude.installedFiles.find((entry: any) => entry.path === instructions);
+    assert.equal(record.kind, 'managed-block', 'the ledger never claims whole-file ownership');
+    assert.deepEqual(record.blockIds, ['persona/neutral']);
+  });
+
+  test('setup opencode writes ~/.config/opencode/AGENTS.md, preserving user text', () => {
+    const { base, project } = sandbox();
+    const home = join(base, 'home');
+    const instructions = join(home, '.config', 'opencode', 'AGENTS.md');
+    mkdirSync(dirname(instructions), { recursive: true });
+    const userText = '# My notes\n\nuser line\n';
+    writeFileSync(instructions, userText);
+    const res = runCli(['setup', 'opencode', '--project', project, '--component', 'persona/neutral'], {
+      HOME: home,
+      USERPROFILE: home,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const text = readFileSync(instructions, 'utf8');
+    assert.ok(text.startsWith('# My notes'), 'the user heading survives');
+    assert.ok(text.includes('user line'));
+    assert.equal(blockCount(text), 1);
+  });
+
+  test('setup pi writes AGENTS.md in its agent directory, preserving user text', () => {
+    const { base, project } = sandbox();
+    const agentDir = join(base, 'agent');
+    mkdirSync(agentDir, { recursive: true });
+    const instructions = join(agentDir, 'AGENTS.md');
+    const userText = 'pi notes\n';
+    writeFileSync(instructions, userText);
+    const res = runCli(['setup', 'pi', '--project', project, '--config', join(agentDir, 'mcp.json'), '--component', 'persona/neutral']);
+    assert.equal(res.status, 0, res.stderr);
+    const text = readFileSync(instructions, 'utf8');
+    assert.ok(text.startsWith('pi notes'));
+    assert.equal(blockCount(text), 1);
+  });
+
+  test('re-setup is idempotent: one block, and no second managed backup', () => {
+    const { base, project } = sandbox();
+    const args = ['setup', 'opencode', '--json', '--project', project, '--config', join(base, 'opencode.json'), '--plugins-dir', join(base, 'plugins'), '--component', 'persona/neutral'];
+    const first = JSON.parse(runCli(args).stdout);
+    assert.ok(first.backupId, 'the first setup changes bytes and is backed up');
+    const second = JSON.parse(runCli(args).stdout);
+    assert.equal(second.backupId, undefined, 'an unchanged re-setup takes no backup');
+    assert.equal(blockCount(readFileSync(join(base, 'AGENTS.md'), 'utf8')), 1, 'the block is never duplicated');
+  });
+
+  test('uninstall --component persona removes only the block and restores the user bytes exactly', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const instructions = join(base, 'AGENTS.md');
+    const original = 'line one\n\nline two\n';
+    writeFileSync(instructions, original);
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'persona/neutral']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(instructions, 'utf8'), original, 'the surrounding bytes are byte-identical to before setup');
+    assert.ok(!readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.components.includes('persona/neutral'));
+  });
+
+  test('uninstall full keeps the instruction file when it has user content', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const instructions = join(base, 'AGENTS.md');
+    const original = 'user preamble\n';
+    writeFileSync(instructions, original);
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(instructions, 'utf8'), original, 'only our block left the file');
+  });
+
+  test('uninstall full deletes the instruction file when only our block existed', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const instructions = join(base, 'AGENTS.md');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+    assert.ok(existsSync(instructions));
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(existsSync(instructions), false, 'a file that held only the managed block is removed');
+  });
+
+  test('a user-edited block is kept-modified on uninstall and stays owned', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const instructions = join(base, 'AGENTS.md');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+    const edited = readFileSync(instructions, 'utf8').replace(
+      /(<!-- gentle-mcp:begin persona\/neutral -->\n)/,
+      '$1edited by the user\n',
+    );
+    writeFileSync(instructions, edited);
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'persona/neutral']);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.ledgerKeptModified.length, 1);
+    assert.equal(out.ledgerKeptModified[0].path, instructions);
+    assert.equal(readFileSync(instructions, 'utf8'), edited, 'the user edit is never deleted');
+    assert.ok(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.components.includes('persona/neutral'), 'the kept block stays owned');
+  });
+
+  test('sync refreshes the block when the shipped persona text changes, keeping user bytes', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const instructions = join(base, 'AGENTS.md');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...hostArgs, '--component', 'persona/neutral']).status, 0);
+    const withUserBytes = 'user intro\n' + readFileSync(instructions, 'utf8');
+    writeFileSync(instructions, withUserBytes);
+
+    // The "shipped" persona text changes: a fixture file stands in for the
+    // catalog asset, named admin to tell it apart from neutral.
+    const fixture = join(base, 'admin.md');
+    writeFileSync(fixture, 'Admin persona: audit before acting.\n');
+    const realCatalog = loadComponentCatalog({ skillsRoot: join(root, 'skills'), personasRoot: join(root, 'personas'), rootDir: root });
+    const catalogLoader = () =>
+      realCatalog.map((entry) => (entry.id === 'persona/neutral' ? { ...entry, assets: [fixture] } : entry));
+
+    const report = await syncHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      catalogLoader,
+    });
+    assert.ok(report.refreshed.includes(instructions), 'the stale block is refreshed');
+    const text = readFileSync(instructions, 'utf8');
+    assert.ok(text.includes('Admin persona: audit before acting.'), 'the shipped text replaces the old block');
+    assert.ok(!text.includes('Keep replies concise'), 'the old persona text is gone');
+    assert.ok(text.startsWith('user intro'), 'the user bytes are untouched');
+    assert.equal(blockCount(text), 1);
+  });
+
+  test('uninstall --component refuses a managed-block ledger path outside the owned roots and touches nothing', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+    const instructions = join(base, 'AGENTS.md');
+    // A hand-edited ledger record claiming a managed block outside every owned
+    // root; the bytes there are a real shipped-text block, so an unconfined
+    // uninstall would splice it away and delete the file.
+    const outside = join(base, 'outside', 'stray-agents.md');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, readFileSync(instructions));
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const state = readJson(statePath);
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.kind === 'managed-block' ? { ...record, path: outside } : record,
+    );
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    const stateBytes = readFileSync(statePath);
+    const outsideBytes = readFileSync(outside);
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'persona/neutral']);
+    assert.equal(res.status, 1, 'a managed-block path outside the owned roots is refused');
+    assert.match(res.stderr, /owned roots/);
+    assert.ok(readFileSync(outside).equals(outsideBytes), 'the confined-out file is never read, rewritten or removed');
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a refused uninstall saves no state');
+  });
+
+  test('uninstall full refuses a managed-block ledger path outside the owned roots and touches nothing', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'persona/neutral']).status, 0);
+    const instructions = join(base, 'AGENTS.md');
+    const outside = join(base, 'outside', 'stray-agents.md');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, readFileSync(instructions));
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const state = readJson(statePath);
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.kind === 'managed-block' ? { ...record, path: outside } : record,
+    );
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    const stateBytes = readFileSync(statePath);
+    const outsideBytes = readFileSync(outside);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 1, 'a managed-block path outside the owned roots is refused');
+    assert.match(res.stderr, /owned roots/);
+    assert.ok(readFileSync(outside).equals(outsideBytes), 'the confined-out file is never read, rewritten or removed');
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a refused uninstall saves no state');
+  });
+
+  test('a malformed marker layout refuses before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const instructions = join(base, 'AGENTS.md');
+    writeFileSync(instructions, '<!-- gentle-mcp:begin persona/neutral -->\nhalf written\n');
+    const before = readFileSync(instructions);
+
+    const res = runCli([
+      'setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'),
+      '--component', 'persona/neutral',
+    ]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unterminated_begin/);
+    assert.ok(readFileSync(instructions).equals(before), 'the ambiguous file is never repaired');
+    assert.equal(existsSync(config), false, 'nothing was written');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'nothing was recorded');
   });
 });
 
@@ -2276,6 +2540,35 @@ describe('sync verb (feature 0080)', () => {
     assert.equal(res.status, 1, 'an orphan outside the owned roots is refused');
     assert.match(res.stderr, /owned roots/);
     assert.equal(readFileSync(outside, 'utf8'), 'stray bytes\n', 'nothing outside the owned roots is removed');
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'a refused sync saves no state');
+  });
+
+  test('a managed-block ledger path outside the owned roots is refused before sync reads or unlinks it', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...hostArgs, '--component', 'persona/neutral']).status, 0);
+    const instructions = join(base, 'AGENTS.md');
+    // A hand-edited ledger: the record claims a managed block outside every
+    // owned root. The bytes there are a real block holding the shipped text,
+    // so without confinement sync would retire (unlink) this file.
+    const outside = join(base, 'outside', 'stray-agents.md');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, readFileSync(instructions));
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.kind === 'managed-block' ? { ...record, path: outside } : record,
+    );
+    state.setups.opencode.components = [];
+    writeState(project, state);
+    const outsideBytes = readFileSync(outside);
+    const stateBytes = readFileSync(statePath(project));
+
+    const res = runCli(['sync', 'opencode', ...hostArgs]);
+    assert.equal(res.status, 1, 'a managed-block path outside the owned roots is refused');
+    assert.match(res.stderr, /owned roots/);
+    assert.ok(readFileSync(outside).equals(outsideBytes), 'the confined-out file is never read, rewritten or removed');
     assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'a refused sync saves no state');
   });
 });

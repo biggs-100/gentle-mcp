@@ -39,6 +39,7 @@ export const opencodeManifest: HostManifest = {
     remoteEntryStyle: 'remote',
     pluginDelivery: 'wholesale-file',
     skillDelivery: 'wholesale-copy',
+    instructionBlock: true,
     engramPluginSetupAgent: 'opencode',
   },
   detection: [
@@ -127,6 +128,10 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
       configDir,
       pluginsDir: resolve(options.pluginsDir ?? join(homeDir, '.config', 'opencode', 'plugins')),
       skillsDir: resolve(options.skillsDir ?? join(configDir, 'skills')),
+      // OpenCode reads AGENTS.md beside its config file, so the instruction
+      // path is always the config directory's sibling - an explicit --config
+      // moves it with the config, exactly as the host would.
+      ...(manifest.capabilities.instructionBlock === true ? { instructionsPath: join(configDir, 'AGENTS.md') } : {}),
       backupsRoot:
         options.backupsDir !== undefined
           ? join(resolve(options.backupsDir), manifest.id)
@@ -169,7 +174,11 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
 
     ownedRoots(layout: HostLayout): HostOwnedRoots {
       return {
-        exactFiles: [layout.configPath, ...(deliversPlugin ? [pluginPathFor(layout)] : [])],
+        exactFiles: [
+          layout.configPath,
+          ...(layout.instructionsPath !== undefined ? [layout.instructionsPath] : []),
+          ...(deliversPlugin ? [pluginPathFor(layout)] : []),
+        ],
         subtrees: deliversSkills ? [layout.skillsDir ?? join(layout.configDir, 'skills')] : [],
       };
     },
