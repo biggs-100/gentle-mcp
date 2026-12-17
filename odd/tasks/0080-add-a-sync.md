@@ -9,7 +9,7 @@ R1 · "Add a sync verb that reconciles installed components with the catalog"
 ## Done when
 
 ## Steps
-- [ ] T1 · Add a sync verb that reconciles installed components with the catalog   R1 · S1
+- [x] T1 · Add a sync verb that reconciles installed components with the catalog   R1 · S1 · tree:d5f0b0466f24dd6b3f9dc003c0f3ce81ae7c34f0
 
 ## History
 L1 · "Add a sync verb that reconciles installed components with the catalog"
