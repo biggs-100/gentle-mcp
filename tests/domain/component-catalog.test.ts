@@ -16,9 +16,9 @@ import type { HostCapabilities } from '../../src/domain/host-manifest.ts';
 
 // Deliberately not alphabetical: catalog order is the order entries were declared.
 const catalog: readonly ComponentEntry[] = [
-  { id: componentId('skill', 'workflow'), kind: 'skill', name: 'workflow', description: 'Plan and track multi-step work.' },
-  { id: componentId('skill', 'testing'), kind: 'skill', name: 'testing', description: 'Write the failing test first.' },
-  { id: componentId('skill', 'commits'), kind: 'skill', name: 'commits', description: 'One task, one commit.' },
+  { id: componentId('skill', 'workflow'), kind: 'skill', name: 'workflow', description: 'Plan and track multi-step work.', assets: ['skills/workflow'] },
+  { id: componentId('skill', 'testing'), kind: 'skill', name: 'testing', description: 'Write the failing test first.', assets: ['skills/testing'] },
+  { id: componentId('skill', 'commits'), kind: 'skill', name: 'commits', description: 'One task, one commit.', assets: ['skills/commits'] },
 ];
 
 const capabilities = (skillDelivery: HostCapabilities['skillDelivery']): HostCapabilities => ({
@@ -108,6 +108,12 @@ describe('validating a selection against a host', () => {
     const selected = [componentId('skill', 'commits'), componentId('skill', 'workflow')];
     const expanded = validateSelection(catalog, selected, capabilities('wholesale-copy'));
     assert.deepEqual(expanded.map((entry) => entry.id), ['skill/workflow', 'skill/commits']);
+  });
+
+  test('an entry keeps its asset locators through expansion and validation', () => {
+    const selected = [componentId('skill', 'workflow')];
+    assert.deepEqual(expandSelection(catalog, selected)[0]?.assets, ['skills/workflow']);
+    assert.deepEqual(validateSelection(catalog, selected, capabilities('wholesale-copy'))[0]?.assets, ['skills/workflow']);
   });
 
   test('an id not in the catalog is refused as unknown_component naming the id', () => {

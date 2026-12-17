@@ -34,15 +34,17 @@ export function componentId(kind: ComponentKind, name: string): ComponentId {
 }
 
 /**
- * One catalog entry: identity, kind, the name a host files it under, and the
- * human description. Asset paths are deliberately absent - they belong to the
- * catalog data, not the model.
+ * One catalog entry: identity, kind, the name a host files it under, the
+ * human description, and the repo-relative source paths that make it up.
+ * `assets` is what a delivery step copies (for a skill, its directory under
+ * `skills/`); it stays kind-generic so a new kind never reshapes the entry.
  */
 export interface ComponentEntry {
   readonly id: ComponentId;
   readonly kind: ComponentKind;
   readonly name: string;
   readonly description: string;
+  readonly assets: readonly string[];
 }
 
 /** What the user asked to install: ids only, resolved against the catalog. */
