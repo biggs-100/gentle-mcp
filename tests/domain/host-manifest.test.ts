@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -109,6 +110,8 @@ describe('shipped manifest capabilities and descriptors', () => {
     assert.equal(capabilities.remoteEntryStyle, 'http');
     assert.equal(capabilities.pluginDelivery, 'none');
     assert.equal(capabilities.skillDelivery, 'none');
+    assert.equal(capabilities.subagentDir, true);
+    assert.equal(capabilities.commandDir, true);
     assert.equal(capabilities.engramPluginSetupAgent, 'claude-code');
   });
 
@@ -119,6 +122,8 @@ describe('shipped manifest capabilities and descriptors', () => {
     assert.equal(capabilities.remoteEntryStyle, 'remote');
     assert.equal(capabilities.pluginDelivery, 'wholesale-file');
     assert.equal(capabilities.skillDelivery, 'wholesale-copy');
+    assert.equal(capabilities.subagentDir, true);
+    assert.equal(capabilities.commandDir, true);
     assert.equal(capabilities.engramPluginSetupAgent, 'opencode');
   });
 
@@ -129,6 +134,8 @@ describe('shipped manifest capabilities and descriptors', () => {
     assert.equal(capabilities.remoteEntryStyle, 'url');
     assert.equal(capabilities.pluginDelivery, 'none');
     assert.equal(capabilities.skillDelivery, 'wholesale-copy');
+    assert.equal(capabilities.subagentDir, undefined, 'pi exposes no subagent directory');
+    assert.equal(capabilities.commandDir, undefined, 'pi exposes no command directory');
     assert.equal(capabilities.engramPluginSetupAgent, 'pi');
   });
 
@@ -283,6 +290,48 @@ describe('adapters execute from their manifest', () => {
     assert.deepEqual(noSkills.planOwnedFiles(layout, '/entry.js', REPO_ROOT), []);
   });
 
+  test('claude and opencode enumerate the shipped subagents/commands into their host dirs; pi delivers none', () => {
+    const shipped = (tree: string): string[] =>
+      readdirSync(join(REPO_ROOT, tree), { withFileTypes: true })
+        .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.md'))
+        .map((entry) => entry.name.slice(0, -'.md'.length))
+        .sort();
+    const expected = (kind: 'subagent' | 'command') => shipped(`${kind}s`).map((name) => `${kind}/${name}`);
+
+    const claudeLayout = claudeAdapter.resolveLayout({ homeDir: HOME, env: {} });
+    assert.ok(claudeLayout.subagentsDir?.endsWith(join('.claude', 'agents')));
+    assert.ok(claudeLayout.commandsDir?.endsWith(join('.claude', 'commands')));
+    const claudePlans = claudeAdapter.planOwnedFiles(claudeLayout, '/entry.js', REPO_ROOT);
+    assert.deepEqual(claudePlans.filter((plan) => plan.kind === 'subagent').map((plan) => plan.component).sort(), expected('subagent'));
+    assert.deepEqual(claudePlans.filter((plan) => plan.kind === 'command').map((plan) => plan.component).sort(), expected('command'));
+    assert.ok(claudePlans.every((plan) => plan.path.endsWith('.md')), 'claude delivers only Markdown components');
+
+    const opencodeLayout = opencodeAdapter.resolveLayout({ homeDir: HOME, env: {} });
+    const opencodePlans = opencodeAdapter.planOwnedFiles(opencodeLayout, '/entry.js', REPO_ROOT);
+    assert.deepEqual(opencodePlans.filter((plan) => plan.kind === 'subagent').map((plan) => plan.component).sort(), expected('subagent'));
+    assert.deepEqual(opencodePlans.filter((plan) => plan.kind === 'command').map((plan) => plan.component).sort(), expected('command'));
+    assert.ok(opencodePlans.filter((plan) => plan.kind === 'skill').every((plan) => plan.component?.startsWith('skill/')));
+
+    const piLayout = piAdapter.resolveLayout({ homeDir: HOME, env: {} });
+    assert.equal(piLayout.subagentsDir, undefined);
+    assert.equal(piLayout.commandsDir, undefined);
+    assert.ok(
+      !piAdapter.ownedFilePaths(piLayout, REPO_ROOT).some((path) => path.endsWith('.md') && !path.includes(`${sep}skills${sep}`)),
+      'pi delivers no subagent or command file',
+    );
+  });
+
+  test('flipped claude delivery tags remove that Markdown kind from the enumeration', () => {
+    const noSubagents = createClaudeAdapter({
+      ...claudeManifest,
+      capabilities: { ...claudeManifest.capabilities, subagentDir: false },
+    });
+    const layout = noSubagents.resolveLayout({ homeDir: HOME, env: {} });
+    assert.equal(layout.subagentsDir, undefined);
+    const plans = noSubagents.planOwnedFiles(layout, '/entry.js', REPO_ROOT);
+    assert.deepEqual(plans.map((plan) => plan.kind), ['command'], 'subagentDir false leaves only commands');
+  });
+
   test('an unreachable host entry style tag throws naming the tag', () => {
     const badStdio = createClaudeAdapter({
       ...claudeManifest,
@@ -332,7 +381,11 @@ describe('adapters execute from their manifest', () => {
     assert.ok(!noSkillPaths.some((path) => path.includes(`${sep}skills${sep}`)), 'skillDelivery none removes skill files');
     assert.ok(noSkillPaths.some((path) => path.endsWith('gentle-mcp.ts')), 'skillDelivery none keeps the plugin file');
     const noSkillPlans = noSkills.planOwnedFiles(layout, '/entry.js', REPO_ROOT);
-    assert.deepEqual(noSkillPlans.map((plan) => plan.kind), ['plugin'], 'skillDelivery none plans only the plugin file');
+    assert.deepEqual(
+      noSkillPlans.map((plan) => plan.kind),
+      ['plugin', 'subagent', 'command'],
+      'skillDelivery none plans the plugin and the Markdown component kinds',
+    );
 
     const noDelivery = createOpencodeAdapter({
       ...opencodeManifest,

@@ -28,6 +28,11 @@ import { createTask } from '../../src/domain/task.ts';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const CLI = join(root, 'dist/cli.js');
 
+// Claude files subagents/commands under its instruction directory, so the suite
+// must never let those writes reach the developer's real ~/.claude. Explicit
+// --config still decides each test's config path; only the instruction root moves.
+process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'gentle-mcp-claude-home-'));
+
 function sandbox() {
   const base = mkdtempSync(join(tmpdir(), 'gentle-mcp-cli-'));
   const project = join(base, 'project');
@@ -813,18 +818,21 @@ describe('CLI setup / uninstall (explicit temp paths only)', () => {
     assert.equal(readJson(config).mcp['gentle-mcp'], undefined);
   });
 
-  test('ledger: claude setup owns no wholesale files, so its ledger is empty and config entry removal still works', () => {
+  test('ledger: claude setup ledgers its delivered subagents/commands and config entry removal still works', () => {
     const { base, project } = sandbox();
     const config = join(base, 'claude.json');
     writeFileSync(config, '{"theme":"dark","mcpServers":{}}\n');
     assert.equal(runCli(['setup', 'claude', '--project', project, '--config', config]).status, 0);
     const state = readJson(join(project, '.gentle-mcp', 'state.json'));
-    assert.deepEqual(state.setups.claude.installedFiles, [], 'claude setup installs only a merged config entry: nothing wholesale to ledger');
+    const ledger = state.setups.claude.installedFiles as Array<{ path: string }>;
+    assert.equal(ledger.length, 2, 'claude delivers one subagent and one command file');
+    assert.ok(ledger.some((record) => record.path.endsWith(join('agents', 'explorer.md'))));
+    assert.ok(ledger.some((record) => record.path.endsWith(join('commands', 'check.md'))));
 
     const res = runCli(['uninstall', 'claude', '--project', project, '--config', config]);
     assert.equal(res.status, 0, res.stderr);
     const out = JSON.parse(res.stdout);
-    assert.deepEqual(out.ledgerRemoved, []);
+    assert.deepEqual([...out.ledgerRemoved].sort(), ledger.map((record) => record.path).sort());
     assert.deepEqual(out.ledgerKeptModified, []);
     assert.deepEqual(out.ledgerAlreadyAbsent, []);
     const parsed = readJson(config);
@@ -891,7 +899,7 @@ describe('per-host adapters (feature 0061)', () => {
   test('layout resolution honors home dir, env config overrides, and explicit overrides', () => {
     const home = join(sandbox().base, 'home');
     mkdirSync(home, { recursive: true });
-    assert.equal(claudeAdapter.resolveLayout({ homeDir: home }).configPath, join(home, '.claude.json'));
+    assert.equal(claudeAdapter.resolveLayout({ homeDir: home, env: {} }).configPath, join(home, '.claude.json'));
     assert.equal(
       claudeAdapter.resolveLayout({ homeDir: home, env: { CLAUDE_CONFIG_PATH: join(home, 'alt.json') } }).configPath,
       join(home, 'alt.json'),
@@ -1024,10 +1032,10 @@ describe('per-host adapters (feature 0061)', () => {
   test('backups root sits beside the config per host and honors the backupsDir override', () => {
     const home = join(sandbox().base, 'home2');
     mkdirSync(home, { recursive: true });
-    const layout = claudeAdapter.resolveLayout({ homeDir: home });
+    const layout = claudeAdapter.resolveLayout({ homeDir: home, env: {} });
     assert.equal(layout.backupsRoot, join(home, '.gentle-mcp-backups', 'claude'));
     assert.equal(
-      claudeAdapter.resolveLayout({ homeDir: home, backupsDir: join(home, 'bk') }).backupsRoot,
+      claudeAdapter.resolveLayout({ homeDir: home, env: {}, backupsDir: join(home, 'bk') }).backupsRoot,
       join(home, 'bk', 'claude'),
     );
     const piLayout = piAdapter.resolveLayout({ homeDir: home, env: {} });
@@ -1070,7 +1078,7 @@ describe('per-host adapters (feature 0061)', () => {
     assert.deepEqual(piRoots.subtrees, [piLayout.skillsDir]);
   });
 
-  test('owned-file enumeration equals the ledger set setup actually writes, and claude owns nothing wholesale', async () => {
+  test('owned-file enumeration equals the ledger set setup actually writes, and claude enumerates its subagents/commands', async () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
     const pluginsDir = join(base, 'plugins');
@@ -1089,8 +1097,18 @@ describe('per-host adapters (feature 0061)', () => {
     const owned = opencodeAdapter.ownedFilePaths(layout, root).sort();
     assert.deepEqual(owned, ledgerPaths);
     assert.ok(owned.includes(join(pluginsDir, 'gentle-mcp.ts')));
-    assert.deepEqual(claudeAdapter.ownedFilePaths(claudeAdapter.resolveLayout({ configPath: config }), root), []);
-    assert.deepEqual(claudeAdapter.planOwnedFiles(layout, join(root, 'dist', 'index.js'), root), []);
+    const claudeLayout = claudeAdapter.resolveLayout({ configPath: config });
+    const claudeOwned = claudeAdapter.ownedFilePaths(claudeLayout, root).sort();
+    assert.deepEqual(
+      claudeOwned,
+      [
+        join(claudeLayout.subagentsDir!, 'explorer.md'),
+        join(claudeLayout.commandsDir!, 'check.md'),
+      ].sort(),
+    );
+    const claudePlans = claudeAdapter.planOwnedFiles(claudeLayout, join(root, 'dist', 'index.js'), root);
+    assert.deepEqual(claudePlans.map((plan) => plan.kind).sort(), ['command', 'subagent']);
+    assert.deepEqual(claudePlans.map((plan) => plan.component).sort(), ['command/check', 'subagent/explorer']);
   });
 
   test('detectInstalledHosts reads probes without throwing on weird or failing probes', () => {
@@ -1242,7 +1260,7 @@ describe('Pi host setup / uninstall (ADR 0048)', () => {
 });
 
 describe('named presets in setup (feature 0082)', () => {
-  test('setup opencode --preset full installs every shipped skill and the persona', () => {
+  test('setup opencode --preset full installs every shipped component and the persona', () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
     const pluginsDir = join(base, 'plugins');
@@ -1258,13 +1276,16 @@ describe('named presets in setup (feature 0082)', () => {
     }
     const instructions = join(base, 'AGENTS.md');
     assert.match(readFileSync(instructions, 'utf8'), /<!-- gentle-mcp:begin persona\/neutral -->/, 'the persona lands as a managed block');
+    const catalog = loadComponentCatalog({
+      skillsRoot: join(root, 'skills'),
+      personasRoot: join(root, 'personas'),
+      subagentsRoot: join(root, 'subagents'),
+      commandsRoot: join(root, 'commands'),
+      rootDir: root,
+    });
     const state = readJson(join(project, '.gentle-mcp', 'state.json'));
-    assert.deepEqual(
-      state.setups.opencode.components,
-      [...skills.map((entry) => entry.id), 'persona/neutral'].sort(),
-      'state records only what was installed',
-    );
-    assert.equal(state.setups.opencode.components.length, 6);
+    assert.deepEqual(state.setups.opencode.components, catalog.map((entry) => entry.id).sort(), 'state records only what was installed');
+    assert.equal(state.setups.opencode.components.length, catalog.length);
   });
 
   test('setup claude --preset full delivers the persona and skips the undeliverable skills', () => {
@@ -1292,7 +1313,7 @@ describe('named presets in setup (feature 0082)', () => {
     assert.ok(existsSync(join(home, '.claude', 'CLAUDE.md')), 'the persona lands in the instruction file');
     assert.deepEqual(
       readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.components,
-      ['persona/neutral'],
+      ['command/check', 'persona/neutral', 'subagent/explorer'],
       'state records only what was installed',
     );
   });
@@ -1373,6 +1394,34 @@ describe('component selection in setup (feature 0078)', () => {
     assert.ok(existsSync(join(pluginsDir, 'gentle-mcp.ts')), 'the host plugin is not a catalog component and still installs');
     const state = readJson(join(project, '.gentle-mcp', 'state.json'));
     assert.deepEqual(state.setups.opencode.components, ['skill/workflow']);
+  });
+
+  test('setup opencode --component subagent/explorer --component command/check installs and ledgers both, and uninstall --component removes exactly one', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    const res = runCli([
+      'setup', 'opencode', ...hostArgs,
+      '--component', 'subagent/explorer', '--component', 'command/check',
+    ]);
+    assert.equal(res.status, 0, res.stderr);
+    const subagent = join(base, 'agents', 'explorer.md');
+    const command = join(base, 'commands', 'check.md');
+    assert.ok(existsSync(subagent), 'the selected subagent lands in <configDir>/agents');
+    assert.ok(existsSync(command), 'the selected command lands in <configDir>/commands');
+    assert.equal(existsSync(join(base, 'skills', 'workflow')), false, 'an unselected skill is not installed');
+
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.opencode.components, ['command/check', 'subagent/explorer']);
+    const ledger = (state.setups.opencode.installedFiles as Array<{ path: string }>).map((record) => record.path);
+    assert.ok(ledger.includes(subagent) && ledger.includes(command), 'both delivered files are ledgered');
+
+    const un = runCli(['uninstall', 'opencode', ...hostArgs, '--component', 'subagent/explorer']);
+    assert.equal(un.status, 0, un.stderr);
+    assert.equal(existsSync(subagent), false, 'the named component’s file is removed');
+    assert.equal(existsSync(command), true, 'the other component survives');
+    assert.deepEqual(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.components, ['command/check']);
   });
 
   test('setup without --component keeps installing every shipped skill (regression pinned)', () => {
@@ -2076,6 +2125,35 @@ describe('sync verb (feature 0080)', () => {
     );
   });
 
+  test('sync refreshes a stale subagent file and retires a command whose component left the selection', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(
+      runCli(['setup', 'opencode', ...hostArgs, '--component', 'subagent/explorer', '--component', 'command/check']).status,
+      0,
+    );
+    const subagent = join(base, 'agents', 'explorer.md');
+    const command = join(base, 'commands', 'check.md');
+    const stale = 'stale subagent bytes\n';
+    writeFileSync(subagent, stale);
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.path === subagent ? { ...record, sha256: sha256(stale) } : record,
+    );
+    state.setups.opencode.components = ['subagent/explorer']; // command dropped
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.ok(out.refreshed.includes(subagent), 'the stale subagent is refreshed from the catalog');
+    assert.ok(out.retired.some((entry: any) => entry.path === command), 'the dropped command is retired');
+    assert.equal(existsSync(command), false, 'the retired command file is removed');
+    assert.ok(readFileSync(subagent).equals(readFileSync(join(root, 'subagents', 'explorer.md'))));
+  });
+
   test('a retired component is backed up, removed and dropped from state', async () => {
     const { base, project } = sandbox();
     const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
@@ -2441,9 +2519,12 @@ describe('sync verb (feature 0080)', () => {
     const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
     const testingBytes = readFileSync(testingSkill);
     const shrunkCatalog = (repoRoot: string) =>
-      loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot }).filter(
-        (entry) => entry.id !== 'skill/testing',
-      );
+      loadComponentCatalog({
+        skillsRoot: join(repoRoot, 'skills'),
+        subagentsRoot: join(repoRoot, 'subagents'),
+        commandsRoot: join(repoRoot, 'commands'),
+        rootDir: repoRoot,
+      }).filter((entry) => entry.id !== 'skill/testing');
 
     const report = await syncHost('opencode', {
       projectPath: project,
@@ -2481,9 +2562,12 @@ describe('sync verb (feature 0080)', () => {
     ).sha256;
     writeFileSync(testingSkill, 'user testing bytes\n');
     const shrunkCatalog = (repoRoot: string) =>
-      loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot }).filter(
-        (entry) => entry.id !== 'skill/testing',
-      );
+      loadComponentCatalog({
+        skillsRoot: join(repoRoot, 'skills'),
+        subagentsRoot: join(repoRoot, 'subagents'),
+        commandsRoot: join(repoRoot, 'commands'),
+        rootDir: repoRoot,
+      }).filter((entry) => entry.id !== 'skill/testing');
 
     const report = await syncHost('opencode', {
       projectPath: project,

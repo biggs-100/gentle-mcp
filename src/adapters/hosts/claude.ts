@@ -1,6 +1,8 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+import { componentId, type ComponentId } from '../../domain/component-catalog.js';
 import { matchesDetection, type HostManifest } from '../../domain/host-manifest.js';
 import {
   mergeNamedServerEntry,
@@ -37,6 +39,8 @@ export const claudeManifest: HostManifest = {
     pluginDelivery: 'none',
     skillDelivery: 'none',
     instructionBlock: true,
+    subagentDir: true,
+    commandDir: true,
     engramPluginSetupAgent: 'claude-code',
   },
   detection: [
@@ -52,6 +56,54 @@ const CONFIG_DIR_ENV = 'CLAUDE_CONFIG_DIR';
 function envValue(value: string | undefined): string | undefined {
   const trimmed = (value ?? '').trim();
   return trimmed.length === 0 ? undefined : trimmed;
+}
+
+interface EnumeratedMarkdownFile {
+  readonly kind: 'subagent' | 'command';
+  readonly component: ComponentId;
+  readonly sourcePath: string;
+  readonly destPath: string;
+}
+
+/**
+ * Every shipped `*.md` under one Markdown component tree, with its wholesale
+ * destination. Flat by design (the trees hold one file per component), dotfiles
+ * and empty stems skipped. The one enumeration both `ownedFilePaths` and
+ * `planOwnedFiles` run on, so the ledger set and the planned set cannot drift.
+ */
+function enumerateMarkdownFiles(
+  sourceRoot: string,
+  destDir: string,
+  kind: 'subagent' | 'command',
+): EnumeratedMarkdownFile[] {
+  if (!existsSync(sourceRoot)) return [];
+  const files: EnumeratedMarkdownFile[] = [];
+  for (const entry of readdirSync(sourceRoot, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  )) {
+    if (!entry.isFile() || entry.name.startsWith('.') || !entry.name.endsWith('.md')) continue;
+    const name = entry.name.slice(0, -'.md'.length);
+    if (name.length === 0) continue;
+    files.push({
+      kind,
+      component: componentId(kind, name),
+      sourcePath: join(sourceRoot, entry.name),
+      destPath: join(destDir, entry.name),
+    });
+  }
+  return files;
+}
+
+/** Every Markdown component this host delivers, according to the resolved layout. */
+function enumerateOwnedMarkdownFiles(layout: HostLayout, repoRoot: string): EnumeratedMarkdownFile[] {
+  return [
+    ...(layout.subagentsDir !== undefined
+      ? enumerateMarkdownFiles(join(repoRoot, 'subagents'), layout.subagentsDir, 'subagent')
+      : []),
+    ...(layout.commandsDir !== undefined
+      ? enumerateMarkdownFiles(join(repoRoot, 'commands'), layout.commandsDir, 'command')
+      : []),
+  ];
 }
 
 /**
@@ -99,6 +151,12 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
       ...(manifest.capabilities.instructionBlock === true
         ? { instructionsPath: join(instructionsDir, 'CLAUDE.md') }
         : {}),
+      ...(manifest.capabilities.subagentDir === true
+        ? { subagentsDir: resolve(options.subagentsDir ?? join(instructionsDir, 'agents')) }
+        : {}),
+      ...(manifest.capabilities.commandDir === true
+        ? { commandsDir: resolve(options.commandsDir ?? join(instructionsDir, 'commands')) }
+        : {}),
       backupsRoot:
         options.backupsDir !== undefined
           ? join(resolve(options.backupsDir), manifest.id)
@@ -145,7 +203,10 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
       // removal paths must be confined to it like the config.
       return {
         exactFiles: [...(layout.instructionsPath !== undefined ? [layout.instructionsPath] : []), layout.configPath],
-        subtrees: [],
+        subtrees: [
+          ...(layout.subagentsDir !== undefined ? [layout.subagentsDir] : []),
+          ...(layout.commandsDir !== undefined ? [layout.commandsDir] : []),
+        ],
       };
     },
 
@@ -173,14 +234,23 @@ export function createClaudeAdapter(manifest: HostManifest = claudeManifest): Ho
       return [...base, 'setup', manifest.capabilities.engramPluginSetupAgent];
     },
 
-    ownedFilePaths(): string[] {
-      // Claude delivers no wholesale files: both shipped delivery tags are
-      // 'none', and this adapter has no wholesale file source to enumerate.
-      return [];
+    ownedFilePaths(layout: HostLayout, repoRoot: string): string[] {
+      return enumerateOwnedMarkdownFiles(layout, repoRoot).map((file) => file.destPath);
     },
 
-    planOwnedFiles(): OwnedFilePlan[] {
-      return [];
+    planOwnedFiles(layout: HostLayout, _entrypoint: string, repoRoot: string): OwnedFilePlan[] {
+      return enumerateOwnedMarkdownFiles(layout, repoRoot).map((file) => {
+        const desired = readFileSync(file.sourcePath, 'utf8');
+        const previous = existsSync(file.destPath) ? readFileSync(file.destPath, 'utf8') : undefined;
+        return {
+          path: file.destPath,
+          desired,
+          ...(previous !== undefined ? { previous } : {}),
+          changed: previous !== desired,
+          kind: file.kind,
+          component: file.component,
+        };
+      });
     },
 
     detect(probe: HostProbe): boolean {

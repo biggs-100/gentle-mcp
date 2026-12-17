@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+import { componentId, type ComponentId } from '../../domain/component-catalog.js';
 import { matchesDetection, type HostManifest } from '../../domain/host-manifest.js';
 import {
   mergeNamedServerEntry,
@@ -40,6 +41,8 @@ export const opencodeManifest: HostManifest = {
     pluginDelivery: 'wholesale-file',
     skillDelivery: 'wholesale-copy',
     instructionBlock: true,
+    subagentDir: true,
+    commandDir: true,
     engramPluginSetupAgent: 'opencode',
   },
   detection: [
@@ -58,6 +61,41 @@ interface EnumeratedSkillFile {
   rel: string;
   sourcePath: string;
   destPath: string;
+}
+
+interface EnumeratedMarkdownFile {
+  readonly kind: 'subagent' | 'command';
+  readonly component: ComponentId;
+  readonly sourcePath: string;
+  readonly destPath: string;
+}
+
+/**
+ * Every shipped `*.md` under one Markdown component tree, with its wholesale
+ * destination. Flat by design, dotfiles and empty stems skipped. Shares the
+ * skill enumeration's role: the ledger set and the planned set come from it.
+ */
+function enumerateMarkdownFiles(
+  sourceRoot: string,
+  destDir: string,
+  kind: 'subagent' | 'command',
+): EnumeratedMarkdownFile[] {
+  if (!existsSync(sourceRoot)) return [];
+  const files: EnumeratedMarkdownFile[] = [];
+  for (const entry of readdirSync(sourceRoot, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  )) {
+    if (!entry.isFile() || entry.name.startsWith('.') || !entry.name.endsWith('.md')) continue;
+    const name = entry.name.slice(0, -'.md'.length);
+    if (name.length === 0) continue;
+    files.push({
+      kind,
+      component: componentId(kind, name),
+      sourcePath: join(sourceRoot, entry.name),
+      destPath: join(destDir, entry.name),
+    });
+  }
+  return files;
 }
 
 function referenceRelPaths(skillDir: string): string[] {
@@ -102,6 +140,18 @@ function enumerateSkillFiles(layout: HostLayout, repoRoot: string): EnumeratedSk
   return files;
 }
 
+/** Every Markdown component this host delivers, according to the resolved layout. */
+function enumerateOwnedMarkdownFiles(layout: HostLayout, repoRoot: string): EnumeratedMarkdownFile[] {
+  return [
+    ...(layout.subagentsDir !== undefined
+      ? enumerateMarkdownFiles(join(repoRoot, 'subagents'), layout.subagentsDir, 'subagent')
+      : []),
+    ...(layout.commandsDir !== undefined
+      ? enumerateMarkdownFiles(join(repoRoot, 'commands'), layout.commandsDir, 'command')
+      : []),
+  ];
+}
+
 function pluginPathFor(layout: HostLayout): string {
   const pluginsDir = layout.pluginsDir ?? join(layout.homeDir, '.config', 'opencode', 'plugins');
   return join(pluginsDir, PLUGIN_FILE);
@@ -128,6 +178,12 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
       configDir,
       pluginsDir: resolve(options.pluginsDir ?? join(homeDir, '.config', 'opencode', 'plugins')),
       skillsDir: resolve(options.skillsDir ?? join(configDir, 'skills')),
+      ...(manifest.capabilities.subagentDir === true
+        ? { subagentsDir: resolve(options.subagentsDir ?? join(configDir, 'agents')) }
+        : {}),
+      ...(manifest.capabilities.commandDir === true
+        ? { commandsDir: resolve(options.commandsDir ?? join(configDir, 'commands')) }
+        : {}),
       // OpenCode reads AGENTS.md beside its config file, so the instruction
       // path is always the config directory's sibling - an explicit --config
       // moves it with the config, exactly as the host would.
@@ -179,7 +235,11 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
           ...(layout.instructionsPath !== undefined ? [layout.instructionsPath] : []),
           ...(deliversPlugin ? [pluginPathFor(layout)] : []),
         ],
-        subtrees: deliversSkills ? [layout.skillsDir ?? join(layout.configDir, 'skills')] : [],
+        subtrees: [
+          ...(deliversSkills ? [layout.skillsDir ?? join(layout.configDir, 'skills')] : []),
+          ...(layout.subagentsDir !== undefined ? [layout.subagentsDir] : []),
+          ...(layout.commandsDir !== undefined ? [layout.commandsDir] : []),
+        ],
       };
     },
 
@@ -211,6 +271,7 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
       const paths: string[] = [];
       if (deliversPlugin) paths.push(pluginPathFor(layout));
       if (deliversSkills) paths.push(...enumerateSkillFiles(layout, repoRoot).map((file) => file.destPath));
+      for (const file of enumerateOwnedMarkdownFiles(layout, repoRoot)) paths.push(file.destPath);
       return paths;
     },
 
@@ -244,9 +305,21 @@ export function createOpencodeAdapter(manifest: HostManifest = opencodeManifest)
             ...(previous !== undefined ? { previous } : {}),
             changed: previous !== desired,
             kind: 'skill',
-            skill: file.skill,
+            component: componentId('skill', file.skill),
           });
         }
+      }
+      for (const file of enumerateOwnedMarkdownFiles(layout, repoRoot)) {
+        const desired = readFileSync(file.sourcePath, 'utf8');
+        const previous = existsSync(file.destPath) ? readFileSync(file.destPath, 'utf8') : undefined;
+        plans.push({
+          path: file.destPath,
+          desired,
+          ...(previous !== undefined ? { previous } : {}),
+          changed: previous !== desired,
+          kind: file.kind,
+          component: file.component,
+        });
       }
       return plans;
     },
