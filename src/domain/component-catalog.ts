@@ -34,6 +34,24 @@ export function componentId(kind: ComponentKind, name: string): ComponentId {
 }
 
 /**
+ * Parse one `<kind>/<name>` token back through `componentId`, the inverse of
+ * the constructor. A token whose kind is not in `COMPONENT_KINDS` (or whose
+ * name is empty) names nothing the catalog can define, so it is refused with
+ * the same typed error a selection validation raises: `unknown_component`,
+ * carrying the offending token.
+ */
+export function parseComponentId(token: string): ComponentId {
+  const slash = token.indexOf('/');
+  const kind = slash < 0 ? token : token.slice(0, slash);
+  const name = slash < 0 ? '' : token.slice(slash + 1);
+  if (!(COMPONENT_KINDS as readonly string[]).includes(kind) || name.length === 0) {
+    // refusal:by-design operator-knowledge: only the operator knows which component id they meant
+    throw new ComponentSelectionError('unknown_component', token, 'the selected id is not in the catalog');
+  }
+  return componentId(kind as ComponentKind, name);
+}
+
+/**
  * One catalog entry: identity, kind, the name a host files it under, the
  * human description, and the repo-relative source paths that make it up.
  * `assets` is what a delivery step copies (for a skill, its directory under

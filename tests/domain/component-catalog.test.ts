@@ -8,6 +8,7 @@ import {
   componentId,
   deliverableKinds,
   expandSelection,
+  parseComponentId,
   validateSelection,
   type ComponentEntry,
   type ComponentSelection,
@@ -49,6 +50,29 @@ describe('component catalog vocabulary', () => {
   test('a component id is <kind>/<name>', () => {
     assert.equal(componentId('skill', 'workflow'), 'skill/workflow');
     assert.equal(componentId('skill', 'commits'), 'skill/commits');
+  });
+
+  test('a token parses back through the id constructor', () => {
+    assert.equal(parseComponentId('skill/workflow'), componentId('skill', 'workflow'));
+    assert.equal(parseComponentId('skill/testing'), 'skill/testing');
+  });
+
+  test('a token with an unknown kind is refused as unknown_component naming the token', () => {
+    const error = refusal(() => parseComponentId('widget/thing'));
+    assert.equal(error.code, 'unknown_component');
+    assert.equal(error.componentId, 'widget/thing');
+  });
+
+  test('a token with no name after the kind is refused as unknown_component', () => {
+    const error = refusal(() => parseComponentId('skill/'));
+    assert.equal(error.code, 'unknown_component');
+    assert.equal(error.componentId, 'skill/');
+  });
+
+  test('a bare name with no kind separator is refused as unknown_component', () => {
+    const error = refusal(() => parseComponentId('workflow'));
+    assert.equal(error.code, 'unknown_component');
+    assert.equal(error.componentId, 'workflow');
   });
 
   test('the selection refusal codes are a closed set', () => {

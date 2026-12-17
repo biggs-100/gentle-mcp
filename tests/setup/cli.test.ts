@@ -1236,6 +1236,142 @@ describe('Pi host setup / uninstall (ADR 0048)', () => {
   });
 });
 
+describe('component selection in setup (feature 0078)', () => {
+  test('setup opencode --component skill/workflow installs only workflow files and records the selection', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir, '--component', 'skill/workflow']);
+    assert.equal(res.status, 0, res.stderr);
+
+    assert.ok(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), 'the selected skill must be installed');
+    assert.ok(existsSync(join(base, 'skills', 'workflow', 'references', 'transitions.md')), 'every file of the selected skill group must be installed');
+    for (const name of ['review', 'testing', 'commits', 'slices']) {
+      assert.equal(existsSync(join(base, 'skills', name)), false, `unselected skill ${name} must not be installed`);
+    }
+    assert.ok(existsSync(join(pluginsDir, 'gentle-mcp.ts')), 'the host plugin is not a catalog component and still installs');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.opencode.components, ['skill/workflow']);
+  });
+
+  test('setup without --component keeps installing every shipped skill (regression pinned)', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir]);
+    assert.equal(res.status, 0, res.stderr);
+    for (const name of ['workflow', 'review', 'testing', 'commits', 'slices']) {
+      assert.ok(existsSync(join(base, 'skills', name, 'SKILL.md')), `a full setup must still install ${name}`);
+    }
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.equal(state.setups.opencode.components, undefined, 'no selection records no component list');
+  });
+
+  test('setup pi --component skill/workflow delivers into the Pi agent skills root', () => {
+    const { base, project } = sandbox();
+    const agentDir = join(base, 'agent');
+    const config = join(agentDir, 'mcp.json');
+    const res = runCli(['setup', 'pi', '--project', project, '--config', config, '--component', 'skill/workflow']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(existsSync(join(agentDir, 'skills', 'workflow', 'SKILL.md')), 'selected skill must land under the Pi agent skills root');
+    assert.equal(existsSync(join(agentDir, 'skills', 'review')), false, 'unselected skills must not be delivered to Pi');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.pi.components, ['skill/workflow']);
+  });
+
+  test('setup claude --component skill/workflow is refused: Claude delivers no skills', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--component', 'skill/workflow']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /undeliverable_component/);
+    assert.equal(existsSync(config), false, 'a refused selection must not write the config');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a refused selection must not record state');
+  });
+
+  test('an unknown component id is refused before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'), '--component', 'skill/ghost']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_component/);
+    assert.equal(existsSync(config), false, 'no config may be written for an unknown component');
+    assert.equal(existsSync(join(base, '.gentle-mcp-backups')), false, 'no backup may be taken for an unknown component');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('a component token with an unknown kind is refused by the same typed error before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'), '--component', 'widget/thing']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_component/);
+    assert.equal(existsSync(config), false);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('a duplicate component id is refused before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli([
+      'setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'),
+      '--component', 'skill/workflow', '--component', 'skill/workflow',
+    ]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /duplicate_component/);
+    assert.equal(existsSync(config), false, 'no config may be written for a duplicate component');
+    assert.equal(existsSync(join(base, '.gentle-mcp-backups')), false, 'no backup may be taken for a duplicate component');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('a selected skill file overwritten by a later setup is snapshotted in a managed backup and restorable', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir, '--component', 'skill/workflow'];
+    assert.equal(runCli(['setup', 'opencode', ...common]).status, 0);
+
+    const skillFile = join(base, 'skills', 'workflow', 'SKILL.md');
+    writeFileSync(skillFile, 'user-modified workflow\n');
+    const second = runCli(['setup', 'opencode', ...common]);
+    assert.equal(second.status, 0, second.stderr);
+    const backupId = JSON.parse(second.stdout).backupId as string;
+    assert.ok(backupId, 'overwriting a selected skill file must take a managed backup');
+
+    const listed = await listBackups('opencode', { configPath: config, pluginsDir });
+    const record = listed.find((backup) => backup.id === backupId);
+    assert.ok(record, 'the managed backup must be listed');
+    assert.ok(record!.files.some((file) => file.path === skillFile), 'the overwritten skill file must be snapshotted');
+
+    const restored = await restoreBackup('opencode', { projectPath: project, configPath: config, pluginsDir, backupId });
+    assert.ok(restored.restored.includes(skillFile));
+    assert.equal(readFileSync(skillFile, 'utf8'), 'user-modified workflow\n', 'restore must bring the snapshot bytes back');
+  });
+
+  test('two setups with different selections accumulate the component list without duplicates; uninstall removes ledgered files and the record', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/testing']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.opencode.components, ['skill/testing', 'skill/workflow'], 'selections accumulate sorted and unique');
+    const ledgerPaths = state.setups.opencode.installedFiles.map((file: any) => file.path) as string[];
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    for (const path of ledgerPaths) {
+      assert.equal(existsSync(path), false, `${path} must be removed by uninstall`);
+    }
+    assert.equal(existsSync(join(base, 'skills', 'testing', 'SKILL.md')), false, 'a file from an earlier selection is still removed');
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, undefined, 'uninstall removes the host record, component list included');
+  });
+});
+
 // Fake Engram MCP server over stdio: initialize (+ optional failure) and
 // tools/list containing mem_save. Lives in a directory with a space so the
 // --engram-bin template quoting is exercised.

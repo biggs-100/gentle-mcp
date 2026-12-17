@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
+import { parseComponentId } from './domain/component-catalog.js';
 import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
@@ -52,6 +53,8 @@ interface Flags {
   hostFlag?: string;
   backupId?: string;
   backupsDir?: string;
+  /** Repeatable `--component <id>` tokens for a selected setup (feature 0078). */
+  components?: string[];
   channel?: string;
   force: boolean;
   applyUpdate: boolean;
@@ -205,6 +208,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
       case '--backups-dir':
         flags.backupsDir = value();
         break;
+      case '--component':
+        (flags.components ??= []).push(value());
+        break;
       case '--channel':
         flags.channel = value();
         break;
@@ -275,6 +281,11 @@ async function main(): Promise<void> {
       if (flags.registerContext7 || flags.context7Url !== undefined) {
         opts.registerContext7 = true;
         if (flags.context7Url !== undefined) opts.context7Url = flags.context7Url;
+      }
+      // Each token goes through the domain id constructor first: an unknown
+      // kind is refused by the same typed error the catalog validation uses.
+      if (flags.components !== undefined) {
+        opts.componentSelection = flags.components.map((token) => parseComponentId(token));
       }
     }
     const result = command === 'setup' ? await setupHost(kind, opts) : await uninstallHost(kind, opts);

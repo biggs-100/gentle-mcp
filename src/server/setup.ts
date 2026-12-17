@@ -26,6 +26,8 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
+import { validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
+import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import {
   hasSkillRegistryMarker,
@@ -71,6 +73,13 @@ export interface SetupOptions {
   backupsDir?: string;
   /** Unpinned managed backups retained per host after this setup; defaults to BACKUP_RETENTION_DEFAULT. */
   backupRetentionKeep?: number;
+  /**
+   * Install only these components (feature 0078), validated against the host
+   * capabilities before anything is written. Omitted keeps today's behaviour:
+   * every shipped skill is installed. A host whose skill delivery is 'none'
+   * refuses a skill selection.
+   */
+  componentSelection?: ComponentSelection;
 }
 
 export interface SetupResult {
@@ -1035,6 +1044,21 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   });
   const configPath = layout.configPath;
 
+  // Component selection (feature 0078): validated against this host's
+  // capabilities BEFORE the transaction reads or writes anything, so an
+  // unknown, duplicated or undeliverable id leaves the machine untouched.
+  // The catalog is the shipped skills tree; a selection narrows which of its
+  // entries are delivered, never how a skill's files are copied.
+  let selectedSkills: ReadonlySet<string> | undefined;
+  let selectedComponents: ComponentId[] | undefined;
+  if (opts.componentSelection !== undefined) {
+    const repoRoot = repoRootDir();
+    const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+    const expanded = validateSelection(catalog, opts.componentSelection, adapter.manifest.capabilities);
+    selectedSkills = new Set(expanded.map((entry) => entry.name));
+    selectedComponents = [...opts.componentSelection].sort();
+  }
+
   // Engram preflight happens before any backup/write/state: an unresolvable
   // binary must leave the machine exactly as it was.
   const engramCommand = opts.registerEngram ? assertEngramCommandResolvable(opts.engramCommand) : undefined;
@@ -1063,15 +1087,25 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     configChanged ||= plan.changed;
   }
   const ownedPlans = adapter.planOwnedFiles(layout, entrypoint, repoRootDir());
-  const plugin = ownedPlans.find((file) => file.kind === 'plugin');
-  const skillPlan = ownedPlans.filter((file) => file.kind === 'skill');
+  // A component selection narrows only the skill plans: the host plugin is not
+  // a catalog component and keeps installing as today. Filtering here (one
+  // skill group per plan) is the same planning the adapters already do, so no
+  // copy mechanism is duplicated.
+  const selectedOwnedPlans =
+    selectedSkills === undefined
+      ? ownedPlans
+      : ownedPlans.filter(
+          (file) => file.kind !== 'skill' || (file.skill !== undefined && selectedSkills.has(file.skill)),
+        );
+  const plugin = selectedOwnedPlans.find((file) => file.kind === 'plugin');
+  const skillPlan = selectedOwnedPlans.filter((file) => file.kind === 'skill');
   // Files setup owns wholesale — copied whole, never merged into shared
   // state: the plugin copy and every copied skill file on hosts that
   // deliver them. For hosts with no wholesale delivery this list is empty:
   // setup writes only a merged entry into the shared config, and merged
   // bytes are never ledgered.
-  const ledgerPaths: string[] = ownedPlans.map((file) => file.path);
-  const changed = configChanged || ownedPlans.some((file) => file.changed);
+  const ledgerPaths: string[] = selectedOwnedPlans.map((file) => file.path);
+  const changed = configChanged || selectedOwnedPlans.some((file) => file.changed);
 
   if (opts.dryRun) {
     return {
@@ -1105,6 +1139,13 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     // reviews while our verification ran; merge onto that freshest state.
     const fresh = store.load(projectRoot) ?? currentState ?? initialState(projectRoot, nowIso);
     const existingEngram = fresh.setups[host]?.engram;
+    const existingComponents = fresh.setups[host]?.components;
+    // A selected setup accumulates onto what is already installed; a full
+    // setup (no selection) neither adds nor drops the recorded components.
+    const components =
+      selectedComponents === undefined
+        ? existingComponents
+        : [...new Set([...(existingComponents ?? []), ...selectedComponents])].sort();
     const next = withSetup(fresh, host, {
       configPath,
       entrypoint,
@@ -1112,6 +1153,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       // Re-setup replaces the ledger with the hashes of the bytes this run
       // left on disk, so bytes setup just (re)wrote are owned as installed.
       installedFiles,
+      ...(components !== undefined ? { components } : {}),
       ...(engramCommand !== undefined
         ? {
             engram: {

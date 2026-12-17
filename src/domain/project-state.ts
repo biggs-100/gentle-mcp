@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 
 import type { InstalledFileRecord } from './install-ledger.js';
+import type { ComponentId } from './component-catalog.js';
 import type { ReviewModePreference } from './review-mode.js';
 import type { RecoveryProvenance, Review } from './review.js';
 import type { Task } from './task.js';
@@ -35,6 +36,13 @@ export interface HostSetupRecord {
    * cannot be proven retroactively, so uninstall keeps its legacy behaviour.
    */
   readonly installedFiles?: InstalledFileRecord[];
+  /**
+   * The component ids this host has installed, sorted and unique (feature
+   * 0078). Accumulated across selected setups so a later step can
+   * uninstall/sync by component; absent when no component selection was ever
+   * recorded, which is the pre-selection behaviour.
+   */
+  readonly components?: ComponentId[];
 }
 
 export interface ProjectState {
@@ -139,6 +147,7 @@ function cloneSetupRecord(record: HostSetupRecord): HostSetupRecord {
     ...(record.installedFiles !== undefined
       ? { installedFiles: record.installedFiles.map((file) => ({ path: file.path, sha256: file.sha256 })) }
       : {}),
+    ...(record.components !== undefined ? { components: [...record.components] } : {}),
   };
 }
 
@@ -158,6 +167,11 @@ export function withSetup(state: ProjectState, host: HostKind, record: HostSetup
     // a real re-setup replaces the hashes with the just-installed bytes.
     ...(record.installedFiles === undefined && existing?.installedFiles !== undefined
       ? { installedFiles: existing.installedFiles }
+      : {}),
+    // Same rule again: a setup that carries no component list neither adds nor
+    // drops one; only uninstall clears the record.
+    ...(record.components === undefined && existing?.components !== undefined
+      ? { components: existing.components }
       : {}),
   };
   return {
@@ -1235,6 +1249,25 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
   const context7 = value.context7 !== undefined ? parseExternalServer(value.context7, `setups.${host}.context7`) : undefined;
   const installedFiles =
     value.installedFiles !== undefined ? parseInstalledFiles(value.installedFiles, `setups.${host}.installedFiles`) : undefined;
+  let components: ComponentId[] | undefined;
+  if (value.components !== undefined) {
+    const at = `setups.${host}.components`;
+    if (
+      !Array.isArray(value.components) ||
+      value.components.some((id) => typeof id !== 'string' || id.length === 0)
+    ) {
+      throw invalid(`${at} must be an array of non-empty component ids`);
+    }
+    const ids = value.components as string[];
+    // Canonical form is pinned like risk.reasons: sorted and unique. The id's
+    // kind is validated at write time by the selection validation; here the
+    // stored shape is what persistence can honestly prove.
+    const canonical = [...new Set(ids)].sort();
+    if (ids.length !== canonical.length || ids.some((id, index) => id !== canonical[index])) {
+      throw invalid(`${at} must be sorted and unique`);
+    }
+    components = [...ids] as ComponentId[];
+  }
   return {
     configPath,
     entrypoint,
@@ -1243,6 +1276,7 @@ function parseRecord(value: unknown, host: string): HostSetupRecord {
     ...(codegraph !== undefined ? { codegraph } : {}),
     ...(context7 !== undefined ? { context7 } : {}),
     ...(installedFiles !== undefined ? { installedFiles } : {}),
+    ...(components !== undefined ? { components } : {}),
   };
 }
 
