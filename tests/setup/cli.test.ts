@@ -9,7 +9,9 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
+import { loadComponentCatalog } from '../../dist/adapters/component-catalog.js';
 import { HOST_ADAPTERS, defaultPluginsDir, deleteBackup, detectInstalledHosts, getHostAdapter, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
+import { syncHost } from '../../dist/server/sync.js';
 import { createTaskService } from '../../dist/server/tasks.js';
 import { createReviewService } from '../../dist/server/review.js';
 import { JsonUpdateCheckStore } from '../../dist/adapters/json-update-check-store.js';
@@ -1587,6 +1589,564 @@ describe('component-aware uninstall (feature 0079)', () => {
     await uninstallHost('opencode', opts);
     assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, undefined, 'uninstall with [] is the full uninstall, same meaning');
     assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+  });
+});
+
+describe('sync verb (feature 0080)', () => {
+  const statePath = (project: string) => join(project, '.gentle-mcp', 'state.json');
+  const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+  function setupOpencodeComponent(project: string, base: string) {
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    const res = runCli(['setup', 'opencode', ...hostArgs, '--component', 'skill/workflow']);
+    assert.equal(res.status, 0, res.stderr);
+    return { config, pluginsDir, hostArgs };
+  }
+
+  function writeState(project: string, state: any) {
+    writeFileSync(statePath(project), `${JSON.stringify(state, null, 2)}\n`);
+  }
+
+  test('a no-op sync reports every owned component file unchanged and takes no backup', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
+    const backupsBefore = await listBackups('opencode', { configPath: config, pluginsDir });
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.host, 'opencode');
+    assert.equal(out.changed, false);
+    assert.equal(out.dryRun, false);
+    assert.deepEqual(out.added, []);
+    assert.deepEqual(out.refreshed, []);
+    assert.deepEqual(out.retired, []);
+    assert.deepEqual(out.keptModified, []);
+    assert.ok(out.unchanged.includes(join(base, 'skills', 'workflow', 'SKILL.md')), 'owned files at catalog bytes are reported unchanged');
+    assert.equal(out.backupId, undefined, 'a no-op sync creates no managed backup');
+
+    const backupsAfter = await listBackups('opencode', { configPath: config, pluginsDir });
+    assert.deepEqual(backupsAfter.map((backup) => backup.id), backupsBefore.map((backup) => backup.id));
+  });
+
+  test('a deleted owned skill file is restored from the catalog', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const deleted = join(base, 'skills', 'workflow', 'references', 'transitions.md');
+    const catalogBytes = readFileSync(join(root, 'skills', 'workflow', 'references', 'transitions.md'));
+    unlinkSync(deleted);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.changed, true);
+    assert.ok(out.refreshed.includes(deleted), 'the restored file is reported');
+    assert.ok(readFileSync(deleted).equals(catalogBytes), 'the catalog bytes are back');
+  });
+
+  test('a catalog source change is refreshed and the previous bytes go to a managed backup', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
+    const target = join(base, 'skills', 'workflow', 'SKILL.md');
+    const stale = 'stale catalog bytes\n';
+    // Simulate the catalog moving ahead: file and ledger agree on the old
+    // bytes, the shipped catalog holds the new ones.
+    writeFileSync(target, stale);
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.path === target ? { ...record, sha256: sha256(stale) } : record,
+    );
+    writeState(project, state);
+    const catalogBytes = readFileSync(join(root, 'skills', 'workflow', 'SKILL.md'));
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.changed, true);
+    assert.deepEqual(out.refreshed, [target]);
+    assert.ok(readFileSync(target).equals(catalogBytes), 'the catalog bytes replace the stale ones');
+
+    const newest = (await listBackups('opencode', { configPath: config, pluginsDir }))[0];
+    assert.equal(newest.id, out.backupId, 'the refresh is backed up');
+    assert.equal(newest.files.find((file) => file.path === target)?.sha256, sha256(stale), 'the backup holds the previous bytes');
+  });
+
+  test('a user-modified file is kept and reported, and its ledger record survives', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const target = join(base, 'skills', 'workflow', 'SKILL.md');
+    const expectedSha256 = readJson(statePath(project)).setups.opencode.installedFiles.find(
+      (record: any) => record.path === target,
+    ).sha256;
+    writeFileSync(target, 'user-edited workflow\n');
+    const actualSha256 = sha256('user-edited workflow\n');
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.keptModified, [{ path: target, expectedSha256, actualSha256 }]);
+    assert.deepEqual(out.refreshed, [], 'user bytes are never overwritten');
+    assert.equal(readFileSync(target, 'utf8'), 'user-edited workflow\n');
+    assert.ok(
+      readJson(statePath(project)).setups.opencode.installedFiles.some((record: any) => record.path === target && record.sha256 === expectedSha256),
+      'the kept-modified entry stays owned by the ledger',
+    );
+  });
+
+  test('a retired component is backed up, removed and dropped from state', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
+    const ghost = join(base, 'skills', 'ghost', 'SKILL.md');
+    mkdirSync(dirname(ghost), { recursive: true });
+    writeFileSync(ghost, 'ghost skill\n');
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/ghost', 'skill/workflow'];
+    state.setups.opencode.installedFiles.push({ path: ghost, sha256: sha256('ghost skill\n') });
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.changed, true);
+    assert.deepEqual(out.retired, [{ path: ghost, backupId: out.backupId }]);
+    assert.equal(existsSync(ghost), false, 'the retired component files are removed');
+    assert.deepEqual(readJson(statePath(project)).setups.opencode.components, ['skill/workflow'], 'the retired id is dropped from state');
+    const ledgerPaths = readJson(statePath(project)).setups.opencode.installedFiles.map((record: any) => record.path);
+    assert.ok(!ledgerPaths.includes(ghost), 'the retired files leave the ledger');
+
+    const newest = (await listBackups('opencode', { configPath: config, pluginsDir }))[0];
+    assert.equal(newest.id, out.backupId);
+    assert.equal(newest.files.find((file) => file.path === ghost)?.sha256, sha256('ghost skill\n'), 'the removed bytes are restorable');
+  });
+
+  test('a dry-run writes nothing and reports the same planned lists', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const deleted = join(base, 'skills', 'workflow', 'references', 'transitions.md');
+    unlinkSync(deleted);
+    const stateBytes = readFileSync(statePath(project));
+
+    const res = runCli(['sync', 'opencode', '--json', '--dry-run', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.changed, true);
+    assert.ok(out.refreshed.includes(deleted), 'the plan is reported');
+    assert.equal(out.backupId, undefined, 'a dry-run takes no backup');
+    assert.equal(existsSync(deleted), false, 'a dry-run writes nothing');
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'a dry-run saves no state');
+
+    const real = JSON.parse(runCli(['sync', 'opencode', '--json', ...hostArgs]).stdout);
+    assert.deepEqual(real.refreshed, out.refreshed, 'the real run does what the dry-run planned');
+  });
+
+  test('sync without a host reconciles every host record in registry order', () => {
+    const { base, project } = sandbox();
+    setupOpencodeComponent(project, base);
+    assert.equal(
+      runCli(['setup', 'pi', '--project', project, '--config', join(base, 'agent', 'mcp.json'), '--component', 'skill/workflow']).status,
+      0,
+    );
+
+    const res = runCli(['sync', '--json', '--project', project, '--plugins-dir', join(base, 'plugins')]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.ok(Array.isArray(out), 'the multi-host form is an array');
+    assert.deepEqual(out.map((report: any) => report.host), ['opencode', 'pi'], 'HOST_ADAPTERS registry order');
+    for (const report of out) assert.equal(report.changed, false);
+  });
+
+  test('sync with no setup record at all fails and names the setup continuation', () => {
+    const { project } = sandbox();
+    const res = runCli(['sync', '--project', project]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /gentle-mcp setup/);
+  });
+
+  test('the default output prints one summary line per host', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const res = runCli(['sync', 'opencode', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^sync opencode: unchanged \(0 added, 0 refreshed, 0 retired, 0 kept-modified, \d+ unchanged\)/m);
+  });
+
+  test('a traversal component id in state is refused before any path is derived', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/../../escape', 'skill/workflow'];
+    writeState(project, state);
+    const stateBytes = readFileSync(statePath(project));
+    const skill = join(base, 'skills', 'workflow', 'SKILL.md');
+    const skillBytes = readFileSync(skill);
+
+    const res = runCli(['sync', 'opencode', ...hostArgs]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /invalid component id in state: skill\/\.\.\/\.\.\/escape/);
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'a refused sync saves no state');
+    assert.ok(readFileSync(skill).equals(skillBytes), 'a refused sync removes nothing');
+  });
+
+  test('a retired file whose ledgered path resolves outside the owned roots through a junction is refused', (t) => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const skillsRoot = join(base, 'skills');
+    const victimDir = join(base, 'outside-victim');
+    mkdirSync(victimDir, { recursive: true });
+    const victim = join(victimDir, 'victim.txt');
+    writeFileSync(victim, 'victim bytes\n');
+    const link = join(skillsRoot, 'link');
+    try {
+      symlinkSync(victimDir, link, 'junction');
+    } catch (error) {
+      t.skip(`junction creation unavailable on this host (probed symlinkSync(target, link, 'junction') failed: ${error instanceof Error ? error.message : String(error)})`);
+      return;
+    }
+    const throughJunction = join(link, 'victim.txt');
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/link', 'skill/workflow'];
+    state.setups.opencode.installedFiles.push({ path: throughJunction, sha256: sha256('victim bytes\n') });
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', ...hostArgs]);
+    assert.equal(res.status, 1, 'a path that resolves outside the owned roots is refused');
+    assert.match(res.stderr, /owned roots/);
+    assert.equal(readFileSync(victim, 'utf8'), 'victim bytes\n', 'the confined-out file is never removed');
+  });
+
+  test('a user-modified retired file is kept and reported instead of removed', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const ghost = join(base, 'skills', 'ghost', 'SKILL.md');
+    mkdirSync(dirname(ghost), { recursive: true });
+    writeFileSync(ghost, 'user ghost bytes\n');
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/ghost', 'skill/workflow'];
+    state.setups.opencode.installedFiles.push({ path: ghost, sha256: sha256('original ghost bytes\n') });
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.retired, [], 'a kept-modified orphan is reported as kept, not retired');
+    assert.deepEqual(out.keptModified, [
+      { path: ghost, expectedSha256: sha256('original ghost bytes\n'), actualSha256: sha256('user ghost bytes\n') },
+    ]);
+    assert.equal(readFileSync(ghost, 'utf8'), 'user ghost bytes\n', 'user bytes are preserved');
+    assert.ok(
+      readJson(statePath(project)).setups.opencode.installedFiles.some((record: any) => record.path === ghost),
+      'the kept record survives',
+    );
+  });
+
+  test('a full setup (no component list) restores a deleted skill file and keeps the list undefined', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...hostArgs]).status, 0);
+    assert.equal(readJson(statePath(project)).setups.opencode.components, undefined);
+    const deleted = join(base, 'skills', 'workflow', 'SKILL.md');
+    unlinkSync(deleted);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.ok(out.refreshed.includes(deleted), 'a full install restores what it owns');
+    assert.ok(existsSync(deleted));
+    assert.equal(
+      readJson(statePath(project)).setups.opencode.components,
+      undefined,
+      'a full install never gains a component list',
+    );
+  });
+
+  test('a full setup refreshes stale bytes against the catalog', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...hostArgs]).status, 0);
+    const target = join(base, 'skills', 'workflow', 'SKILL.md');
+    const stale = 'stale catalog bytes\n';
+    writeFileSync(target, stale);
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.path === target ? { ...record, sha256: sha256(stale) } : record,
+    );
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.ok(out.refreshed.includes(target));
+    assert.ok(readFileSync(target).equals(readFileSync(join(root, 'skills', 'workflow', 'SKILL.md'))));
+    assert.equal(readJson(statePath(project)).setups.opencode.components, undefined);
+  });
+
+  test('an empty catalog with recorded components is refused and removes nothing', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir } = setupOpencodeComponent(project, base);
+    const stateBytes = readFileSync(statePath(project));
+    const skill = join(base, 'skills', 'workflow', 'SKILL.md');
+    const skillBytes = readFileSync(skill);
+
+    await assert.rejects(
+      syncHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        catalogLoader: () => [],
+      }),
+      /component catalog .* is empty/,
+    );
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'state is untouched');
+    assert.ok(readFileSync(skill).equals(skillBytes), 'nothing is removed');
+  });
+
+  test('a recorded component with no ledger records is installed, backing up a pre-existing file', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
+    const preexisting = join(base, 'skills', 'testing', 'SKILL.md');
+    mkdirSync(dirname(preexisting), { recursive: true });
+    writeFileSync(preexisting, 'pre-existing user bytes\n');
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/testing', 'skill/workflow'];
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.ok(out.added.includes(preexisting), 'the missing component is installed');
+    assert.ok(readFileSync(preexisting).equals(readFileSync(join(root, 'skills', 'testing', 'SKILL.md'))));
+    const newest = (await listBackups('opencode', { configPath: config, pluginsDir }))[0];
+    assert.equal(newest.id, out.backupId);
+    assert.equal(
+      newest.files.find((file) => file.path === preexisting)?.sha256,
+      sha256('pre-existing user bytes\n'),
+      'the overwritten bytes are restorable',
+    );
+  });
+
+  test('a failed state save rolls the written files back', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir } = setupOpencodeComponent(project, base);
+    const target = join(base, 'skills', 'workflow', 'SKILL.md');
+    const stale = 'stale catalog bytes\n';
+    writeFileSync(target, stale);
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.path === target ? { ...record, sha256: sha256(stale) } : record,
+    );
+    writeState(project, state);
+    const stateBytes = readFileSync(statePath(project));
+    const real = new JsonStateStore();
+    const failingStore = {
+      load: (rootPath: string) => real.load(rootPath),
+      save: () => {
+        throw new Error('injected state save failure');
+      },
+      withLock: <T>(_rootPath: string, fn: () => T) => fn(),
+    };
+
+    await assert.rejects(
+      syncHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        store: failingStore,
+      }),
+      /injected state save failure/,
+    );
+    assert.equal(readFileSync(target, 'utf8'), stale, 'the refresh is rolled back to the previous bytes');
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'the failed save leaves state untouched');
+  });
+
+  test('a managed backup is kept and named when a rollback cannot restore a path', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir } = setupOpencodeComponent(project, base);
+    const target = join(base, 'skills', 'workflow', 'SKILL.md');
+    const stale = 'stale catalog bytes\n';
+    writeFileSync(target, stale);
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles = state.setups.opencode.installedFiles.map((record: any) =>
+      record.path === target ? { ...record, sha256: sha256(stale) } : record,
+    );
+    writeState(project, state);
+    const real = new JsonStateStore();
+    const sabotagingStore = {
+      load: (rootPath: string) => real.load(rootPath),
+      save: () => {
+        // Make the rollback of this path impossible, then fail the save.
+        unlinkSync(target);
+        mkdirSync(target);
+        throw new Error('injected state save failure');
+      },
+      withLock: <T>(_rootPath: string, fn: () => T) => fn(),
+    };
+
+    let message = '';
+    await assert.rejects(
+      syncHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        store: sabotagingStore,
+      }),
+      (error: unknown) => {
+        message = error instanceof Error ? error.message : String(error);
+        return /managed backup .* kept/.test(message);
+      },
+    );
+    assert.ok(message.includes(target), 'the unrestored path is named');
+    const kept = (await listBackups('opencode', { configPath: config, pluginsDir }))[0];
+    assert.ok(message.includes(kept.id), 'the kept backup id is reported');
+    assert.equal(
+      kept.files.find((file) => file.path === target)?.sha256,
+      sha256(stale),
+      'the kept backup holds the previous bytes',
+    );
+  });
+
+  test('one failing host does not abort the others and the run exits 1', () => {
+    const { base, project } = sandbox();
+    setupOpencodeComponent(project, base);
+    const piConfig = join(base, 'agent', 'mcp.json');
+    assert.equal(runCli(['setup', 'pi', '--project', project, '--config', piConfig, '--component', 'skill/workflow']).status, 0);
+    const piSkill = join(base, 'agent', 'skills', 'workflow', 'SKILL.md');
+    unlinkSync(piSkill);
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/../../escape', 'skill/workflow'];
+    writeState(project, state);
+
+    const res = runCli(['sync', '--json', '--project', project, '--plugins-dir', join(base, 'plugins')]);
+    assert.equal(res.status, 1, 'a failed host makes the aggregate exit 1');
+    const out = JSON.parse(res.stdout);
+    const opencode = out.find((report: any) => report.host === 'opencode');
+    const pi = out.find((report: any) => report.host === 'pi');
+    assert.ok(opencode.error, 'the corrupt host reports its failure');
+    assert.equal(pi.error, undefined);
+    assert.ok(pi.refreshed.includes(piSkill), 'the healthy host still synced');
+    assert.ok(existsSync(piSkill));
+  });
+
+  test('a full setup retires a component that left the catalog, backing up and reporting its unmodified files', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    assert.equal(runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir]).status, 0);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    const testingBytes = readFileSync(testingSkill);
+    const shrunkCatalog = (repoRoot: string) =>
+      loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot }).filter(
+        (entry) => entry.id !== 'skill/testing',
+      );
+
+    const report = await syncHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      catalogLoader: shrunkCatalog,
+    });
+    assert.equal(existsSync(testingSkill), false, 'the unmodified file of the vanished component is removed');
+    const retired = report.retired.find((entry) => entry.path === testingSkill);
+    assert.ok(retired, 'the retired path is reported, never kept silently');
+    assert.equal(retired!.backupId, report.backupId, 'the retired entry names the managed backup');
+    const state = readJson(statePath(project));
+    assert.equal(
+      state.setups.opencode.installedFiles.some((entry: any) => entry.path === testingSkill),
+      false,
+      'the retired record is dropped',
+    );
+    assert.equal(state.setups.opencode.components, undefined, 'a full install stays undefined');
+    const backup = (await listBackups('opencode', { configPath: config, pluginsDir })).find(
+      (candidate) => candidate.id === report.backupId,
+    );
+    assert.equal(backup!.files.find((file) => file.path === testingSkill)?.sha256, sha256(testingBytes));
+  });
+
+  test('a full setup keeps a user-modified file of a catalog-dropped component and reports it', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    assert.equal(runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir]).status, 0);
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    const expectedSha256 = readJson(statePath(project)).setups.opencode.installedFiles.find(
+      (entry: any) => entry.path === testingSkill,
+    ).sha256;
+    writeFileSync(testingSkill, 'user testing bytes\n');
+    const shrunkCatalog = (repoRoot: string) =>
+      loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot }).filter(
+        (entry) => entry.id !== 'skill/testing',
+      );
+
+    const report = await syncHost('opencode', {
+      projectPath: project,
+      configPath: config,
+      pluginsDir,
+      entrypoint: join(root, 'dist', 'index.js'),
+      dryRun: false,
+      catalogLoader: shrunkCatalog,
+    });
+    assert.equal(readFileSync(testingSkill, 'utf8'), 'user testing bytes\n', 'user bytes are never deleted');
+    assert.deepEqual(report.retired, [], 'a modified orphan is not retired');
+    assert.deepEqual(report.keptModified, [
+      { path: testingSkill, expectedSha256, actualSha256: sha256('user testing bytes\n') },
+    ]);
+    assert.ok(
+      readJson(statePath(project)).setups.opencode.installedFiles.some((entry: any) => entry.path === testingSkill),
+      'the kept record survives',
+    );
+  });
+
+  test('a component dropped from the selected list is retired like a catalog drift', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
+    const workflowSkill = join(base, 'skills', 'workflow', 'SKILL.md');
+    const workflowBytes = readFileSync(workflowSkill);
+    const state = readJson(statePath(project));
+    state.setups.opencode.components = ['skill/testing']; // workflow dropped, testing selected
+    writeState(project, state);
+
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(existsSync(workflowSkill), false, 'the dropped component’s files are retired');
+    assert.ok(out.retired.some((entry: any) => entry.path === workflowSkill && entry.backupId === out.backupId));
+    assert.deepEqual(readJson(statePath(project)).setups.opencode.components, ['skill/testing']);
+    const backup = (await listBackups('opencode', { configPath: config, pluginsDir })).find(
+      (candidate) => candidate.id === out.backupId,
+    );
+    assert.equal(backup!.files.find((file) => file.path === workflowSkill)?.sha256, sha256(workflowBytes));
+  });
+
+  test('an orphaned ledger path outside the owned roots is refused before any write', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const outside = join(base, 'outside', 'stray.txt');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, 'stray bytes\n');
+    const state = readJson(statePath(project));
+    state.setups.opencode.installedFiles.push({ path: outside, sha256: sha256('stray bytes\n') });
+    writeState(project, state);
+    const stateBytes = readFileSync(statePath(project));
+
+    const res = runCli(['sync', 'opencode', ...hostArgs]);
+    assert.equal(res.status, 1, 'an orphan outside the owned roots is refused');
+    assert.match(res.stderr, /owned roots/);
+    assert.equal(readFileSync(outside, 'utf8'), 'stray bytes\n', 'nothing outside the owned roots is removed');
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'a refused sync saves no state');
   });
 });
 

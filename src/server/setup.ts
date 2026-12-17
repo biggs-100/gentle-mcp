@@ -409,8 +409,9 @@ function assertContext7Url(value: string | undefined): string {
 }
 
 /** SHA-256 over the exact bytes at `path`. Home-dir files sit outside the
- * project, so the project-confined evidence hasher cannot be reused here. */
-function sha256FileHex(path: string): string {
+ * project, so the project-confined evidence hasher cannot be reused here.
+ * Exported for `sync`, which hashes the same owned files against the ledger. */
+export function sha256FileHex(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
@@ -557,7 +558,7 @@ function saveManifest(root: string, manifest: BackupManifest): void {
  * case-variant manifest destination slip past the ledger guard on win32
  * even though confinement (correctly) folds.
  */
-function normalizePathForComparison(path: string): string {
+export function normalizePathForComparison(path: string): string {
   const resolved = resolve(path);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -611,25 +612,16 @@ function physicalLocation(path: string): string {
 }
 
 /**
- * Physical confinement at restore VERIFY (ADR 0040), on top of the lexical
- * checks: the destination's real location must stay inside the realpath of
- * its owning root — the skills root realpath for subtree destinations, or,
- * for the exact config/plugin files, the expected location (realpath of
- * the containing directory plus the file name, so a symlinked final
- * component resolving elsewhere refuses). Comparing realpath-to-realpath
- * keeps legitimate layouts whose roots sit under symlinked directories
- * (macOS `/var` -> `/private/var` style) passing.
+ * Whether `destination` is physically confined to this host's owned roots
+ * (ADR 0040): its real location must stay inside the realpath of its owning
+ * root — the skills root realpath for subtree destinations, or, for the exact
+ * config/plugin files, the expected location (realpath of the containing
+ * directory plus the file name, so a symlinked final component resolving
+ * elsewhere refuses). Comparing realpath-to-realpath keeps legitimate layouts
+ * whose roots sit under symlinked directories (macOS `/var` ->
+ * `/private/var` style) passing.
  */
-function assertBackupDestinationPhysicallyConfined(
-  host: HostKind,
-  opts: BackupServiceOptions,
-  backupId: string,
-  destination: string,
-): void {
-  const outside = (): Error =>
-    new Error(
-      `backup verification failed: destination for backup ${backupId} is outside the owned roots for host ${host}: ${destination}`,
-    );
+function isPhysicallyConfined(host: HostKind, opts: BackupServiceOptions, destination: string): boolean {
   try {
     const roots = getHostAdapter(host).ownedRoots(layoutFor(host, opts));
     const physicalDestination = physicalLocation(destination);
@@ -638,20 +630,44 @@ function assertBackupDestinationPhysicallyConfined(
     const expectedFileLocation = (filePath: string): string =>
       join(physicalLocation(dirname(filePath)), basename(filePath));
     for (const exactFile of roots.exactFiles) {
-      if (samePath(destination, exactFile)) {
-        if (!samePath(physicalDestination, expectedFileLocation(exactFile))) throw outside();
-        return;
-      }
+      if (samePath(destination, exactFile)) return samePath(physicalDestination, expectedFileLocation(exactFile));
     }
     for (const subtree of roots.subtrees) {
       const realSubtree = physicalLocation(subtree);
-      if (isPathInside(realSubtree, physicalDestination) && !samePath(physicalDestination, realSubtree)) return;
+      if (isPathInside(realSubtree, physicalDestination) && !samePath(physicalDestination, realSubtree)) return true;
     }
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('backup verification failed:')) throw error;
-    throw outside();
+  } catch {
+    return false;
   }
-  throw outside();
+  return false;
+}
+
+/** Physical confinement at restore VERIFY, on top of the lexical checks. */
+function assertBackupDestinationPhysicallyConfined(
+  host: HostKind,
+  opts: BackupServiceOptions,
+  backupId: string,
+  destination: string,
+): void {
+  if (isPhysicallyConfined(host, opts, destination)) return;
+  throw new Error(
+    `backup verification failed: destination for backup ${backupId} is outside the owned roots for host ${host}: ${destination}`,
+  );
+}
+
+/**
+ * Confine one destination to this host's owned roots, lexically and
+ * physically, before `sync` writes or removes it (ADR 0040). State is input
+ * like a backup manifest is: a crafted ledger record must never steer a
+ * removal outside what setup owns.
+ */
+export function assertOwnedDestination(host: HostKind, opts: BackupServiceOptions, destination: string): void {
+  if (!isAllowedBackupDestination(host, opts, destination)) {
+    throw new Error(`destination is outside the owned roots for host ${host}: ${destination}; run gentle-mcp setup ${host} to re-record this host's files`);
+  }
+  if (!isPhysicallyConfined(host, opts, destination)) {
+    throw new Error(`destination resolves outside the owned roots for host ${host}: ${destination}; run gentle-mcp setup ${host} to re-record this host's files`);
+  }
 }
 
 function backupDirFor(root: string, backupId: string): string {
@@ -686,13 +702,14 @@ function nextBackupId(root: string, manifest: BackupManifest, nowIso: string): s
   return candidate;
 }
 
-interface SnapshotDestination {
+/** One destination a managed backup snapshots before a transaction writes it. */
+export interface SnapshotDestination {
   path: string;
   existed: boolean;
 }
 
-/** Snapshot the given destinations (taken BEFORE any write) and record them in the host manifest. */
-function createManagedBackup(host: HostKind, root: string, destinations: readonly SnapshotDestination[], nowIso: string): BackupRecord {
+/** Snapshot the given destinations (taken BEFORE any write) and record them in the host manifest. Exported for `sync`, which must back up before it rewrites or removes owned files. */
+export function createManagedBackup(host: HostKind, root: string, destinations: readonly SnapshotDestination[], nowIso: string): BackupRecord {
   const manifest = loadManifest(root);
   const id = nextBackupId(root, manifest, nowIso);
   const dir = join(root, id);
@@ -723,8 +740,8 @@ function removeBackupRecord(root: string, backupId: string): void {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** Best-effort removal of a backup a failed setup just created: dir plus manifest entry. */
-function discardManagedBackup(root: string, backupId: string): void {
+/** Best-effort removal of a backup a failed setup just created: dir plus manifest entry. Exported for `sync`'s rollback, which restores bytes itself. */
+export function discardManagedBackup(root: string, backupId: string): void {
   try {
     removeBackupRecord(root, backupId);
   } catch {
@@ -741,7 +758,7 @@ function discardManagedBackup(root: string, backupId: string): void {
  * list/restore, which read the manifest), never ghost entries listing
  * backups whose directories are gone.
  */
-function pruneManagedBackups(root: string, keep: number, protectedBackupId?: string): string[] {
+export function pruneManagedBackups(root: string, keep: number, protectedBackupId?: string): string[] {
   const manifest = loadManifest(root);
   const { pruneIds } = planRetention(manifest.backups, keep, protectedBackupId);
   if (pruneIds.length === 0) return pruneIds;
@@ -779,7 +796,8 @@ export async function listBackups(host: HostKind, opts: BackupServiceOptions = {
   return sortBackupsNewestFirst(manifest.backups).map((record) => summaryOf(kind, record));
 }
 
-function writeBytesAtomic(path: string, bytes: Buffer) {
+/** Atomic byte write (temp + rename), the one write path setup and sync share. */
+export function writeBytesAtomic(path: string, bytes: Buffer) {
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.tmp-${process.pid}`;
   try {
@@ -1033,8 +1051,8 @@ async function runEngramPluginSetup(tokens: readonly string[], projectRoot: stri
   }
 }
 
-/** Repo root: two levels up from dist/server/setup.js (or src/server/setup.ts). */
-function repoRootDir(): string {
+/** Repo root: two levels up from dist/server/setup.js (or src/server/setup.ts). Exported for `sync`, which reads the same shipped catalog and plugin sources. */
+export function repoRootDir(): string {
   return join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 }
 

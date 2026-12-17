@@ -22,6 +22,7 @@ import {
   type SetupOptions,
 } from './server/setup.js';
 import { summarizeStatus } from './server/status.js';
+import { formatSyncReport, syncAllHosts, syncHost, type SyncOptions } from './server/sync.js';
 import { createUpdateService } from './server/update.js';
 
 /** Valid host ids, derived from the adapter registry (ADR 0043/0044). */
@@ -126,7 +127,7 @@ function parseFlags(args: string[]): { command: string; host?: string; flags: Fl
     throw usageError(error, positional[0]);
   }
   const [command, host] = positional;
-  if (command === undefined) throw new Error(`usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills> [${HOST_IDS}|status|enable|disable|list|restore|delete|pin|unpin|registry] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host ${HOST_IDS}] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]`);
+  if (command === undefined) throw new Error(`usage: gentle-mcp <setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills|sync> [${HOST_IDS}|status|enable|disable|list|restore|delete|pin|unpin|registry] [--project DIR] [--config FILE] [--plugins-dir DIR] [--backups-dir DIR] [--host ${HOST_IDS}] [--id BACKUP_ID] [--entrypoint FILE] [--register-engram] [--engram-bin TEMPLATE] [--skip-engram-plugin] [--register-codegraph] [--codegraph-bin TEMPLATE] [--register-context7] [--context7-url URL] [--base REF] [--gate post-apply|pre-commit|pre-push|pre-pr|release] [--scope global|clone] [--channel latest|beta] [--force] [--apply] [--dry-run] [--max-tasks N] [--json]`);
   return { command, host, flags };
 }
 
@@ -291,6 +292,26 @@ async function main(): Promise<void> {
     }
     const result = command === 'setup' ? await setupHost(kind, opts) : await uninstallHost(kind, opts);
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+  if (command === 'sync') {
+    // `sync [<host>] [--dry-run] [--json]`: with a host, reconcile that host;
+    // without, every host that has a setup record, each in its own transaction.
+    const syncOpts: SyncOptions = {
+      projectPath,
+      entrypoint,
+      dryRun: flags.dryRun,
+      ...(flags.config !== undefined ? { configPath: flags.config } : {}),
+      ...(flags.pluginsDir !== undefined ? { pluginsDir: flags.pluginsDir } : {}),
+      ...(flags.backupsDir !== undefined ? { backupsDir: flags.backupsDir } : {}),
+    };
+    const reports = host === undefined ? await syncAllHosts(syncOpts) : [await syncHost(requireHost(host), syncOpts)];
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(host === undefined ? reports : reports[0], null, 2)}\n`);
+    } else {
+      for (const report of reports) process.stdout.write(formatSyncReport(report));
+    }
+    if (reports.some((report) => report.error !== undefined)) process.exitCode = 1;
     return;
   }
   if (command === 'skills') {
@@ -536,7 +557,7 @@ async function main(): Promise<void> {
     }
     return;
   }
-  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills)`);
+  throw new Error(`unknown command ${command} (expected setup|uninstall|status|context|tui|gate|review-mode|backup|update|skills|sync)`);
 }
 
 main().catch((error: unknown) => {
