@@ -9,7 +9,7 @@ R1 · "Deliver a persona as a managed block in each host's instruction file"
 ## Done when
 
 ## Steps
-- [ ] T1 · Deliver a persona as a managed block in each host's instruction file   R1 · S1
+- [x] T1 · Deliver a persona as a managed block in each host's instruction file   R1 · S1 · tree:72c51fe9b7a8b2642ef3178912c83b048ae029c4
 
 ## History
 L1 · "Deliver a persona as a managed block in each host's instruction file"
