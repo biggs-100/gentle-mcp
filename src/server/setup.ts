@@ -13,6 +13,8 @@ import {
   type HostKind,
 } from '../domain/project-state.js';
 import {
+  mergeInstalledFiles,
+  planComponentUninstall,
   planUninstall,
   type InstalledFileRecord,
   type KeptModifiedFile,
@@ -26,7 +28,7 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
-import { validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
+import { ComponentSelectionError, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
 import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import {
@@ -124,6 +126,12 @@ export interface SetupResult {
   ledgerKeptModified?: KeptModifiedFile[];
   /** Ledgered files that no longer exist on disk. */
   ledgerAlreadyAbsent?: string[];
+  /**
+   * Dry-run only: ledgered files the run would remove. `ledgerRemoved` stays
+   * [] because nothing was removed, exactly like skillsRemoved; this field
+   * reports the plan without claiming the removal.
+   */
+  ledgerWouldRemove?: string[];
 }
 
 const DEFAULT_CONTEXT7_URL = 'https://mcp.context7.com/mcp';
@@ -1051,7 +1059,10 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // entries are delivered, never how a skill's files are copied.
   let selectedSkills: ReadonlySet<string> | undefined;
   let selectedComponents: ComponentId[] | undefined;
-  if (opts.componentSelection !== undefined) {
+  // An empty selection means no components, exactly what an omitted one means
+  // (the CLI cannot produce it: --component always carries an id). Uninstall
+  // reads it the same way, so the two verbs never disagree on [].
+  if (opts.componentSelection !== undefined && opts.componentSelection.length > 0) {
     const repoRoot = repoRootDir();
     const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
     const expanded = validateSelection(catalog, opts.componentSelection, adapter.manifest.capabilities);
@@ -1146,13 +1157,20 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       selectedComponents === undefined
         ? existingComponents
         : [...new Set([...(existingComponents ?? []), ...selectedComponents])].sort();
+    // The ownership ledger accumulates too (feature 0079): this run upserts
+    // the files it planned, and an entry from an earlier selection survives
+    // while its file still exists. Replacing the ledger with this run's files
+    // would silently disown components installed by a previous selection.
+    const installedFilesToSave = mergeInstalledFiles(
+      fresh.setups[host]?.installedFiles ?? [],
+      installedFiles,
+      (path) => existsSync(path),
+    );
     const next = withSetup(fresh, host, {
       configPath,
       entrypoint,
       registeredAt: nowIso,
-      // Re-setup replaces the ledger with the hashes of the bytes this run
-      // left on disk, so bytes setup just (re)wrote are owned as installed.
-      installedFiles,
+      installedFiles: installedFilesToSave,
       ...(components !== undefined ? { components } : {}),
       ...(engramCommand !== undefined
         ? {
@@ -1305,6 +1323,127 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
 
   const existing = readConfig(configPath);
   const currentState = store.load(projectRoot);
+
+  // Component-aware uninstall (feature 0079): with --component, removal is
+  // scoped to the ledgered files that the named components deliver. The host
+  // entry, the plugin and every other installed component stay; without it,
+  // the full removal below runs exactly as before.
+  if (opts.componentSelection !== undefined && opts.componentSelection.length > 0) {
+    const hostRecord = currentState?.setups[host];
+    const installedComponents = hostRecord?.components ?? [];
+    const requestedComponents = [...new Set(opts.componentSelection)].sort();
+    for (const id of requestedComponents) {
+      if (!installedComponents.includes(id)) {
+        throw new ComponentSelectionError(
+          'unknown_component',
+          id,
+          `component ${id} is not installed for host ${host}; run gentle-mcp setup ${host} --component ${id} to install it`,
+        );
+      }
+    }
+    // A ledgered file belongs to a component through the catalog entry's
+    // assets: the asset's directory name is the skill group the host plans
+    // deliver under, so the plan set of that group is the component's file set.
+    const repoRoot = repoRootDir();
+    const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+    const skillOfComponent = new Map<ComponentId, string>();
+    for (const id of installedComponents) {
+      const asset = catalog.find((entry) => entry.id === id)?.assets[0];
+      if (asset !== undefined) skillOfComponent.set(id, basename(asset));
+    }
+    // Catalog drift: a component recorded in state but no longer shipped has
+    // no derivable files, so a scoped removal would silently drop it from
+    // state while leaving its ledger behind. Refuse before any write instead.
+    for (const id of requestedComponents) {
+      if (!skillOfComponent.has(id)) {
+        throw new ComponentSelectionError(
+          'unknown_component',
+          id,
+          `component ${id} is not in the shipped catalog; restore its catalog entry or run gentle-mcp uninstall ${host} for a full uninstall`,
+        );
+      }
+    }
+    const plannedSkills = adapter
+      .planOwnedFiles(layout, entrypoint, repoRoot)
+      .filter((file) => file.kind === 'skill' && file.skill !== undefined)
+      .map((file) => ({ skill: file.skill as string, path: normalizePathForComparison(file.path) }));
+    const ownersOf = (path: string): ComponentId[] => {
+      const normalized = normalizePathForComparison(path);
+      const owners: ComponentId[] = [];
+      for (const [id, skill] of skillOfComponent) {
+        if (plannedSkills.some((planned) => planned.skill === skill && planned.path === normalized)) owners.push(id);
+      }
+      return owners;
+    };
+    const removing = new Set<ComponentId>(requestedComponents);
+    const componentPlan = planComponentUninstall(
+      hostRecord?.installedFiles ?? [],
+      ownersOf,
+      removing,
+      (path) => (existsSync(path) ? sha256FileHex(path) : null),
+    );
+    // A component whose file was preserved stays recorded: its ownership is
+    // unresolved until the human restores or deletes that file, and a repeat
+    // uninstall is how they retry (a no-op while the bytes still differ).
+    const remainingComponents = installedComponents.filter(
+      (id) =>
+        !removing.has(id) ||
+        componentPlan.plan.keepModified.some((file) => ownersOf(file.path).includes(id)),
+    );
+    const changed = componentPlan.plan.remove.length > 0;
+    const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const stateChanged =
+      !sameJson(remainingComponents, installedComponents) ||
+      !sameJson(componentPlan.remaining, hostRecord?.installedFiles ?? []);
+    if (opts.dryRun) {
+      return {
+        host,
+        configPath,
+        entrypoint,
+        changed,
+        dryRun: true,
+        ledgerRemoved: [],
+        ledgerKeptModified: componentPlan.plan.keepModified,
+        ledgerAlreadyAbsent: componentPlan.plan.alreadyAbsent,
+        ledgerWouldRemove: componentPlan.plan.remove,
+      };
+    }
+    const removedBytes = new Map<string, Buffer>();
+    try {
+      for (const path of componentPlan.plan.remove) {
+        removedBytes.set(path, readFileSync(path));
+        unlinkSync(path);
+      }
+      if (currentState && (changed || stateChanged)) {
+        const saveUpdate = () => {
+          const fresh = store.load(projectRoot);
+          const freshRecord = fresh?.setups[host];
+          if (!fresh || freshRecord === undefined) return;
+          store.save(projectRoot, withSetup(fresh, host, {
+            ...freshRecord,
+            components: remainingComponents,
+            installedFiles: componentPlan.remaining,
+          }));
+        };
+        if (store.withLock) store.withLock(projectRoot, saveUpdate);
+        else saveUpdate();
+      }
+    } catch (error) {
+      for (const [path, bytes] of removedBytes) writeBytesAtomic(path, bytes);
+      throw error;
+    }
+    return {
+      host,
+      configPath,
+      entrypoint,
+      changed,
+      dryRun: false,
+      ledgerRemoved: componentPlan.plan.remove,
+      ledgerKeptModified: componentPlan.plan.keepModified,
+      ledgerAlreadyAbsent: componentPlan.plan.alreadyAbsent,
+    };
+  }
+
   const gentleRemoval = adapter.removeOwnEntry(existing.config);
   // External entries come out only when state recorded that WE registered
   // them for this host; a hand-added entry is someone else's config. Each
@@ -1455,6 +1594,7 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
       ...(workflowSkillPaths !== undefined
         ? { workflowSkillPaths, workflowSkillRemoved: false, workflowSkillKept, skillsRemoved: [], skillsKept }
         : {}),
+      ...(ledgerPlan !== undefined ? { ledgerWouldRemove: ledgerRemoved ?? [] } : {}),
       ...ledgerGroups([]),
     };
   }

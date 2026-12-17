@@ -1372,6 +1372,224 @@ describe('component selection in setup (feature 0078)', () => {
   });
 });
 
+describe('component-aware uninstall (feature 0079)', () => {
+  test('a later partial setup keeps the earlier component ledgered, and uninstall --component removes only that component', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/testing']).status, 0);
+
+    const stateBefore = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(stateBefore.setups.opencode.components, ['skill/testing', 'skill/workflow']);
+    const ledgerPaths = stateBefore.setups.opencode.installedFiles.map((record: any) => record.path) as string[];
+    const workflowSkill = join(base, 'skills', 'workflow', 'SKILL.md');
+    const testingSkill = join(base, 'skills', 'testing', 'SKILL.md');
+    assert.ok(ledgerPaths.includes(workflowSkill), 'the earlier selection must stay ledgered after a later setup (0078 residual)');
+    assert.ok(ledgerPaths.includes(testingSkill));
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/workflow']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(existsSync(workflowSkill), false, 'the named component’s file is removed');
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'references', 'transitions.md')), false);
+    assert.equal(existsSync(testingSkill), true, 'another installed component survives');
+    assert.ok(existsSync(join(pluginsDir, 'gentle-mcp.ts')), 'the host plugin is not a component and survives');
+    assert.notEqual(readJson(config).mcp['gentle-mcp'], undefined, 'the host entry stays installed');
+
+    const stateAfter = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(stateAfter.setups.opencode.components, ['skill/testing']);
+    const remainingPaths = stateAfter.setups.opencode.installedFiles.map((record: any) => record.path) as string[];
+    assert.ok(!remainingPaths.includes(workflowSkill), 'a removed component leaves the ledger');
+    assert.ok(remainingPaths.includes(testingSkill), 'the surviving component keeps its ledger');
+  });
+
+  test('uninstall --component of a component that was never installed refuses before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const stateBytes = readFileSync(statePath);
+    const skillBytes = readFileSync(join(base, 'skills', 'workflow', 'SKILL.md'));
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/commits']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_component/);
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a refused component uninstall must not rewrite state');
+    assert.ok(readFileSync(join(base, 'skills', 'workflow', 'SKILL.md')).equals(skillBytes), 'a refused component uninstall must remove nothing');
+  });
+
+  test('uninstall without --component still removes every component (pinned regression)', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/testing']).status, 0);
+
+    const res = runCli(['uninstall', 'opencode', ...common]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+    assert.equal(existsSync(join(base, 'skills', 'testing', 'SKILL.md')), false);
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, undefined);
+  });
+
+  test('uninstall --component keeps a user-modified file, reports it kept-modified and preserves its ledger entry', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    const skillFile = join(base, 'skills', 'workflow', 'SKILL.md');
+    const expectedHash = readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.installedFiles.find(
+      (record: any) => record.path === skillFile,
+    ).sha256;
+    writeFileSync(skillFile, 'user-edited workflow\n');
+    const actualHash = createHash('sha256').update(readFileSync(skillFile)).digest('hex');
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/workflow']);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(readFileSync(skillFile, 'utf8'), 'user-edited workflow\n');
+    assert.deepEqual(out.ledgerKeptModified, [{ path: skillFile, expectedSha256: expectedHash, actualSha256: actualHash }]);
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'references', 'transitions.md')), false, 'unmodified files of the component are removed');
+    const ledgerAfter = readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.installedFiles;
+    assert.ok(ledgerAfter.some((record: any) => record.path === skillFile), 'the kept-modified entry stays owned');
+  });
+
+  test('a repeat uninstall --component is a no-op', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const hostArgs = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...hostArgs, '--component', 'skill/workflow']).status, 0);
+    const skillFile = join(base, 'skills', 'workflow', 'SKILL.md');
+    writeFileSync(skillFile, 'user-edited workflow\n');
+    const first = runCli(['uninstall', 'opencode', ...hostArgs, '--component', 'skill/workflow']);
+    assert.equal(first.status, 0, first.stderr);
+
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const stateBytes = readFileSync(statePath);
+    const second = runCli(['uninstall', 'opencode', ...hostArgs, '--component', 'skill/workflow']);
+    assert.equal(second.status, 0, second.stderr);
+    const out = JSON.parse(second.stdout);
+    assert.equal(out.changed, false);
+    assert.deepEqual(out.ledgerRemoved, []);
+    assert.equal(readFileSync(skillFile, 'utf8'), 'user-edited workflow\n');
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a no-op repeat must not rewrite state');
+  });
+
+  test('uninstall --component refuses a component installed in state but missing from the shipped catalog, leaving state untouched', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+
+    // Catalog drift: state still lists a component the shipped tree no longer
+    // defines (hand-edited here because the catalog is repository data).
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const state = readJson(statePath);
+    state.setups.opencode.components = ['skill/ghost', 'skill/workflow'];
+    state.setups.opencode.installedFiles.push({ path: join(base, 'skills', 'ghost', 'SKILL.md'), sha256: 'a'.repeat(64) });
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    const stateBytes = readFileSync(statePath);
+    const workflowBytes = readFileSync(join(base, 'skills', 'workflow', 'SKILL.md'));
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/ghost']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_component/);
+    assert.match(res.stderr, /skill\/ghost/);
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'the component and its ledger records stay in state');
+    assert.ok(readFileSync(join(base, 'skills', 'workflow', 'SKILL.md')).equals(workflowBytes), 'nothing is removed');
+  });
+
+  test('uninstall --component --dry-run removes nothing, rewrites no state, and reports the planned removals', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/testing']).status, 0);
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const stateBytes = readFileSync(statePath);
+    const ledger = readJson(statePath).setups.opencode.installedFiles as Array<{ path: string }>;
+    const workflowFiles = ledger.map((record) => record.path).filter((path) => path.includes(`${join('skills', 'workflow')}`));
+
+    const res = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/workflow', '--dry-run']);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.dryRun, true);
+    assert.equal(out.changed, true);
+    assert.deepEqual(out.ledgerRemoved, [], 'a dry-run never claims a removal');
+    assert.deepEqual([...out.ledgerWouldRemove].sort(), [...workflowFiles].sort(), 'the planned removals are reported');
+    for (const path of ledger.map((record) => record.path)) {
+      assert.equal(existsSync(path), true, `${path} must survive a dry-run`);
+    }
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a dry-run must not rewrite state');
+  });
+
+  /**
+   * Make the next state save fail deterministically on this platform and
+   * return the restore function (call it in finally). The state store saves
+   * by atomic temp+rename: on win32 renaming over a read-only state file fails
+   * with EPERM, while on POSIX the containing directory governs both the
+   * rename and the lock file, so it is made read-only instead.
+   */
+  function makeStateSaveFail(statePath: string): () => void {
+    if (process.platform === 'win32') {
+      chmodSync(statePath, 0o444);
+      return () => chmodSync(statePath, 0o666);
+    }
+    const dir = dirname(statePath);
+    chmodSync(dir, 0o555);
+    return () => chmodSync(dir, 0o755);
+  }
+
+  test('uninstall --component rolls back earlier removals and saves no state when the state save fails', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const common = ['--project', project, '--config', config, '--plugins-dir', pluginsDir];
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/workflow']).status, 0);
+    assert.equal(runCli(['setup', 'opencode', ...common, '--component', 'skill/testing']).status, 0);
+    const statePath = join(project, '.gentle-mcp', 'state.json');
+    const stateBytes = readFileSync(statePath);
+    const ledger = readJson(statePath).setups.opencode.installedFiles as Array<{ path: string }>;
+    const bytesBefore = new Map(ledger.map((record) => [record.path, readFileSync(record.path)] as const));
+    const restore = makeStateSaveFail(statePath);
+    let status: number | null;
+    try {
+      status = runCli(['uninstall', 'opencode', ...common, '--component', 'skill/workflow', '--component', 'skill/testing']).status;
+    } finally {
+      restore();
+    }
+    assert.equal(status, 1, 'the failed state save must fail the run');
+    for (const [path, bytes] of bytesBefore) {
+      assert.ok(existsSync(path), `${path} must be restored by the rollback`);
+      assert.ok(readFileSync(path).equals(bytes), `${path} must be byte-identical after the rollback`);
+    }
+    assert.ok(readFileSync(statePath).equals(stateBytes), 'a rolled-back run must not save state');
+  });
+
+  test('an empty component selection means no components for both setup and uninstall (exported API)', async () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const entrypoint = join(root, 'dist', 'index.js');
+    const opts = { projectPath: project, configPath: config, pluginsDir, entrypoint, dryRun: false, componentSelection: [] };
+    await setupHost('opencode', opts);
+    assert.ok(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), 'setup with [] installs every skill, exactly like no selection');
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode.components, undefined);
+
+    await uninstallHost('opencode', opts);
+    assert.equal(readJson(join(project, '.gentle-mcp', 'state.json')).setups.opencode, undefined, 'uninstall with [] is the full uninstall, same meaning');
+    assert.equal(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), false);
+  });
+});
+
 // Fake Engram MCP server over stdio: initialize (+ optional failure) and
 // tools/list containing mem_save. Lives in a directory with a space so the
 // --engram-bin template quoting is exercised.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { planUninstall, type InstalledFileRecord } from '../../src/domain/install-ledger.ts';
+import { mergeInstalledFiles, planComponentUninstall, planUninstall, type InstalledFileRecord } from '../../src/domain/install-ledger.ts';
 import { initialState, parseProjectState, withSetup } from '../../src/domain/project-state.ts';
 
 const HASH_A = 'a'.repeat(64);
@@ -79,6 +79,118 @@ describe('planUninstall (install ownership ledger)', () => {
     const before = JSON.stringify(records);
     planUninstall(records, () => HASH_B);
     assert.equal(JSON.stringify(records), before);
+  });
+});
+
+describe('mergeInstalledFiles (a partial setup keeps earlier ownership)', () => {
+  test('entries whose files still exist survive and this run’s plans upsert their hash', () => {
+    const existing: InstalledFileRecord[] = [
+      { path: '/skills/workflow/SKILL.md', sha256: HASH_A },
+      { path: '/skills/testing/SKILL.md', sha256: HASH_B },
+    ];
+    const current: InstalledFileRecord[] = [{ path: '/skills/testing/SKILL.md', sha256: HASH_C }];
+    assert.deepEqual(mergeInstalledFiles(existing, current, () => true), [
+      { path: '/skills/testing/SKILL.md', sha256: HASH_C },
+      { path: '/skills/workflow/SKILL.md', sha256: HASH_A },
+    ]);
+  });
+
+  test('an entry whose file is gone is dropped, never kept as phantom ownership', () => {
+    const merged = mergeInstalledFiles(
+      [
+        { path: '/gone', sha256: HASH_A },
+        { path: '/there', sha256: HASH_B },
+      ],
+      [],
+      (path) => path === '/there',
+    );
+    assert.deepEqual(merged, [{ path: '/there', sha256: HASH_B }]);
+  });
+
+  test('the merged ledger is sorted by path whatever the input order', () => {
+    const merged = mergeInstalledFiles(
+      [{ path: '/b', sha256: HASH_B }],
+      [
+        { path: '/c', sha256: HASH_C },
+        { path: '/a', sha256: HASH_A },
+      ],
+      () => true,
+    );
+    assert.deepEqual(merged.map((record) => record.path), ['/a', '/b', '/c']);
+  });
+
+  test('an empty existing ledger leaves this run’s plans untouched', () => {
+    const current: InstalledFileRecord[] = [{ path: '/a', sha256: HASH_A }];
+    assert.deepEqual(mergeInstalledFiles([], current, () => true), current);
+  });
+});
+
+describe('planComponentUninstall (component-aware removal)', () => {
+  const owners = (map: Record<string, string[]>) => (path: string) => map[path] ?? [];
+
+  test('only files owned by the named components are hashed and planned', () => {
+    const records: InstalledFileRecord[] = [
+      { path: '/sk/workflow/SKILL.md', sha256: HASH_A },
+      { path: '/sk/testing/SKILL.md', sha256: HASH_B },
+      { path: '/plugins/gentle-mcp.ts', sha256: HASH_C },
+    ];
+    const plan = planComponentUninstall(
+      records,
+      owners({
+        '/sk/workflow/SKILL.md': ['skill/workflow'],
+        '/sk/testing/SKILL.md': ['skill/testing'],
+      }),
+      new Set(['skill/workflow']),
+      () => HASH_A,
+    );
+    assert.deepEqual(plan.plan.remove, ['/sk/workflow/SKILL.md']);
+    assert.deepEqual(plan.plan.keepModified, []);
+    assert.deepEqual(plan.plan.alreadyAbsent, []);
+    assert.deepEqual(plan.shared, []);
+    assert.deepEqual(plan.remaining, [
+      { path: '/sk/testing/SKILL.md', sha256: HASH_B },
+      { path: '/plugins/gentle-mcp.ts', sha256: HASH_C },
+    ]);
+  });
+
+  test('a file shared with a component that stays installed survives, unhashed', () => {
+    const records: InstalledFileRecord[] = [{ path: '/shared', sha256: HASH_A }];
+    let hashed = 0;
+    const plan = planComponentUninstall(
+      records,
+      owners({ '/shared': ['skill/a', 'skill/b'] }),
+      new Set(['skill/a']),
+      () => {
+        hashed += 1;
+        return HASH_A;
+      },
+    );
+    assert.deepEqual(plan.shared, ['/shared']);
+    assert.deepEqual(plan.plan.remove, []);
+    assert.deepEqual(plan.remaining, records);
+    assert.equal(hashed, 0, 'a shared file is never hashed: it is not a removal candidate');
+  });
+
+  test('a user-modified file of a removed component is kept-modified and stays in the ledger', () => {
+    const records: InstalledFileRecord[] = [{ path: '/a', sha256: HASH_A }];
+    const plan = planComponentUninstall(records, owners({ '/a': ['skill/a'] }), new Set(['skill/a']), () => HASH_B);
+    assert.deepEqual(plan.plan.keepModified, [{ path: '/a', expectedSha256: HASH_A, actualSha256: HASH_B }]);
+    assert.deepEqual(plan.plan.remove, []);
+    assert.deepEqual(plan.remaining, records);
+  });
+
+  test('an already-absent file is reported and dropped from the remaining ledger', () => {
+    const records: InstalledFileRecord[] = [{ path: '/a', sha256: HASH_A }];
+    const plan = planComponentUninstall(records, owners({ '/a': ['skill/a'] }), new Set(['skill/a']), () => null);
+    assert.deepEqual(plan.plan.alreadyAbsent, ['/a']);
+    assert.deepEqual(plan.remaining, []);
+  });
+
+  test('files owned by nobody stay in the ledger: the plugin is not a component', () => {
+    const records: InstalledFileRecord[] = [{ path: '/plugins/gentle-mcp.ts', sha256: HASH_A }];
+    const plan = planComponentUninstall(records, owners({}), new Set(['skill/a']), () => HASH_A);
+    assert.deepEqual(plan.plan.remove, []);
+    assert.deepEqual(plan.remaining, records);
   });
 });
 
