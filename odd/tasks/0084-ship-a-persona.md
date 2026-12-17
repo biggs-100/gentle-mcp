@@ -9,7 +9,7 @@ R1 · "Ship a persona component in the catalog from a personas tree"
 ## Done when
 
 ## Steps
-- [ ] T1 · Ship a persona component in the catalog from a personas tree   R1 · S1
+- [x] T1 · Ship a persona component in the catalog from a personas tree   R1 · S1 · tree:862ef94c65468289d4d24892798107b16ca34561
 
 ## History
 L1 · "Ship a persona component in the catalog from a personas tree"
