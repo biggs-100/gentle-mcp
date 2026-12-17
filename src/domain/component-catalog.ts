@@ -98,6 +98,89 @@ export const COMPONENT_SELECTION_REFUSALS = [
 export type ComponentSelectionRefusal = (typeof COMPONENT_SELECTION_REFUSALS)[number];
 
 /**
+ * A named preset: a stable identity and the components it expands to. Presets
+ * are data (the shipped ones live in the adapter beside the catalog); the
+ * domain only knows their shape and how to expand them.
+ */
+export interface Preset {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly components: readonly ComponentId[];
+}
+
+/**
+ * The closed set of preset refusals. Like `COMPONENT_SELECTION_REFUSALS`,
+ * every one is decided before anything is installed.
+ */
+export const PRESET_SELECTION_REFUSALS = [
+  // refusal:by-design operator-knowledge: the operator named a preset the shipped set does not define; only they know which one they meant
+  'unknown_preset',
+] as const;
+
+export type PresetSelectionRefusal = (typeof PRESET_SELECTION_REFUSALS)[number];
+
+/**
+ * A typed preset refusal, in the same style as `ComponentSelectionError`:
+ * the message keeps the code as its prefix and `presetId` names the exact
+ * token a caller can act on.
+ */
+export class PresetSelectionError extends Error {
+  readonly code: PresetSelectionRefusal;
+  readonly presetId: string;
+
+  constructor(code: PresetSelectionRefusal, presetId: string, detail: string) {
+    super(code + ': ' + detail);
+    this.name = 'PresetSelectionError';
+    this.code = code;
+    this.presetId = presetId;
+  }
+}
+
+/** A preset id is a lowercase kebab token: the shape every shipped preset uses. */
+const PRESET_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/**
+ * Parse a `--preset` token. A token that cannot name any preset is refused with
+ * the same typed error an unknown preset raises, so the CLI has one refusal to
+ * forward.
+ */
+export function parsePresetId(token: string): string {
+  if (!PRESET_ID.test(token)) {
+    // refusal:by-design operator-knowledge: only the operator knows which preset they meant
+    throw new PresetSelectionError('unknown_preset', token, 'the selected preset id is not a shipped preset');
+  }
+  return token;
+}
+
+/** Resolve one preset id against the shipped presets, refusing an unknown one. */
+export function resolvePreset(presets: readonly Preset[], id: string): Preset {
+  const preset = presets.find((candidate) => candidate.id === id);
+  if (preset === undefined) {
+    // refusal:by-design operator-knowledge: only the operator knows which preset they meant
+    throw new PresetSelectionError('unknown_preset', id, 'the selected preset id is not a shipped preset');
+  }
+  return preset;
+}
+
+/**
+ * Expand a preset to its component ids, unioned with an explicit selection.
+ * Preset components come first; an explicit id the preset already names
+ * collapses away, while repeats WITHIN the explicit selection are preserved so
+ * `validateSelection` still refuses them exactly as it does without a preset.
+ * The caller's validation re-orders the union to catalog order.
+ */
+export function expandPreset(preset: Preset, extraSelection: ComponentSelection = []): ComponentId[] {
+  const expanded = [...preset.components];
+  const presetIds = new Set(expanded);
+  for (const id of extraSelection) {
+    if (presetIds.has(id)) continue;
+    expanded.push(id);
+  }
+  return expanded;
+}
+
+/**
  * A typed selection refusal. The message is a static sentence - the refusal
  * wording is a stable contract, not an interpolation - and `componentId`
  * carries the exact id a caller can act on. The message keeps the code as its

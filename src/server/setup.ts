@@ -28,8 +28,8 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
-import { ComponentSelectionError, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
-import { loadComponentCatalog } from '../adapters/component-catalog.js';
+import { ComponentSelectionError, expandPreset, resolvePreset, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
+import { loadComponentCatalog, loadComponentPresets } from '../adapters/component-catalog.js';
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import {
   hasSkillRegistryMarker,
@@ -82,6 +82,12 @@ export interface SetupOptions {
    * refuses a skill selection.
    */
   componentSelection?: ComponentSelection;
+  /**
+   * Named presets to expand before validating the selection (feature 0082).
+   * Each preset unions into the explicit `componentSelection`, deduplicated;
+   * an unknown preset is refused before anything is written.
+   */
+  presetSelection?: string[];
 }
 
 export interface SetupResult {
@@ -1080,12 +1086,21 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // An empty selection means no components, exactly what an omitted one means
   // (the CLI cannot produce it: --component always carries an id). Uninstall
   // reads it the same way, so the two verbs never disagree on [].
-  if (opts.componentSelection !== undefined && opts.componentSelection.length > 0) {
+  const explicitSelection = opts.componentSelection ?? [];
+  const presetSelection = opts.presetSelection ?? [];
+  if (explicitSelection.length > 0 || presetSelection.length > 0) {
     const repoRoot = repoRootDir();
     const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
-    const expanded = validateSelection(catalog, opts.componentSelection, adapter.manifest.capabilities);
+    const presets = loadComponentPresets(catalog);
+    // Presets expand first, then the explicit ids union in (deduplicated by
+    // expandPreset). An unknown preset refuses here, before any write.
+    let selection: ComponentId[] = [...explicitSelection];
+    for (const id of presetSelection) {
+      selection = expandPreset(resolvePreset(presets, id), selection);
+    }
+    const expanded = validateSelection(catalog, selection, adapter.manifest.capabilities);
     selectedSkills = new Set(expanded.map((entry) => entry.name));
-    selectedComponents = [...opts.componentSelection].sort();
+    selectedComponents = [...new Set(selection)].sort();
   }
 
   // Engram preflight happens before any backup/write/state: an unresolvable

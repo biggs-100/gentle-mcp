@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 
-import { componentId, type ComponentEntry, type ComponentId } from '../domain/component-catalog.js';
+import { componentId, type ComponentEntry, type ComponentId, type Preset } from '../domain/component-catalog.js';
 import { parseFrontmatter, validateSkillEntry } from '../domain/skill-registry.js';
 
 /**
@@ -131,4 +131,69 @@ export function loadComponentCatalog(options: LoadComponentCatalogOptions): Comp
     });
   }
   return entries.sort((a, b) => compareStrings(a.id, b.id));
+}
+
+/**
+ * The shipped presets as data: `minimal` is the workflow skill and `full` is
+ * every catalog entry. `full` is derived from the catalog argument, so a new
+ * shipped skill is included without a second edit; `minimal` is literal, so a
+ * renamed or removed workflow skill is caught when the presets are validated.
+ */
+export function shippedPresets(catalog: readonly ComponentEntry[]): readonly Preset[] {
+  return [
+    {
+      id: 'minimal',
+      name: 'Minimal',
+      description: 'The workflow skill only.',
+      components: [componentId('skill', 'workflow')],
+    },
+    {
+      id: 'full',
+      name: 'Full',
+      description: 'Every component the catalog ships.',
+      components: catalog.map((entry) => entry.id),
+    },
+  ];
+}
+
+/**
+ * Validate preset data against the catalog: preset ids are unique, every
+ * preset component exists once, and `full` equals the catalog exactly, order
+ * included. A stale preset is a data defect - it would install the wrong set -
+ * so it fails loudly instead of yielding a partial preset.
+ */
+export function validatePresets(catalog: readonly ComponentEntry[], presets: readonly Preset[]): readonly Preset[] {
+  const catalogIds = catalog.map((entry) => entry.id);
+  const known = new Set(catalogIds);
+  const seenPresets = new Set<string>();
+  for (const preset of presets) {
+    if (seenPresets.has(preset.id)) throw new Error('invalid component presets: duplicate preset id ' + preset.id);
+    seenPresets.add(preset.id);
+    const seen = new Set<ComponentId>();
+    for (const id of preset.components) {
+      if (!known.has(id)) throw new Error('invalid component presets: preset ' + preset.id + ' names unknown component ' + id);
+      if (seen.has(id)) throw new Error('invalid component presets: preset ' + preset.id + ' repeats component ' + id);
+      seen.add(id);
+    }
+  }
+  const full = presets.find((preset) => preset.id === 'full');
+  const matchesCatalog =
+    full !== undefined &&
+    full.components.length === catalogIds.length &&
+    full.components.every((id, index) => id === catalogIds[index]);
+  if (!matchesCatalog) {
+    throw new Error(
+      'invalid component presets: full must equal the catalog exactly, got ' +
+        (full?.components.length ?? 0) +
+        ' of ' +
+        catalogIds.length +
+        ' entries',
+    );
+  }
+  return presets;
+}
+
+/** The shipped presets, validated against the catalog. */
+export function loadComponentPresets(catalog: readonly ComponentEntry[]): readonly Preset[] {
+  return validatePresets(catalog, shippedPresets(catalog));
 }

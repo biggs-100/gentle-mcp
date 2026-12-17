@@ -9,8 +9,11 @@ import {
   COMPONENT_CATALOG_REFUSALS,
   ComponentCatalogError,
   loadComponentCatalog,
+  loadComponentPresets,
+  shippedPresets,
+  validatePresets,
 } from '../../dist/adapters/component-catalog.js';
-import type { ComponentEntry } from '../../src/domain/component-catalog.ts';
+import type { ComponentEntry, Preset } from '../../src/domain/component-catalog.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -198,5 +201,76 @@ describe('component catalog refusals', () => {
       () => load(rootDir),
       (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'skill/alpha'),
     );
+  });
+});
+
+describe('shipped component presets', () => {
+  test('minimal is the workflow skill and full is exactly the catalog', () => {
+    const catalog = load(root);
+    const presets = loadComponentPresets(catalog);
+    const minimal = presets.find((preset) => preset.id === 'minimal');
+    const full = presets.find((preset) => preset.id === 'full');
+    assert.ok(minimal !== undefined, 'the shipped presets have no minimal');
+    assert.ok(full !== undefined, 'the shipped presets have no full');
+    assert.deepEqual([...minimal.components], ['skill/workflow']);
+    assert.deepEqual([...full.components], catalog.map((entry) => entry.id));
+    assert.ok(catalog.length > minimal.components.length, 'full must be wider than minimal for this pin to mean anything');
+  });
+
+  test('full tracks the catalog it is given, not a frozen list', () => {
+    const dir = sandbox();
+    writeSkill(dir, 'zeta');
+    writeSkill(dir, 'alpha');
+    const full = shippedPresets(load(dir)).find((preset) => preset.id === 'full');
+    assert.deepEqual([...(full?.components ?? [])], ['skill/alpha', 'skill/zeta']);
+  });
+
+  test('a preset naming a component the catalog lost is refused', () => {
+    const dir = sandbox();
+    writeSkill(dir, 'testing');
+    assert.throws(
+      () => loadComponentPresets(load(dir)),
+      /invalid component presets: preset minimal names unknown component skill\/workflow/,
+    );
+  });
+});
+
+describe('validating preset data', () => {
+  const fixtureCatalog: readonly ComponentEntry[] = [
+    { id: 'skill/alpha', kind: 'skill', name: 'alpha', description: 'a', assets: ['skills/alpha'] },
+    { id: 'skill/beta', kind: 'skill', name: 'beta', description: 'b', assets: ['skills/beta'] },
+  ];
+  const goodPresets = (): Preset[] => [
+    { id: 'minimal', name: 'Minimal', description: 'm', components: ['skill/alpha'] },
+    { id: 'full', name: 'Full', description: 'f', components: ['skill/alpha', 'skill/beta'] },
+  ];
+
+  test('a consistent preset set is returned unchanged', () => {
+    const presets = goodPresets();
+    assert.deepEqual(validatePresets(fixtureCatalog, presets), presets);
+  });
+
+  test('a duplicate preset id is refused', () => {
+    assert.throws(
+      () => validatePresets(fixtureCatalog, [...goodPresets(), { ...goodPresets()[0]! }]),
+      /invalid component presets: duplicate preset id minimal/,
+    );
+  });
+
+  test('a preset repeating one component is refused', () => {
+    const presets = goodPresets().map((preset) =>
+      preset.id === 'minimal' ? { ...preset, components: ['skill/alpha', 'skill/alpha'] } : preset,
+    );
+    assert.throws(
+      () => validatePresets(fixtureCatalog, presets),
+      /invalid component presets: preset minimal repeats component skill\/alpha/,
+    );
+  });
+
+  test('a full preset that does not equal the catalog is refused', () => {
+    const presets = goodPresets().map((preset) =>
+      preset.id === 'full' ? { ...preset, components: ['skill/alpha'] } : preset,
+    );
+    assert.throws(() => validatePresets(fixtureCatalog, presets), /invalid component presets: full must equal the catalog/);
   });
 });

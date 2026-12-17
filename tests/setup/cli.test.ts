@@ -1238,6 +1238,78 @@ describe('Pi host setup / uninstall (ADR 0048)', () => {
   });
 });
 
+describe('named presets in setup (feature 0082)', () => {
+  test('setup opencode --preset full installs every shipped skill and records all component ids', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir, '--preset', 'full']);
+    assert.equal(res.status, 0, res.stderr);
+
+    const catalog = loadComponentCatalog({ skillsRoot: join(root, 'skills'), rootDir: root });
+    assert.ok(catalog.length > 0);
+    for (const entry of catalog) {
+      assert.ok(existsSync(join(base, 'skills', entry.name, 'SKILL.md')), `${entry.id} must be installed by --preset full`);
+    }
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.opencode.components, catalog.map((entry) => entry.id).sort());
+  });
+
+  test('--preset unions with --component and dedups: an id named by both installs once', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const pluginsDir = join(base, 'plugins');
+    const res = runCli([
+      'setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir,
+      '--preset', 'minimal', '--component', 'skill/workflow', '--component', 'skill/testing',
+    ]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')));
+    assert.ok(existsSync(join(base, 'skills', 'testing', 'SKILL.md')));
+    assert.equal(existsSync(join(base, 'skills', 'review')), false, 'an unselected skill must not be installed');
+    const state = readJson(join(project, '.gentle-mcp', 'state.json'));
+    assert.deepEqual(state.setups.opencode.components, ['skill/testing', 'skill/workflow']);
+  });
+
+  test('an unknown preset id is refused before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'), '--preset', 'ghost']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_preset/);
+    assert.equal(existsSync(config), false, 'no config may be written for an unknown preset');
+    assert.equal(existsSync(join(base, '.gentle-mcp-backups')), false, 'no backup may be taken for an unknown preset');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('a preset token that is not a preset id is refused by the same typed error before any write', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'), '--preset', 'Full']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unknown_preset/);
+    assert.equal(existsSync(config), false);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('setup claude --preset minimal is refused: a preset expands through the host selection rules', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--preset', 'minimal']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /undeliverable_component/);
+    assert.equal(existsSync(config), false);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+  });
+
+  test('--preset is setup-only: uninstall refuses it naming the setup usage', () => {
+    const { project } = sandbox();
+    const res = runCli(['uninstall', 'opencode', '--project', project, '--preset', 'minimal']);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /usage: gentle-mcp setup .*--preset/);
+  });
+});
+
 describe('component selection in setup (feature 0078)', () => {
   test('setup opencode --component skill/workflow installs only workflow files and records the selection', () => {
     const { base, project } = sandbox();

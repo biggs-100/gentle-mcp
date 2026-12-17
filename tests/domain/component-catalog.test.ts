@@ -5,13 +5,19 @@ import {
   COMPONENT_KINDS,
   COMPONENT_SELECTION_REFUSALS,
   ComponentSelectionError,
+  PRESET_SELECTION_REFUSALS,
+  PresetSelectionError,
   componentId,
   deliverableKinds,
+  expandPreset,
   expandSelection,
   parseComponentId,
+  parsePresetId,
+  resolvePreset,
   validateSelection,
   type ComponentEntry,
   type ComponentSelection,
+  type Preset,
 } from '../../src/domain/component-catalog.ts';
 import type { HostCapabilities } from '../../src/domain/host-manifest.ts';
 
@@ -41,6 +47,23 @@ function refusal(run: () => unknown): ComponentSelectionError {
   }
   assert.fail('expected the selection to be refused, but it was accepted');
 }
+
+/** Run a preset resolution expected to refuse and hand back the typed error. */
+function presetRefusal(run: () => unknown): PresetSelectionError {
+  try {
+    run();
+  } catch (error) {
+    assert.ok(error instanceof PresetSelectionError, `expected PresetSelectionError, got ${String(error)}`);
+    return error;
+  }
+  assert.fail('expected the preset to be refused, but it was accepted');
+}
+
+// Deliberately not in catalog order: expansion keeps the preset's own order.
+const presets: readonly Preset[] = [
+  { id: 'minimal', name: 'Minimal', description: 'Just workflow.', components: ['skill/workflow'] },
+  { id: 'pair', name: 'Pair', description: 'Two skills.', components: ['skill/testing', 'skill/commits'] },
+];
 
 describe('component catalog vocabulary', () => {
   test('the kind set is closed and starts with skill only', () => {
@@ -196,5 +219,63 @@ describe('validating a selection against a host', () => {
   test('a catalog that defines one id twice fails loudly as an invalid catalog, not a selection refusal', () => {
     const doubled: readonly ComponentEntry[] = [catalog[0]!, { ...catalog[0]!, description: 'again' }];
     assert.throws(() => validateSelection(doubled, [], capabilities('wholesale-copy')), /invalid component catalog/);
+  });
+});
+
+describe('named presets', () => {
+  test('the preset refusal codes are a closed set', () => {
+    assert.deepEqual([...PRESET_SELECTION_REFUSALS], ['unknown_preset']);
+  });
+
+  test('a lowercase kebab token parses back unchanged', () => {
+    assert.equal(parsePresetId('minimal'), 'minimal');
+    assert.equal(parsePresetId('my-preset-2'), 'my-preset-2');
+  });
+
+  test('a token that cannot name a preset is refused as unknown_preset naming the token', () => {
+    for (const token of ['', 'Minimal', 'two words', 'under_score']) {
+      const error = presetRefusal(() => parsePresetId(token));
+      assert.equal(error.code, 'unknown_preset');
+      assert.equal(error.presetId, token);
+    }
+  });
+
+  test('resolving a known preset returns it', () => {
+    assert.equal(resolvePreset(presets, 'minimal').id, 'minimal');
+  });
+
+  test('an unknown preset id is refused as unknown_preset naming the id', () => {
+    const error = presetRefusal(() => resolvePreset(presets, 'ghost'));
+    assert.equal(error.code, 'unknown_preset');
+    assert.equal(error.presetId, 'ghost');
+    assert.equal(error.message, 'unknown_preset: the selected preset id is not a shipped preset');
+  });
+
+  test('a preset expands to exactly its components', () => {
+    assert.deepEqual(expandPreset(presets[1]!), ['skill/testing', 'skill/commits']);
+  });
+
+  test('expanding unions with an explicit selection, dropping ids the preset already names', () => {
+    assert.deepEqual(expandPreset(presets[1]!, ['skill/commits', 'skill/workflow']), [
+      'skill/testing',
+      'skill/commits',
+      'skill/workflow',
+    ]);
+  });
+
+  test('a repeat within the explicit selection survives expansion so validation still refuses it', () => {
+    assert.deepEqual(expandPreset(presets[0]!, ['skill/testing', 'skill/testing']), [
+      'skill/workflow',
+      'skill/testing',
+      'skill/testing',
+    ]);
+  });
+
+  test('expanding does not mutate the preset or the selection', () => {
+    const frozen: Preset = Object.freeze({ ...presets[1]!, components: Object.freeze(['skill/testing']) });
+    const selection: ComponentSelection = Object.freeze(['skill/workflow']);
+    expandPreset(frozen, selection);
+    assert.deepEqual([...frozen.components], ['skill/testing']);
+    assert.deepEqual([...selection], ['skill/workflow']);
   });
 });

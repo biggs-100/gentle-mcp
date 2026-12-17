@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
-import { parseComponentId } from './domain/component-catalog.js';
+import { parseComponentId, parsePresetId } from './domain/component-catalog.js';
 import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
@@ -56,6 +56,8 @@ interface Flags {
   backupsDir?: string;
   /** Repeatable `--component <id>` tokens for a selected setup (feature 0078). */
   components?: string[];
+  /** Repeatable `--preset <id>` tokens expanded into components for setup (feature 0082). */
+  presets?: string[];
   channel?: string;
   force: boolean;
   applyUpdate: boolean;
@@ -212,6 +214,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
       case '--component':
         (flags.components ??= []).push(value());
         break;
+      case '--preset':
+        (flags.presets ??= []).push(value());
+        break;
       case '--channel':
         flags.channel = value();
         break;
@@ -268,6 +273,15 @@ async function main(): Promise<void> {
     // reads it as a selection, uninstall as the components to remove.
     if (flags.components !== undefined) {
       opts.componentSelection = flags.components.map((token) => parseComponentId(token));
+    }
+    // A preset names what to install; removal is per component. Refusing it on
+    // uninstall keeps the flag unambiguous, and the message names the runnable
+    // setup continuation instead of leaving the operator with a dead end.
+    if (flags.presets !== undefined) {
+      if (command !== 'setup') {
+        throw new Error('usage: gentle-mcp setup <host> --preset <id> expands a shipped preset into components');
+      }
+      opts.presetSelection = flags.presets.map((token) => parsePresetId(token));
     }
     if (command === 'setup') {
       // --engram-bin implies registration. Resolution/parsing happens here,
