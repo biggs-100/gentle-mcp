@@ -9,7 +9,7 @@ R1 · "Ship the component catalog as validated data with drift tests against the
 ## Done when
 
 ## Steps
-- [ ] T1 · Ship the component catalog as validated data with drift tests against the skills tree   R1 · S1
+- [x] T1 · Ship the component catalog as validated data with drift tests against the skills tree   R1 · S1 · tree:04c65bcb4cb95658ef4959d4213fe474f304a6b3
 
 ## History
 L1 · "Ship the component catalog as validated data with drift tests against the skills tree"
