@@ -2,67 +2,88 @@
 
 ## Where we are
 
-Four features landed locally this session, none pushed yet:
-0067 (TUI backup screens: list/restore/pin/delete over the 0058 services),
-and the Pi host chain — 0068 (domain widening + ADR 0048 from a live,
-read-only Pi 1.10.0 spike), 0069 (Pi adapter: native `~/.pi/agent/mcp.json`
-registration, wholesale skills, backups, detection, engram via the verified
-`engram setup pi` token), 0070 (CLI/TUI surfaces: host lists now derive
-from the adapter registry). Pi is the third supported host after Claude
-Code and OpenCode, at the same grade; the pause on the remaining hosts
-stands — a host is added only when the human decides to use it.
+`master` is pushed and in sync with origin at the close of a long working
+session. Since the last handoff, these landed (each with its task doc,
+review verdict and proof):
 
-Release 1.3.0 is still **not published**: tag `v1.3.0` exists on origin,
-npm still serves 1.0.0, and the publish workflow's last attempt was
-rejected with `ENEEDAUTH` because npm trusted publishing is not
-configured for `gentle-mcp-server` on npmjs.com. `master` carries the
-post-tag commits (0065-0070 era) that are not pushed yet.
+- **Pi host chain (0068-0070)**: domain widening + ADR 0048 (from a live,
+  read-only Pi 1.10.0 spike), the Pi adapter (native `~/.pi/agent/mcp.json`
+  registration, wholesale skills, backups, detection, Engram via the verified
+  `engram setup pi` token), and the CLI/TUI surfaces with host lists derived
+  from the adapter registry. Pi is the third supported host.
+- **0071**: the Claude adapter honors `CLAUDE_CONFIG_DIR` (`<dir>/.claude.json`),
+  the host's real variable, keeping `CLAUDE_CONFIG_PATH` as a compatible alias.
+- **0072**: review lenses and verifier pinned to `subq/subq-savant-1.4` in
+  `odd/review.toml` and the global review file.
+- **0073/0074**: provider-bound OpenCode capture with a locked-down inline
+  agent (tool-restriction verified live), plus the `run` subcommand fix the
+  first live capture caught. OpenCode is no longer relay-only.
+- **0075**: refusal-wording ratchet (the sibling ADR 0047 deferred), with a
+  frozen baseline that may only shrink.
+- **0076-0083**: the installer-ecosystem chain - component catalog model and
+  data, `setup --component`, ledger merge and component-aware uninstall,
+  `sync` verb, managed marker-block regions, presets (host-aware expansion),
+  and the TUI component picker.
+- **0084-0085**: personas as a catalog kind with `instructionBlock` delivery
+  as managed blocks in each host's verified instruction file
+  (`CLAUDE_CONFIG_DIR`/`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`,
+  `<agent-dir>/AGENTS.md`).
+- **0086**: subagent and command component kinds with shipped trees and
+  shared confined Markdown loading.
+
+Release 1.3.0 is still **not published**: tag `v1.3.0` exists on origin, npm
+serves 1.0.0, and the publish workflow was rejected with `ENEEDAUTH` because
+npm trusted publishing is not configured for `gentle-mcp-server` on
+npmjs.com. Everything since is unreleased work on master.
 
 ## What was measured
 
-- Full suite green at every close: 873 tests (870 pass, 3 skipped) at
-  0070, up from 849 at 0067; each feature closed with `odachi check --run`
-  proof and a reliability review verdict for its exact tree.
-- Pi ground truth was verified live and read-only (Pi 1.10.0 on this
-  machine; `engram setup pi` token confirmed in engram v3.7.2 help; Pi's
-  bundled docs for `mcp.json` shape and `PI_CODING_AGENT_DIR` directory
-  semantics). No Pi config was written and `engram setup` was never run.
-- Pi 0.99+ ships built-in MCP (verified on pi.dev docs), so Pi
-  registration is a native `mcpServers` entry — no adapter extension.
+- Full suite green at every close; the last close is **1077 tests** (1074
+  pass, 3 pre-existing platform skips).
+- Real-host handshakes proven live in temp homes/projects (no real host
+  config mutated): Pi connected via `pi mcp list`, an OpenCode session called
+  `mcp__gentle-mcp__health` and got `{"status":"ok","service":"gentle-mcp"}`,
+  Claude Code connected from a project `.mcp.json`.
+- OpenCode tool-restriction verified live: a deny-all agent with only
+  read/glob/grep refused shell and writes and created no file.
+- Pi supports MCP natively since 0.99.0 (verified on pi.dev docs), so Pi
+  registration is a plain `mcpServers` entry.
 
 ## Decisions waiting on the human
 
-1. **Configure the npm trusted publisher** for `gentle-mcp-server`
-   (repo `biggs-100/gentle-mcp`, workflow `publish.yml`), following
-   `docs/trusted-publishing.md`. Then re-run the publish workflow
-   (failed-job rerun or `workflow_dispatch`); the tag is already in
-   place, no re-tagging needed.
-2. Push `master` when convenient (hygiene; several feature commits are
-   local-only since 0069; the tag is already remote).
-3. Run the real-host smoke before relying on 1.3.0 in production. For Pi
-   that now includes the ADR 0048 live residuals: a real `pi mcp list`
-   reading the `mcp.json` gentle-mcp wrote, what a real `engram setup pi`
-   writes, and live skill discovery from `<agent-dir>/skills/`. The
-   README smoke gate still names only the two plugin hosts (Claude Code,
-   OpenCode); Pi has no plugin envelope to load.
+1. **Configure the npm trusted publisher** for `gentle-mcp-server` (repo
+   `biggs-100/gentle-mcp`, workflow `publish.yml`) per
+   `docs/trusted-publishing.md`, then re-run the publish workflow on the
+   existing `v1.3.0` tag. Consider whether the next release should be cut
+   first, since master carries a large unreleased body.
+2. Run the real-host smoke interactively: load the plugins in genuine Claude
+   Code / OpenCode sessions and call `health`; for Pi, a real `pi mcp list`
+   reading a config gentle-mcp wrote, a real `engram setup pi`, and live
+   skill discovery.
+3. Run live provider captures with a real model when quota allows.
 
 ## Standing residuals (recorded, not blocking)
 
-- Live provider captures (claude/codex/pi) are fake-envelope pinned;
-  a live capture is part of the manual smoke gate above.
-- OpenCode spawn remains relay-only until a tool-restriction
-  mechanism is verified live (ADR 0039/0046).
+- Review follow-ups frozen in task docs: two reliability WARNINGs in 0079
+  (per-file catalog drift inside a component; concurrent same-host save),
+  one in 0084 (`sync`'s mass-retirement guard keys on catalog length, now
+  unreachable), three in 0085 (block-ledger union, restore kept-modified
+  guard for block records, catalog-drift trust path).
+- Host delivery of subagent/command kinds: capabilities exist, no host
+  declares them yet (verified dirs pending).
 - Automated compatibility-diff verification for contract changes is
-  deferred (ADR 0041): the drift gate catches unregenerated changes;
-  breaking-change discipline is version bump + review.
+  deferred (ADR 0041).
 - Hosts beyond claude/opencode/pi remain **paused by explicit user
-  decision** (0061, reaffirmed this session): implement one only when
-  the human picks it to actually use, then at full parity.
+  decision** (0061, reaffirmed): add one only when the human picks it, then
+  at full parity.
+- Model reality on this machine: free and OpenCode Go quotas can run out,
+  and `subq/subq-savant-1.4` is slow for reviews (repeated timeouts). The
+  working route was to answer the exact odachi review prompt with the
+  `odachi-reviewer` subagent in-session and attach the JSON.
 
 ## Suggested next features (need human approval, one at a time)
 
-- Real-host smoke + live provider captures (closes the fake-envelope
-  and OpenCode-relay residuals on evidence).
-- Refusal-code ratchet (sibling of the dead-code ratchet, ADR 0047).
-- Installer ecosystem beyond self-registration (the gentle-ai
-  configurator shape), if it ever becomes the priority.
+- Deliver subagent/command components per host (verify each host's dirs).
+- Review-transaction residuals (immutable bundles/CAS, export/import,
+  repair/recover, multi-process store).
+- Bench with real journeys (beyond the offline skill-triggering proxy).
