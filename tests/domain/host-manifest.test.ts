@@ -63,6 +63,20 @@ describe('host manifest validation', () => {
     assert.throws(() => validateHostManifests([bad]), /mcpConfigSection/);
   });
 
+  test('instructionBlock must be a boolean when present', () => {
+    const bad = fixture({
+      capabilities: { ...fixture().capabilities, instructionBlock: 'yes' as never },
+    });
+    assert.throws(() => validateHostManifests([bad]), /instructionBlock/);
+  });
+
+  test('instructionBlock true is accepted', () => {
+    const good = fixture({
+      capabilities: { ...fixture().capabilities, instructionBlock: true },
+    });
+    validateHostManifests([good]);
+  });
+
   test('the new url remote tag validates while a bogus pi remote tag is rejected', () => {
     // ADR 0048: pi remote entries are bare {url}; the 'url' tag must validate.
     validateHostManifests([piManifest]);

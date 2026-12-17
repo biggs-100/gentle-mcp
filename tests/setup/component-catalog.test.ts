@@ -39,6 +39,29 @@ function load(rootDir: string): readonly ComponentEntry[] {
   return loadComponentCatalog({ skillsRoot: join(rootDir, 'skills'), rootDir });
 }
 
+/** Write one fixture persona: a plain Markdown file under personas/. */
+function writePersona(rootDir: string, name: string, text = `Keep replies concise for ${name}.\n`): void {
+  const dir = join(rootDir, 'personas');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.md`), text);
+}
+
+function loadWithPersonas(rootDir: string): readonly ComponentEntry[] {
+  return loadComponentCatalog({
+    skillsRoot: join(rootDir, 'skills'),
+    rootDir,
+    personasRoot: join(rootDir, 'personas'),
+  });
+}
+
+/** Persona ids the tree yields, sorted, for the drift check. */
+function personaIds(rootDir: string): string[] {
+  return loadWithPersonas(rootDir)
+    .filter((entry) => entry.kind === 'persona')
+    .map((entry) => entry.id)
+    .sort();
+}
+
 /** The drift check the shipped-tree tests and the fixtures share: ids match exactly. */
 function assertNoDrift(rootDir: string, expectedIds: readonly string[]): void {
   assert.deepEqual(load(rootDir).map((entry) => entry.id), [...expectedIds].sort());
@@ -119,6 +142,70 @@ describe('shipped component catalog', () => {
   });
 });
 
+describe('shipped persona catalog', () => {
+  test('every personas/*.md appears, with its file as asset and a first-line description', () => {
+    const catalog = loadWithPersonas(root).filter((entry) => entry.kind === 'persona');
+    const names = readdirSync(join(root, 'personas'), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.md'))
+      .map((entry) => entry.name.slice(0, -'.md'.length))
+      .sort();
+    assert.ok(names.length > 0, 'the shipped personas tree is empty; an empty walk is never a pass');
+    assert.deepEqual(catalog.map((entry) => entry.name), names);
+    for (const entry of catalog) {
+      assert.equal(entry.id, `persona/${entry.name}`);
+      assert.deepEqual([...entry.assets], [`personas/${entry.name}.md`]);
+      assert.ok(entry.description.length > 0, `${entry.id} has an empty description`);
+    }
+  });
+});
+
+describe('persona component loading on a fixture', () => {
+  test('a persona entry loads from a fixture tree with its file as asset', () => {
+    const dir = sandbox();
+    writePersona(dir, 'neutral', 'Keep replies concise.\nState uncertainty plainly.\n');
+    const catalog = loadWithPersonas(dir);
+    assert.deepEqual(catalog.map((entry) => entry.id), ['persona/neutral']);
+    const entry = catalog[0];
+    assert.equal(entry?.kind, 'persona');
+    assert.equal(entry?.name, 'neutral');
+    assert.deepEqual([...(entry?.assets ?? [])], ['personas/neutral.md']);
+    assert.equal(entry?.description, 'Keep replies concise.');
+  });
+
+  test('the description is the first non-empty line, truncated at 160 characters', () => {
+    const dir = sandbox();
+    writePersona(dir, 'long', `\n\n${'x'.repeat(200)}\nsecond line\n`);
+    assert.equal(loadWithPersonas(dir)[0]?.description, `${'x'.repeat(157)}...`);
+  });
+
+  test('a persona file with no text has an empty description instead of failing the load', () => {
+    const dir = sandbox();
+    writePersona(dir, 'blank', '');
+    assert.equal(loadWithPersonas(dir)[0]?.description, '');
+  });
+
+  test('without personasRoot no persona entries load, so existing callers are unchanged', () => {
+    const dir = sandbox();
+    writePersona(dir, 'neutral');
+    assert.deepEqual(load(dir), []);
+  });
+
+  test('an extra persona file fails the drift check', () => {
+    const dir = sandbox();
+    writePersona(dir, 'alpha');
+    writePersona(dir, 'beta');
+    assert.deepEqual(personaIds(dir), ['persona/alpha', 'persona/beta']);
+    assert.throws(() => assert.deepEqual(personaIds(dir), ['persona/alpha']), /deep-equal/);
+  });
+
+  test('a missing persona file fails the drift check', () => {
+    const dir = sandbox();
+    writePersona(dir, 'alpha');
+    assert.deepEqual(personaIds(dir), ['persona/alpha']);
+    assert.throws(() => assert.deepEqual(personaIds(dir), ['persona/alpha', 'persona/beta']), /deep-equal/);
+  });
+});
+
 describe('component catalog drift detection on a fixture', () => {
   test('a matching fixture tree loads sorted entries with repo-relative assets', () => {
     const dir = sandbox();
@@ -183,6 +270,52 @@ describe('component catalog refusals', () => {
     assert.throws(
       () => loadComponentCatalog({ skillsRoot: join(outside, 'skills'), rootDir }),
       (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'skill/alpha'),
+    );
+  });
+
+  test('a persona file whose asset is missing is refused as missing_asset', (t) => {
+    const dir = sandbox();
+    mkdirSync(join(dir, 'personas'));
+    try {
+      symlinkSync(join(dir, 'gone'), join(dir, 'personas', 'ghost.md'), 'junction');
+    } catch (error) {
+      t.skip(`dangling junction creation unavailable on this host (${error instanceof Error ? error.message : String(error)})`);
+      return;
+    }
+    assert.throws(
+      () => loadWithPersonas(dir),
+      (error: unknown) => isCatalogError(error, 'missing_asset', 'persona/ghost'),
+    );
+  });
+
+  test('a personas root outside the repository root is refused as asset_escapes_root', () => {
+    const outside = sandbox();
+    writePersona(outside, 'alpha');
+    const rootDir = sandbox();
+    assert.throws(
+      () =>
+        loadComponentCatalog({
+          skillsRoot: join(rootDir, 'skills'),
+          rootDir,
+          personasRoot: join(outside, 'personas'),
+        }),
+      (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'persona/alpha'),
+    );
+  });
+
+  test('a personas root that resolves outside the repository root is refused as asset_escapes_root', (t) => {
+    const outside = sandbox();
+    writePersona(outside, 'alpha');
+    const rootDir = sandbox();
+    try {
+      symlinkSync(join(outside, 'personas'), join(rootDir, 'personas'), 'junction');
+    } catch (error) {
+      t.skip(`junction creation unavailable on this host (${error instanceof Error ? error.message : String(error)})`);
+      return;
+    }
+    assert.throws(
+      () => loadWithPersonas(rootDir),
+      (error: unknown) => isCatalogError(error, 'asset_escapes_root', 'persona/alpha'),
     );
   });
 

@@ -28,12 +28,16 @@ const catalog: readonly ComponentEntry[] = [
   { id: componentId('skill', 'commits'), kind: 'skill', name: 'commits', description: 'One task, one commit.', assets: ['skills/commits'] },
 ];
 
-const capabilities = (skillDelivery: HostCapabilities['skillDelivery']): HostCapabilities => ({
+const capabilities = (
+  skillDelivery: HostCapabilities['skillDelivery'],
+  instructionBlock?: boolean,
+): HostCapabilities => ({
   mcpConfigSection: 'mcpServers',
   stdioEntryStyle: 'split-command',
   remoteEntryStyle: 'http',
   pluginDelivery: 'none',
   skillDelivery,
+  ...(instructionBlock === undefined ? {} : { instructionBlock }),
   engramPluginSetupAgent: 'fake-host',
 });
 
@@ -66,8 +70,8 @@ const presets: readonly Preset[] = [
 ];
 
 describe('component catalog vocabulary', () => {
-  test('the kind set is closed and starts with skill only', () => {
-    assert.deepEqual([...COMPONENT_KINDS], ['skill']);
+  test('the kind set is closed: skill and persona', () => {
+    assert.deepEqual([...COMPONENT_KINDS], ['skill', 'persona']);
   });
 
   test('a component id is <kind>/<name>', () => {
@@ -78,6 +82,10 @@ describe('component catalog vocabulary', () => {
   test('a token parses back through the id constructor', () => {
     assert.equal(parseComponentId('skill/workflow'), componentId('skill', 'workflow'));
     assert.equal(parseComponentId('skill/testing'), 'skill/testing');
+  });
+
+  test('a persona token parses back through the id constructor', () => {
+    assert.equal(parseComponentId('persona/neutral'), componentId('persona', 'neutral'));
   });
 
   test('a token with an unknown kind is refused as unknown_component naming the token', () => {
@@ -114,6 +122,23 @@ describe('deliverable kinds per host', () => {
 
   test('a host with no skill delivery accepts no kind', () => {
     assert.deepEqual(deliverableKinds(capabilities('none')), []);
+  });
+
+  test('a host that declares instruction blocks accepts personas', () => {
+    assert.deepEqual(deliverableKinds(capabilities('none', true)), ['persona']);
+  });
+
+  test('instructionBlock false is the same as absent: no persona is offered', () => {
+    assert.deepEqual(deliverableKinds(capabilities('none', false)), []);
+  });
+
+  test('a persona selected for a host without instruction blocks is refused as undeliverable_component', () => {
+    const personaCatalog: readonly ComponentEntry[] = [
+      { id: 'persona/neutral', kind: 'persona', name: 'neutral', description: 'Neutral.', assets: ['personas/neutral.md'] },
+    ];
+    const error = refusal(() => validateSelection(personaCatalog, ['persona/neutral'], capabilities('wholesale-copy')));
+    assert.equal(error.code, 'undeliverable_component');
+    assert.equal(error.componentId, 'persona/neutral');
   });
 });
 

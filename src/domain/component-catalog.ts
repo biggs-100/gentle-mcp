@@ -6,17 +6,19 @@ import type { HostCapabilities } from './host-manifest.js';
  * catalog data of its own - the shipped catalog (step 2 of the chain) is data
  * that satisfies these types, and setup decides what to deliver per host.
  *
- * The first catalog contains only skills (a human decision), but the entry
- * type is kind-generic: adding a kind means extending `COMPONENT_KINDS` and
- * its delivery rule below, never reshaping `ComponentEntry`.
+ * The catalog started with skills only (a human decision); `persona` is the
+ * second kind. The entry type stays kind-generic: adding a kind means
+ * extending `COMPONENT_KINDS` and its delivery rule below, never reshaping
+ * `ComponentEntry`.
  */
 
 /**
- * The closed set of component kinds. `skill` is the only member today: the
- * array is the single source the union derives from, so a new kind is one
- * entry here plus one delivery rule in `KIND_DELIVERY`.
+ * The closed set of component kinds: `skill` (a directory under `skills/`) and
+ * `persona` (one Markdown file under `personas/`). The array is the single
+ * source the union derives from, so a new kind is one entry here plus one
+ * delivery rule in `KIND_DELIVERY`.
  */
-export const COMPONENT_KINDS = ['skill'] as const;
+export const COMPONENT_KINDS = ['skill', 'persona'] as const;
 
 export type ComponentKind = (typeof COMPONENT_KINDS)[number];
 
@@ -55,7 +57,8 @@ export function parseComponentId(token: string): ComponentId {
  * One catalog entry: identity, kind, the name a host files it under, the
  * human description, and the repo-relative source paths that make it up.
  * `assets` is what a delivery step copies (for a skill, its directory under
- * `skills/`); it stays kind-generic so a new kind never reshapes the entry.
+ * `skills/`; for a persona, its Markdown file under `personas/`); it stays
+ * kind-generic so a new kind never reshapes the entry.
  */
 export interface ComponentEntry {
   readonly id: ComponentId;
@@ -75,6 +78,8 @@ export type ComponentSelection = readonly ComponentId[];
  */
 const KIND_DELIVERY: { readonly [K in ComponentKind]: (capabilities: HostCapabilities) => boolean } = {
   skill: (capabilities) => capabilities.skillDelivery !== 'none',
+  // A persona is an instruction block; absent instructionBlock means false.
+  persona: (capabilities) => capabilities.instructionBlock === true,
 };
 
 /** Which component kinds a host can accept, in `COMPONENT_KINDS` order. */

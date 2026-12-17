@@ -209,7 +209,11 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   if (!existsSync(catalogSkillsRoot)) {
     throw new Error(`the shipped skills tree is missing at ${catalogSkillsRoot}; run gentle-mcp setup from a complete installation`);
   }
-  const catalog = (opts.catalogLoader ?? ((root: string) => loadComponentCatalog({ skillsRoot: join(root, 'skills'), rootDir: root })))(repoRoot);
+  const catalog = (
+    opts.catalogLoader ??
+    ((root: string) =>
+      loadComponentCatalog({ skillsRoot: join(root, 'skills'), personasRoot: join(root, 'personas'), rootDir: root }))
+  )(repoRoot);
   // A recorded selection plus an empty catalog is never a legitimate "every
   // component was retired": an unreadable or empty tree would turn every
   // recorded component into a removal. Refuse instead of mass-removing.

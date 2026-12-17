@@ -14,8 +14,8 @@ export type HostId = HostKind;
 /**
  * Capability facts backed by what setup actually does per host today
  * (audited behaviour, not aspiration): how the MCP config sections and
- * server entries are shaped, and how (or whether) plugin files and skills
- * are delivered wholesale to the host.
+ * server entries are shaped, and how (or whether) plugin files, skills and
+ * instruction blocks are delivered to the host.
  */
 export interface HostCapabilities {
   /** Top-level config key holding MCP server entries (`mcpServers` vs `mcp`). */
@@ -28,6 +28,12 @@ export interface HostCapabilities {
   readonly pluginDelivery: 'wholesale-file' | 'none';
   /** Whether setup copies the canonical skills wholesale into the host. */
   readonly skillDelivery: 'wholesale-copy' | 'none';
+  /**
+   * Whether setup can deliver an instruction block (a persona) into the host.
+   * Optional tag: absent means false, so a manifest written before the
+   * capability existed keeps validating and no host is offered personas.
+   */
+  readonly instructionBlock?: boolean;
   /** Agent argument handed to `engram setup <agent>` for this host. */
   readonly engramPluginSetupAgent: string;
 }
@@ -113,6 +119,9 @@ export function validateHostManifests(manifests: readonly HostManifest[]): void 
     }
     if (!VALID_SKILL_DELIVERY.has(caps.skillDelivery)) {
       throw invalid(`${at}.capabilities.skillDelivery is invalid`);
+    }
+    if (caps.instructionBlock !== undefined && typeof caps.instructionBlock !== 'boolean') {
+      throw invalid(`${at}.capabilities.instructionBlock must be a boolean when present`);
     }
     if (typeof caps.engramPluginSetupAgent !== 'string' || caps.engramPluginSetupAgent.trim().length === 0) {
       throw invalid(`${at}.capabilities.engramPluginSetupAgent must be a non-empty string`);

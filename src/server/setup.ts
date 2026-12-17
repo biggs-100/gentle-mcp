@@ -28,7 +28,7 @@ import {
   type BackupRecord,
 } from '../domain/backup-policy.js';
 import { validateHostManifests, type HostId } from '../domain/host-manifest.js';
-import { ComponentSelectionError, expandPreset, resolvePreset, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
+import { ComponentSelectionError, deliverableKinds, expandPreset, resolvePreset, validateSelection, type ComponentId, type ComponentSelection } from '../domain/component-catalog.js';
 import { loadComponentCatalog, loadComponentPresets } from '../adapters/component-catalog.js';
 import { loadCatalog, type LoadedCatalog } from '../adapters/skill-catalog.js';
 import {
@@ -85,7 +85,9 @@ export interface SetupOptions {
   /**
    * Named presets to expand before validating the selection (feature 0082).
    * Each preset unions into the explicit `componentSelection`, deduplicated;
-   * an unknown preset is refused before anything is written.
+   * an unknown preset is refused before anything is written. Expansion is
+   * host-aware: a preset component whose kind this host cannot deliver is
+   * skipped and reported, never refused (explicit ids stay strict).
    */
   presetSelection?: string[];
 }
@@ -112,6 +114,12 @@ export interface SetupResult {
   workflowSkillRemoved?: boolean;
   workflowSkillKept?: boolean;
   skillPaths?: string[];
+  /**
+   * Setup only: preset components this host cannot deliver, so they were
+   * skipped instead of installed or refused, sorted. Explicit selections never
+   * land here - an undeliverable explicit id is a refusal.
+   */
+  skippedComponents?: string[];
   skillsRemoved?: string[];
   skillsKept?: string[];
   engramCommand?: string[];
@@ -1079,10 +1087,11 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   // Component selection (feature 0078): validated against this host's
   // capabilities BEFORE the transaction reads or writes anything, so an
   // unknown, duplicated or undeliverable id leaves the machine untouched.
-  // The catalog is the shipped skills tree; a selection narrows which of its
-  // entries are delivered, never how a skill's files are copied.
+  // The catalog is the shipped skills and personas trees; a selection narrows
+  // which of its entries are delivered, never how a skill's files are copied.
   let selectedSkills: ReadonlySet<string> | undefined;
   let selectedComponents: ComponentId[] | undefined;
+  const skippedComponents = new Set<ComponentId>();
   // An empty selection means no components, exactly what an omitted one means
   // (the CLI cannot produce it: --component always carries an id). Uninstall
   // reads it the same way, so the two verbs never disagree on [].
@@ -1090,17 +1099,37 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
   const presetSelection = opts.presetSelection ?? [];
   if (explicitSelection.length > 0 || presetSelection.length > 0) {
     const repoRoot = repoRootDir();
-    const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+    const catalog = loadComponentCatalog({
+      skillsRoot: join(repoRoot, 'skills'),
+      personasRoot: join(repoRoot, 'personas'),
+      rootDir: repoRoot,
+    });
     const presets = loadComponentPresets(catalog);
+    const capabilities = adapter.manifest.capabilities;
+    const deliverable = new Set(deliverableKinds(capabilities));
+    const catalogById = new Map(catalog.map((entry) => [entry.id, entry]));
     // Presets expand first, then the explicit ids union in (deduplicated by
-    // expandPreset). An unknown preset refuses here, before any write.
+    // expandPreset). An unknown preset refuses here, before any write. A
+    // preset only injects what this host can deliver: an undeliverable kind is
+    // skipped and reported, mirroring gentle-ai's adapter-aware injection. An
+    // id the catalog does not define stays in the expansion so validation
+    // still refuses it as unknown instead of silently skipping a broken preset.
     let selection: ComponentId[] = [...explicitSelection];
     for (const id of presetSelection) {
-      selection = expandPreset(resolvePreset(presets, id), selection);
+      const preset = resolvePreset(presets, id);
+      const deliverableComponents = preset.components.filter((component) => {
+        const entry = catalogById.get(component);
+        if (entry === undefined || deliverable.has(entry.kind)) return true;
+        skippedComponents.add(component);
+        return false;
+      });
+      selection = expandPreset({ ...preset, components: deliverableComponents }, selection);
     }
-    const expanded = validateSelection(catalog, selection, adapter.manifest.capabilities);
+    // Explicit ids stay strict: validateSelection still refuses an
+    // undeliverable explicit component with the typed error.
+    const expanded = validateSelection(catalog, selection, capabilities);
     selectedSkills = new Set(expanded.map((entry) => entry.name));
-    selectedComponents = [...new Set(selection)].sort();
+    selectedComponents = [...new Set(expanded.map((entry) => entry.id))].sort();
   }
 
   // Engram preflight happens before any backup/write/state: an unresolvable
@@ -1158,6 +1187,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
       entrypoint,
       changed,
       dryRun: true,
+      skippedComponents: [...skippedComponents].sort(),
       pluginPath: plugin?.path,
       ...(engramCommand !== undefined ? { engramCommand, engramPluginSetup: runPluginSetup } : {}),
     ...(codegraphCommand !== undefined ? { codegraphCommand } : {}),
@@ -1322,6 +1352,7 @@ export async function setupHost(host: HostKind, opts: SetupOptions): Promise<Set
     entrypoint,
     changed,
     dryRun: false,
+    skippedComponents: [...skippedComponents].sort(),
     backupPath,
     ...(managedBackup !== undefined ? { backupId: managedBackup.id } : {}),
     ...(backupsPruned !== undefined && backupsPruned.length > 0 ? { backupsPruned } : {}),
@@ -1378,7 +1409,11 @@ export async function uninstallHost(host: HostKind, opts: SetupOptions): Promise
     // assets: the asset's directory name is the skill group the host plans
     // deliver under, so the plan set of that group is the component's file set.
     const repoRoot = repoRootDir();
-    const catalog = loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+    const catalog = loadComponentCatalog({
+      skillsRoot: join(repoRoot, 'skills'),
+      personasRoot: join(repoRoot, 'personas'),
+      rootDir: repoRoot,
+    });
     const skillOfComponent = new Map<ComponentId, string>();
     for (const id of installedComponents) {
       const asset = catalog.find((entry) => entry.id === id)?.assets[0];

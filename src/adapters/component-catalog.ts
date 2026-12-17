@@ -7,9 +7,10 @@ import { parseFrontmatter, validateSkillEntry } from '../domain/skill-registry.j
 /**
  * The shipped component catalog as data (feature 0077, step 2 of the installer
  * ecosystem). The model is `src/domain/component-catalog.ts`; this adapter is
- * the IO edge that turns the shipped skills tree into entries satisfying it,
- * mirroring `skill-catalog.ts`: every read stays realpath-confined under the
- * repository root, and defects are refused loudly instead of skipped.
+ * the IO edge that turns the shipped skills and personas trees into entries
+ * satisfying it, mirroring `skill-catalog.ts`: every read stays
+ * realpath-confined under the repository root, and defects are refused loudly
+ * instead of skipped.
  *
  * Nothing installs anything here yet - the catalog is data a later delivery
  * step consumes.
@@ -50,6 +51,12 @@ export class ComponentCatalogError extends Error {
 export interface LoadComponentCatalogOptions {
   /** The shipped skills tree, normally `<rootDir>/skills`. An absent tree loads as an empty catalog. */
   skillsRoot: string;
+  /**
+   * The shipped personas tree, normally `<rootDir>/personas`. Optional: when
+   * omitted no persona entries load, so callers that predate the kind keep
+   * working unchanged.
+   */
+  personasRoot?: string;
   /** Repository root that `assets` paths are relative to. */
   rootDir: string;
 }
@@ -80,56 +87,124 @@ function requireAsset(asset: string, rootReal: string, id: ComponentId): void {
   throw new ComponentCatalogError('missing_asset', id, `catalog asset "${asset}" does not exist under the repository root`);
 }
 
+/** Longest description kept from a persona's first non-empty line, in characters. */
+const PERSONA_DESCRIPTION_LIMIT = 160;
+
 /**
- * Load the shipped component catalog from the skills tree: one `skill` entry
- * per directory holding a SKILL.md, named and described by its frontmatter
- * exactly as the skill catalog parses it, with the skill directory as its
- * asset. Entries are sorted by id, so the same tree always yields the same
- * catalog. Refuses (typed, closed set) a skill directory without SKILL.md, an
- * asset that is missing, or a path escaping the repository root.
+ * A persona file is plain Markdown: no frontmatter is required or parsed, so
+ * its description is the first non-empty line, trimmed and truncated to
+ * `PERSONA_DESCRIPTION_LIMIT` characters with a trailing ellipsis. An empty
+ * file yields an empty description rather than a refusal.
+ */
+function personaDescription(text: string): string {
+  const line =
+    text
+      .split(/\r?\n/)
+      .map((candidate) => candidate.trim())
+      .find((candidate) => candidate.length > 0) ?? '';
+  return line.length <= PERSONA_DESCRIPTION_LIMIT
+    ? line
+    : line.slice(0, PERSONA_DESCRIPTION_LIMIT - 3) + '...';
+}
+
+/**
+ * Load the shipped component catalog from the skills and personas trees.
+ *
+ * Skills: one `skill` entry per directory holding a SKILL.md, named and
+ * described by its frontmatter exactly as the skill catalog parses it, with
+ * the skill directory as its asset.
+ *
+ * Personas (only when `personasRoot` is given): one `persona` entry per
+ * `personas/*.md` file, named by the file stem and described by its first
+ * non-empty line, with the file as its asset. Enumerating the tree and then
+ * requiring each asset means an extra file shows up in the catalog and a
+ * catalogued file that vanished refuses as `missing_asset`, so the tree and
+ * the catalog cannot drift apart silently.
+ *
+ * Entries are sorted by id, so the same trees always yield the same catalog.
+ * Refuses (typed, closed set) a skill directory without SKILL.md, an asset
+ * that is missing, or a path escaping the repository root.
  */
 export function loadComponentCatalog(options: LoadComponentCatalogOptions): ComponentEntry[] {
   const rootReal = realpathSync(resolve(options.rootDir));
-  const skillsRoot = resolve(options.skillsRoot);
-  if (!existsSync(skillsRoot)) return [];
-  const skillsReal = realpathSync(skillsRoot);
-
-  const dirents = readdirSync(skillsReal, { withFileTypes: true }).sort((a, b) => compareStrings(a.name, b.name));
   const entries: ComponentEntry[] = [];
-  for (const dirent of dirents) {
-    if (dirent.name.startsWith('.')) continue;
-    const id = componentId('skill', dirent.name);
-    const skillDir = join(skillsReal, dirent.name);
-    confined(skillDir, rootReal, id, `skill directory "${dirent.name}"`);
-    if (!existsSync(skillDir)) {
-      requireAsset(relative(rootReal, skillDir).split(sep).join('/'), rootReal, id);
-      continue;
+
+  const skillsRoot = resolve(options.skillsRoot);
+  if (existsSync(skillsRoot)) {
+    const skillsReal = realpathSync(skillsRoot);
+
+    const dirents = readdirSync(skillsReal, { withFileTypes: true }).sort((a, b) => compareStrings(a.name, b.name));
+    for (const dirent of dirents) {
+      if (dirent.name.startsWith('.')) continue;
+      const id = componentId('skill', dirent.name);
+      const skillDir = join(skillsReal, dirent.name);
+      confined(skillDir, rootReal, id, `skill directory "${dirent.name}"`);
+      if (!existsSync(skillDir)) {
+        requireAsset(relative(rootReal, skillDir).split(sep).join('/'), rootReal, id);
+        continue;
+      }
+      if (!statSync(skillDir).isDirectory()) continue;
+      const skillReal = realpathSync(skillDir);
+      confined(skillReal, rootReal, id, `skill directory "${dirent.name}"`);
+
+      const skillMd = join(skillReal, 'SKILL.md');
+      if (!existsSync(skillMd) || !statSync(skillMd).isFile()) {
+        // refusal:by-design human-authority: only a human can author the missing SKILL.md or decide the directory is not a skill
+        throw new ComponentCatalogError('missing_skill_md', id, `skill directory "${dirent.name}" has no SKILL.md`);
+      }
+      const skillMdReal = realpathSync(skillMd);
+      confined(skillMdReal, rootReal, id, `SKILL.md of "${dirent.name}"`);
+
+      const frontmatter = parseFrontmatter(readFileSync(skillMdReal, 'utf8'));
+      validateSkillEntry(dirent.name, frontmatter);
+
+      const asset = relative(rootReal, skillDir).split(sep).join('/');
+      requireAsset(asset, rootReal, id);
+      entries.push({
+        id,
+        kind: 'skill',
+        name: frontmatter.name as string,
+        description: frontmatter.description as string,
+        assets: [asset],
+      });
     }
-    if (!statSync(skillDir).isDirectory()) continue;
-    const skillReal = realpathSync(skillDir);
-    confined(skillReal, rootReal, id, `skill directory "${dirent.name}"`);
-
-    const skillMd = join(skillReal, 'SKILL.md');
-    if (!existsSync(skillMd) || !statSync(skillMd).isFile()) {
-      // refusal:by-design human-authority: only a human can author the missing SKILL.md or decide the directory is not a skill
-      throw new ComponentCatalogError('missing_skill_md', id, `skill directory "${dirent.name}" has no SKILL.md`);
-    }
-    const skillMdReal = realpathSync(skillMd);
-    confined(skillMdReal, rootReal, id, `SKILL.md of "${dirent.name}"`);
-
-    const frontmatter = parseFrontmatter(readFileSync(skillMdReal, 'utf8'));
-    validateSkillEntry(dirent.name, frontmatter);
-
-    const asset = relative(rootReal, skillDir).split(sep).join('/');
-    requireAsset(asset, rootReal, id);
-    entries.push({
-      id,
-      kind: 'skill',
-      name: frontmatter.name as string,
-      description: frontmatter.description as string,
-      assets: [asset],
-    });
   }
+
+  if (options.personasRoot !== undefined) {
+    const personasRoot = resolve(options.personasRoot);
+    if (existsSync(personasRoot)) {
+      const personasReal = realpathSync(personasRoot);
+      const dirents = readdirSync(personasReal, { withFileTypes: true }).sort((a, b) =>
+        compareStrings(a.name, b.name),
+      );
+      for (const dirent of dirents) {
+        if (dirent.name.startsWith('.') || !dirent.name.endsWith('.md')) continue;
+        const name = dirent.name.slice(0, -'.md'.length);
+        if (name.length === 0) continue;
+        const id = componentId('persona', name);
+        const personaPath = join(personasReal, dirent.name);
+        confined(personaPath, rootReal, id, `persona file "${dirent.name}"`);
+        if (!existsSync(personaPath)) {
+          requireAsset(relative(rootReal, personaPath).split(sep).join('/'), rootReal, id);
+          continue;
+        }
+        if (!statSync(personaPath).isFile()) continue;
+        const personaReal = realpathSync(personaPath);
+        confined(personaReal, rootReal, id, `persona file "${dirent.name}"`);
+
+        const asset = relative(rootReal, personaPath).split(sep).join('/');
+        requireAsset(asset, rootReal, id);
+        entries.push({
+          id,
+          kind: 'persona',
+          name,
+          description: personaDescription(readFileSync(personaReal, 'utf8')),
+          assets: [asset],
+        });
+      }
+    }
+  }
+
   return entries.sort((a, b) => compareStrings(a.id, b.id));
 }
 

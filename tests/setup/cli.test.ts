@@ -1239,20 +1239,45 @@ describe('Pi host setup / uninstall (ADR 0048)', () => {
 });
 
 describe('named presets in setup (feature 0082)', () => {
-  test('setup opencode --preset full installs every shipped skill and records all component ids', () => {
+  test('setup opencode --preset full installs every shipped skill and reports the undeliverable persona as skipped', () => {
     const { base, project } = sandbox();
     const config = join(base, 'opencode.json');
     const pluginsDir = join(base, 'plugins');
-    const res = runCli(['setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', pluginsDir, '--preset', 'full']);
+    const res = runCli(['setup', 'opencode', '--json', '--project', project, '--config', config, '--plugins-dir', pluginsDir, '--preset', 'full']);
     assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.skippedComponents, ['persona/neutral'], 'the persona is skipped, not installed or refused');
 
-    const catalog = loadComponentCatalog({ skillsRoot: join(root, 'skills'), rootDir: root });
-    assert.ok(catalog.length > 0);
-    for (const entry of catalog) {
+    const skills = loadComponentCatalog({ skillsRoot: join(root, 'skills'), rootDir: root });
+    assert.ok(skills.length > 0);
+    for (const entry of skills) {
       assert.ok(existsSync(join(base, 'skills', entry.name, 'SKILL.md')), `${entry.id} must be installed by --preset full`);
     }
     const state = readJson(join(project, '.gentle-mcp', 'state.json'));
-    assert.deepEqual(state.setups.opencode.components, catalog.map((entry) => entry.id).sort());
+    assert.deepEqual(state.setups.opencode.components, skills.map((entry) => entry.id).sort(), 'state records only what was installed');
+    assert.equal(state.setups.opencode.components.length, 5);
+  });
+
+  test('a preset whose every component is undeliverable for the host is skipped, not refused', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'claude.json');
+    // Claude delivers neither skills nor instruction blocks, so --preset full
+    // has nothing to install: that is a reported no-op, never a refusal.
+    const res = runCli(['setup', 'claude', '--json', '--project', project, '--config', config, '--preset', 'full']);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    const catalog = loadComponentCatalog({
+      skillsRoot: join(root, 'skills'),
+      personasRoot: join(root, 'personas'),
+      rootDir: root,
+    });
+    assert.deepEqual(out.skippedComponents, catalog.map((entry) => entry.id).sort());
+    assert.equal(out.skillPaths, undefined, 'nothing was installed');
+    assert.deepEqual(
+      readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.components,
+      [],
+      'state records only what was installed',
+    );
   });
 
   test('--preset unions with --component and dedups: an id named by both installs once', () => {
@@ -1292,14 +1317,19 @@ describe('named presets in setup (feature 0082)', () => {
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
   });
 
-  test('setup claude --preset minimal is refused: a preset expands through the host selection rules', () => {
+  test('setup claude --preset minimal skips the undeliverable skill instead of refusing', () => {
     const { base, project } = sandbox();
     const config = join(base, 'claude.json');
-    const res = runCli(['setup', 'claude', '--project', project, '--config', config, '--preset', 'minimal']);
-    assert.equal(res.status, 1);
-    assert.match(res.stderr, /undeliverable_component/);
-    assert.equal(existsSync(config), false);
-    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false);
+    const res = runCli(['setup', 'claude', '--json', '--project', project, '--config', config, '--preset', 'minimal']);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.skippedComponents, ['skill/workflow']);
+    assert.equal(out.skillPaths, undefined, 'nothing was installed');
+    assert.deepEqual(
+      readJson(join(project, '.gentle-mcp', 'state.json')).setups.claude.components,
+      [],
+      'state records only what was installed',
+    );
   });
 
   test('--preset is setup-only: uninstall refuses it naming the setup usage', () => {
@@ -1361,6 +1391,21 @@ describe('component selection in setup (feature 0078)', () => {
     assert.match(res.stderr, /undeliverable_component/);
     assert.equal(existsSync(config), false, 'a refused selection must not write the config');
     assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a refused selection must not record state');
+  });
+
+  test('setup opencode --component persona/neutral is refused as undeliverable, not unknown, and writes nothing', () => {
+    const { base, project } = sandbox();
+    const config = join(base, 'opencode.json');
+    const res = runCli([
+      'setup', 'opencode', '--project', project, '--config', config, '--plugins-dir', join(base, 'plugins'),
+      '--component', 'persona/neutral',
+    ]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /undeliverable_component/, 'the persona is catalogued, so the refusal is about delivery');
+    assert.doesNotMatch(res.stderr, /unknown_component/, 'a persona in the catalog is never refused as unknown');
+    assert.equal(existsSync(config), false, 'a refused selection must not write the config');
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a refused selection must not record state');
+    assert.equal(existsSync(join(base, '.gentle-mcp-backups')), false, 'a refused selection must not take a backup');
   });
 
   test('an unknown component id is refused before any write', () => {
@@ -1835,6 +1880,19 @@ describe('sync verb (feature 0080)', () => {
     const res = runCli(['sync', '--project', project]);
     assert.equal(res.status, 1);
     assert.match(res.stderr, /gentle-mcp setup/);
+  });
+
+  test('a no-op sync with the persona catalogued but unselected retires nothing', () => {
+    const { base, project } = sandbox();
+    const { hostArgs } = setupOpencodeComponent(project, base);
+    const componentsBefore = readJson(statePath(project)).setups.opencode.components;
+    const res = runCli(['sync', 'opencode', '--json', ...hostArgs]);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.changed, false, 'an unselected persona changes nothing');
+    assert.deepEqual(out.retired, [], 'the catalogued persona is not an orphan to retire');
+    assert.deepEqual(readJson(statePath(project)).setups.opencode.components, componentsBefore);
+    assert.ok(existsSync(join(base, 'skills', 'workflow', 'SKILL.md')), 'no installed skill is removed');
   });
 
   test('the default output prints one summary line per host', () => {

@@ -164,7 +164,11 @@ export async function runTui({
   // root two levels up from this built file, with skills/ under it.
   runComponents = () => {
     const repoRoot = repoRootDir();
-    return loadComponentCatalog({ skillsRoot: join(repoRoot, 'skills'), rootDir: repoRoot });
+    return loadComponentCatalog({
+      skillsRoot: join(repoRoot, 'skills'),
+      personasRoot: join(repoRoot, 'personas'),
+      rootDir: repoRoot,
+    });
   },
   // Uninstall takes the same options the CLI builds for its branch: the
   // project and entrypoint, with config and plugins dir left to their defaults.
