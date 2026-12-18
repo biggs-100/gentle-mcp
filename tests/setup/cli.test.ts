@@ -5464,8 +5464,70 @@ describe('CLI doctor command', () => {
       'doctor never repairs or deletes a corrupted object',
     );
   });
-});
+  test('doctor reports broken evidence and --repair keeps that review instead of dropping it', () => {
+    const { project } = sandbox();
+    const review = validReview('r-evidence');
+    // Schema-valid but evidence-broken: the started event's timestamp no longer
+    // matches its stored hash (nor the review's createdAt), while every field
+    // parseReviewEntry checks stays well-formed.
+    const tampered = {
+      ...review,
+      evidence: review.evidence.map((event) => ({ ...event, at: '2026-01-02T00:00:00.000Z' })),
+    };
+    writeState(project, [tampered, { id: 'r-broken' }]);
 
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 1, 'broken evidence is a problem the exit code must report');
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.jsonValid, true);
+    assert.equal(parsed.reviews[0].valid, true, 'the entry is schema-valid');
+    assert.equal(parsed.reviews[0].evidenceValid, false, 'but its evidence chain is broken');
+    assert.equal(parsed.reviews[1].valid, false);
+
+    const human = runCli(['doctor', '--project', project]);
+    assert.equal(human.status, 1);
+    assert.match(human.stdout, /evidence chain is broken/);
+
+    const repaired = runCli(['doctor', '--repair', '--project', project, '--json']);
+    assert.equal(repaired.status, 0, repaired.stderr);
+    const report = JSON.parse(repaired.stdout);
+    assert.deepEqual(report.repaired.dropped.map((r: any) => r.id), ['r-broken'], 'only the schema-invalid sibling is quarantined');
+
+    const reloaded = new JsonStateStore().load(project);
+    assert.ok(reloaded);
+    assert.deepEqual(reloaded.reviews.map((r) => r.id), ['r-evidence'], 'the evidence-broken review survives the repair');
+  });
+
+  test('--repair on a verb other than doctor exits 1 and names the doctor command', () => {
+    const { project } = sandbox();
+    const res = runCli(['status', '--repair', '--project', project]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /gentle-mcp doctor --repair/);
+  });
+
+  test('doctor --repair with no state file exits 0 and writes nothing', () => {
+    const { project } = sandbox();
+    const res = runCli(['doctor', '--repair', '--project', project, '--json']);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).exists, false);
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'state.json')), false, 'a repair must not create state');
+    assert.deepEqual(backupFiles(project), []);
+  });
+
+  test('doctor reports a missing state file and invalid JSON in the human report', () => {
+    const { project } = sandbox();
+    const missing = runCli(['doctor', '--project', project]);
+    assert.equal(missing.status, 0);
+    assert.match(missing.stdout, /\(missing\)/);
+
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'state.json'), '{broken json');
+    const invalid = runCli(['doctor', '--project', project]);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stdout, /json: invalid:/);
+  });
+});
 describe('review object store', () => {
   test('stores bytes under their own sha256 and dedupes by digest', () => {
     const { project } = sandbox();
