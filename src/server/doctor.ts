@@ -32,7 +32,7 @@ export interface DoctorReport {
   reviews: ReviewEntryDiagnosis[];
   invalidReviews: number;
   repairable: boolean;
-  /** Health of the content-addressed patch store under `.gentle-mcp/objects`. */
+  /** Health of the content-addressed patch store (under the git common dir in a checkout, else `.gentle-mcp/objects`). */
   objects: ObjectStoreHealth;
   /** Per valid review, the pointer/object state of its stored patch. */
   patches: ReviewPatchDiagnosis[];

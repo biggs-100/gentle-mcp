@@ -333,7 +333,8 @@ const reviewSummarySchema = z.object({
   invalidatedBy: z.string().optional(),
   invalidateReason: z.string().optional(),
   // review_start only: the content-addressed digest of the captured patch
-  // stored under `.gentle-mcp/objects`, or why it was not stored (over cap).
+  // stored under `.gentle-mcp/objects` (shared through the git common dir in
+  // a checkout), or why it was not stored (over cap).
   patchObject: z.string().optional(),
   patchSkipped: z.string().optional(),
 });

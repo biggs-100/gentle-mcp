@@ -5726,6 +5726,24 @@ describe('CLI export / import review bundle', () => {
 });
 
 describe('review object store', () => {
+  // The real git binary, like the CLI gate suite: sharing one common dir
+  // across worktrees is only provable against real git.
+  const git = (cwd: string, ...args: string[]) => {
+    const res = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return String(res.stdout ?? '').trim();
+  };
+  // A sandbox that is a real repository with one commit (a worktree needs HEAD).
+  function gitSandbox() {
+    const { base, project } = sandbox();
+    git(project, 'init', '-q');
+    git(project, 'config', 'user.email', 'test@gentle-mcp.local');
+    git(project, 'config', 'user.name', 'gentle-mcp test');
+    git(project, 'config', 'commit.gpgsign', 'false');
+    git(project, 'commit', '--allow-empty', '-q', '-m', 'initial');
+    return { base, project };
+  }
+
   test('stores bytes under their own sha256 and dedupes by digest', () => {
     const { project } = sandbox();
     const store = new FileReviewObjectStore();
@@ -5818,5 +5836,73 @@ describe('review object store', () => {
     });
     assert.throws(() => store.get(project, '..\\..\\escape'), /gentle-mcp doctor/);
     assert.throws(() => store.patchObject(project, '../escape'), /gentle-mcp doctor/);
+  });
+
+  test('in a git repository objects live under the git common dir, shared by every worktree', () => {
+    const { base, project } = gitSandbox();
+    const store = new FileReviewObjectStore();
+    const bytes = Buffer.from('shared review evidence\n', 'utf8');
+    const digest = store.put(project, bytes);
+    assert.equal(
+      existsSync(join(project, '.git', 'gentle-mcp', 'objects', 'sha256', digest)),
+      true,
+      'objects live under <git-common-dir>/gentle-mcp/objects',
+    );
+    assert.equal(existsSync(join(project, '.gentle-mcp')), false, 'nothing is written to the legacy per-project folder');
+
+    const worktree = join(base, 'linked-worktree');
+    git(project, 'worktree', 'add', '--detach', '-q', worktree);
+    const inWorktree = new FileReviewObjectStore();
+    assert.deepEqual(inWorktree.get(worktree, digest), bytes, 'a linked worktree reads the main checkout object');
+    const fromWorktree = inWorktree.put(worktree, Buffer.from('written in a worktree'));
+    assert.deepEqual(store.get(project, fromWorktree), Buffer.from('written in a worktree'), 'the main checkout reads a worktree object');
+    assert.equal(
+      existsSync(join(project, '.git', 'gentle-mcp', 'objects', 'sha256', fromWorktree)),
+      true,
+      'a worktree writes to the shared common dir, not its own folder',
+    );
+  });
+
+  test('a legacy per-project store is still read, and new writes never go there', () => {
+    const { project } = gitSandbox();
+    const store = new FileReviewObjectStore();
+    const legacyBytes = Buffer.from('legacy evidence');
+    const legacyDigest = createHash('sha256').update(legacyBytes).digest('hex');
+    const legacySha = join(project, '.gentle-mcp', 'objects', 'sha256');
+    mkdirSync(legacySha, { recursive: true });
+    writeFileSync(join(legacySha, legacyDigest), legacyBytes);
+    const diffSha256 = 'a'.repeat(64);
+    const legacyPatches = join(project, '.gentle-mcp', 'objects', 'patches');
+    mkdirSync(legacyPatches, { recursive: true });
+    writeFileSync(join(legacyPatches, diffSha256), `${legacyDigest}\n`);
+
+    assert.deepEqual(store.get(project, legacyDigest), legacyBytes);
+    assert.equal(store.has(project, legacyDigest), true);
+    assert.deepEqual(store.list(project), [legacyDigest]);
+    assert.equal(store.patchObject(project, diffSha256), legacyDigest);
+    assert.deepEqual(store.patchLink(project, diffSha256), { diffSha256, object: legacyDigest, present: true, verified: true });
+
+    const fresh = store.put(project, Buffer.from('fresh evidence'));
+    assert.equal(
+      existsSync(join(project, '.git', 'gentle-mcp', 'objects', 'sha256', fresh)),
+      true,
+      'a new object goes to the shared root',
+    );
+    store.putPatch(project, 'b'.repeat(64), fresh);
+    assert.equal(existsSync(join(legacyPatches, 'b'.repeat(64))), false, 'a new pointer goes to the shared root');
+    assert.deepEqual(readdirSync(legacySha), [legacyDigest], 'the legacy root gains nothing');
+    assert.deepEqual(readdirSync(legacyPatches), [diffSha256]);
+
+    const health = store.health(project);
+    assert.equal(health.total, 2, 'health sees both roots');
+    assert.equal(health.verified, 2);
+    assert.deepEqual(health.corrupted, []);
+  });
+
+  test('outside a git repository the store keeps the per-project root', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore();
+    const digest = store.put(project, Buffer.from('outside git'));
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'objects', 'sha256', digest)), true);
   });
 });

@@ -121,7 +121,8 @@ export interface ReviewServiceDeps {
   globalModeStore?: ReviewModeStore;
   /**
    * Content-addressed store for captured patches; defaults to the filesystem
-   * store under `<project>/.gentle-mcp/objects`. Review start persists the
+   * store under `<project>/.gentle-mcp/objects` (or the repository's git
+   * common dir when the project is a checkout). Review start persists the
    * patch there so it survives the worktree, and doctor verifies it.
    */
   objectStore?: ReviewObjectStore;
@@ -175,7 +176,7 @@ export interface ReviewSummary {
   invalidateReason?: string;
   /**
    * review_start only: the CAS digest of the captured patch, stored under
-   * `.gentle-mcp/objects`. A response field, never persisted state.
+   * `.gentle-mcp/objects` (shared through the git common dir in a checkout). A response field, never persisted state.
    */
   patchObject?: string;
   /** review_start only: why the patch was not stored (over the object cap). */
