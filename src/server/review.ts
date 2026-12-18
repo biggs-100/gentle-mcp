@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import {
   captureDiff as captureDiffAdapter,
   changedLinesSinceSnapshot,
+  MAX_DIFF_BYTES,
   snapshotBlobs,
   type CaptureDiff,
   type DiffCapture,
 } from '../adapters/git-diff.js';
 import { JsonReviewModeStore } from '../adapters/json-review-mode-store.js';
+import { FileReviewObjectStore } from '../adapters/review-object-store.js';
 import { createProbeMaterializer } from '../adapters/probe-tree.js';
 import { createProbeCommandRunner } from '../adapters/probe-runner.js';
 import {
@@ -86,6 +88,7 @@ import {
 import type { MaterializeProbe, ProbeCommandResult, RunProbeCommand } from '../ports/probe-tree.js';
 import type { ReviewModeStore } from '../ports/review-mode-store.js';
 import type { ExecuteLens } from '../ports/review-executor.js';
+import type { ReviewObjectStore } from '../ports/review-object-store.js';
 import type { StateStore } from '../ports/state-store.js';
 
 export type { ReviewCoverage, ReviewModePreference, ReviewModeScope, ReviewModeStatus };
@@ -116,6 +119,12 @@ export interface ReviewServiceDeps {
   runProbeCommand?: RunProbeCommand;
   /** Global review-mode store; defaults to the JSON store under the user's home. */
   globalModeStore?: ReviewModeStore;
+  /**
+   * Content-addressed store for captured patches; defaults to the filesystem
+   * store under `<project>/.gentle-mcp/objects`. Review start persists the
+   * patch there so it survives the worktree, and doctor verifies it.
+   */
+  objectStore?: ReviewObjectStore;
 }
 
 export interface ReviewSummary {
@@ -164,6 +173,13 @@ export interface ReviewSummary {
   invalidatedAt?: string;
   invalidatedBy?: string;
   invalidateReason?: string;
+  /**
+   * review_start only: the CAS digest of the captured patch, stored under
+   * `.gentle-mcp/objects`. A response field, never persisted state.
+   */
+  patchObject?: string;
+  /** review_start only: why the patch was not stored (over the object cap). */
+  patchSkipped?: string;
 }
 
 export function summarizeReview(review: Review): ReviewSummary {
@@ -406,6 +422,7 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
   const materializeProbe = deps.materializeProbe ?? createProbeMaterializer();
   const runProbeCommand = deps.runProbeCommand ?? createProbeCommandRunner();
   const globalModeStore = deps.globalModeStore ?? new JsonReviewModeStore();
+  const objectStore = deps.objectStore ?? new FileReviewObjectStore();
 
   function findReview(state: ProjectState, reviewId: string): Review {
     const review = state.reviews.find((candidate) => candidate.id === reviewId);
@@ -754,8 +771,27 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
           ...(generation !== undefined ? { generation } : {}),
           now: now(),
         });
+        // Persist the captured patch content-addressed, inside the same lock as
+        // the state write: the transient capture is otherwise lost when the
+        // worktree moves. The pointer is keyed by the review identity
+        // (diffSha256), never used as an object key, since it also fingerprints
+        // untracked files. An over-cap patch is skipped, not truncated.
+        const patchBytes = Buffer.from(captured.patch, 'utf8');
+        let patchObject: string | undefined;
+        let patchSkipped: string | undefined;
+        if (patchBytes.length > MAX_DIFF_BYTES) {
+          patchSkipped = `patch is ${patchBytes.length} bytes, over the ${MAX_DIFF_BYTES}-byte object cap; not stored`;
+        } else {
+          patchObject = objectStore.put(projectRoot, patchBytes);
+          objectStore.putPatch(projectRoot, captured.diffSha256, patchObject);
+        }
         store.save(projectRoot, withReviews(state, [...state.reviews, review]));
-        return summarizeReview(review);
+        const summary = summarizeReview(review);
+        return {
+          ...summary,
+          ...(patchObject !== undefined ? { patchObject } : {}),
+          ...(patchSkipped !== undefined ? { patchSkipped } : {}),
+        };
       });
     },
 

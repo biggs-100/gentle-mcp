@@ -3,10 +3,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { JsonStateStore } from './adapters/json-state-store.js';
+import { FileReviewObjectStore } from './adapters/review-object-store.js';
 import { parseComponentId, parsePresetId } from './domain/component-catalog.js';
 import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
-import { diagnoseState, formatDoctorReport, repairState } from './server/doctor.js';
+import { diagnoseState, formatDoctorReport, readStoredPatch, repairState } from './server/doctor.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
   HOST_ADAPTERS,
@@ -66,6 +67,8 @@ interface Flags {
   dryRun: boolean;
   /** `doctor --repair`: back up the state file and quarantine invalid reviews. */
   repair: boolean;
+  /** `doctor --patch <review-id-or-diffSha256>`: print the stored patch bytes. */
+  patch?: string;
 }
 
 /**
@@ -232,6 +235,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
       case '--repair':
         flags.repair = true;
         break;
+      case '--patch':
+        flags.patch = value();
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
@@ -265,6 +271,11 @@ async function main(): Promise<void> {
   // silently doing nothing on another command.
   if (flags.repair && command !== 'doctor') {
     throw new Error('--repair applies to the doctor verb: run gentle-mcp doctor --repair');
+  }
+  // --patch is doctor-only too: it prints the stored patch bytes for one
+  // review id or diff digest, so a stray flag elsewhere must not be ignored.
+  if (flags.patch !== undefined && command !== 'doctor') {
+    throw new Error('--patch applies to the doctor verb: run gentle-mcp doctor --patch <review-id-or-diffSha256>');
   }
   const projectPath = resolve(flags.project ?? process.cwd());
   const entrypoint = resolve(flags.entrypoint ?? join(dirname(fileURLToPath(import.meta.url)), 'index.js'));
@@ -463,6 +474,13 @@ async function main(): Promise<void> {
     // --dry-run is honored on that one writing path, as on every other verb
     // that mutates: it diagnoses and reports, and writes nothing.
     const store = new JsonStateStore();
+    // --patch is a plain byte output (never JSON): resolve the id or digest to
+    // the stored patch and print it verbatim; refusals go to stderr.
+    if (flags.patch !== undefined) {
+      const bytes = readStoredPatch(projectPath, store, new FileReviewObjectStore(), flags.patch);
+      process.stdout.write(bytes);
+      return;
+    }
     const dryRun = flags.repair && flags.dryRun;
     const report = flags.repair && !dryRun ? repairState(projectPath, store, new Date()) : diagnoseState(projectPath, store);
     if (flags.json) {
@@ -474,6 +492,9 @@ async function main(): Promise<void> {
       !report.jsonValid ||
       !report.stateValid ||
       report.invalidReviews > 0 ||
+      report.objects.corrupted.length > 0 ||
+      report.objects.unreadable.length > 0 ||
+      report.objects.error !== undefined ||
       report.reviews.some((review) => review.evidenceValid === false);
     process.exitCode = report.repaired !== undefined || !hasProblems ? 0 : 1;
     return;
