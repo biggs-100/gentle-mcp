@@ -9,7 +9,7 @@ R1 · "Store the captured review patch in a content-addressed store so it surviv
 ## Done when
 
 ## Steps
-- [ ] T1 · Store the captured review patch in a content-addressed store so it survives the worktree   R1 · S1
+- [x] T1 · Store the captured review patch in a content-addressed store so it survives the worktree   R1 · S1 · tree:5694271d320b5ef8ce452b550da27091fda675e5
 
 ## History
 L1 · "Store the captured review patch in a content-addressed store so it survives the worktree"
