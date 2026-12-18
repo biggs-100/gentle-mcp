@@ -9,7 +9,7 @@ R1 · "Test the evidence-broken path and the untested doctor branches"
 ## Done when
 
 ## Steps
-- [ ] T1 · Test the evidence-broken path and the untested doctor branches   R1 · S1
+- [x] T1 · Test the evidence-broken path and the untested doctor branches   R1 · S1 · tree:d9a2ae7c726058a2765dd964fa7a5c1ab8d2c273
 
 ## History
 L1 · "Test the evidence-broken path and the untested doctor branches"
