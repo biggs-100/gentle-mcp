@@ -5558,6 +5558,140 @@ describe('CLI doctor command', () => {
     assert.match(invalid.stdout, /json: invalid:/);
   });
 });
+
+describe('CLI export / import review bundle', () => {
+  const NOW = '2026-01-01T00:00:00.000Z';
+
+  /** A project holding one verified review whose patch is stored content-addressed. */
+  function seedSource() {
+    const { base, project } = sandbox();
+    const patch = 'diff --git a/app.txt b/app.txt\n-old line\n+new line\n';
+    const diffSha256 = createHash('sha256').update('review identity').digest('hex');
+    const review = createReview({ id: 'r-export', baseRef: 'HEAD', diffSha256, filesChanged: ['app.txt'], now: NOW });
+    new JsonStateStore().save(project, { ...initialState(project, NOW), reviews: [review] });
+    const objectStore = new FileReviewObjectStore();
+    const digest = objectStore.put(project, Buffer.from(patch, 'utf8'));
+    objectStore.putPatch(project, diffSha256, digest);
+    return { base, project, review, patch, diffSha256, digest };
+  }
+
+  function exportToFile(project: string, out: string): void {
+    const res = runCli(['export', 'r-export', '--project', project, '--out', out]);
+    assert.equal(res.status, 0, res.stderr);
+  }
+
+  test('exports a verified bundle and imports it into another project', () => {
+    const { base, project, patch, diffSha256, digest } = seedSource();
+    const out = join(base, 'review.bundle.json');
+    exportToFile(project, out);
+
+    const bundle = readJson(out);
+    assert.equal(bundle.format, 'gentle-mcp.review-bundle');
+    assert.equal(bundle.version, 1);
+    assert.equal(typeof bundle.exportedAt, 'string');
+    assert.equal(bundle.review.id, 'r-export');
+    assert.equal(bundle.patch.digest, digest);
+    assert.equal(Buffer.from(bundle.patch.base64, 'base64').toString('utf8'), patch);
+
+    // --json prints a small summary instead of the bundle.
+    const summary = runCli(['export', 'r-export', '--project', project, '--json']);
+    assert.equal(summary.status, 0, summary.stderr);
+    assert.equal(JSON.parse(summary.stdout).digest, digest);
+
+    const target = sandbox().project;
+    const task = createTask({ id: 't-keep', title: 'keep me', now: NOW });
+    new JsonStateStore().save(target, { ...initialState(target, NOW), tasks: [task] });
+
+    const imported = runCli(['import', out, '--project', target]);
+    assert.equal(imported.status, 0, imported.stderr);
+    assert.match(imported.stdout, /r-export/);
+    assert.match(imported.stdout, new RegExp(digest));
+
+    const state = new JsonStateStore().load(target);
+    assert.deepEqual(state?.reviews.map((review) => review.id), ['r-export']);
+    assert.deepEqual(state?.tasks.map((entry) => entry.id), ['t-keep'], 'existing tasks are untouched');
+    const objectStore = new FileReviewObjectStore();
+    assert.equal(objectStore.patchObject(target, diffSha256), digest, 'the pointer links the review identity to the object');
+    assert.equal(objectStore.get(target, digest)?.toString('utf8'), patch);
+  });
+
+  test('refuses a tampered bundle and leaves the target untouched', () => {
+    const { base, project } = seedSource();
+    const out = join(base, 'review.bundle.json');
+    exportToFile(project, out);
+    const bundle = readJson(out);
+    const bytes = Buffer.from(bundle.patch.base64, 'base64');
+    bytes[0] ^= 0xff;
+    bundle.patch.base64 = bytes.toString('base64');
+    writeFileSync(out, JSON.stringify(bundle));
+
+    const target = sandbox().project;
+    const res = runCli(['import', out, '--project', target]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /digest/);
+    assert.equal(new JsonStateStore().load(target), null, 'a refused import writes no state');
+    assert.equal(existsSync(join(target, '.gentle-mcp', 'objects')), false, 'a refused import writes no object');
+  });
+
+  test('refuses a broken evidence chain on import and on export', () => {
+    const { base, project } = seedSource();
+    const out = join(base, 'review.bundle.json');
+    exportToFile(project, out);
+    const bundle = readJson(out);
+    bundle.review.evidence[0].at = '2026-01-02T00:00:00.000Z';
+    writeFileSync(out, JSON.stringify(bundle));
+
+    const target = sandbox().project;
+    const imported = runCli(['import', out, '--project', target]);
+    assert.equal(imported.status, 1);
+    assert.match(imported.stderr, /evidence/);
+    assert.equal(new JsonStateStore().load(target), null);
+
+    // The same defect in the source state: export never carries broken evidence.
+    const broken = seedSource();
+    const tampered = {
+      ...broken.review,
+      evidence: broken.review.evidence.map((event) => ({ ...event, at: '2026-01-02T00:00:00.000Z' })),
+    };
+    new JsonStateStore().save(broken.project, { ...initialState(broken.project, NOW), reviews: [tampered] });
+    const exported = runCli(['export', 'r-export', '--project', broken.project]);
+    assert.equal(exported.status, 1);
+    assert.match(exported.stderr, /evidence/);
+  });
+
+  test('refuses a duplicate review id in the target', () => {
+    const { base, project } = seedSource();
+    const out = join(base, 'review.bundle.json');
+    exportToFile(project, out);
+    const target = sandbox().project;
+    assert.equal(runCli(['import', out, '--project', target]).status, 0);
+    const before = readFileSync(join(target, '.gentle-mcp', 'state.json'), 'utf8');
+
+    const again = runCli(['import', out, '--project', target]);
+    assert.equal(again.status, 1);
+    assert.match(again.stderr, /already exists/);
+    assert.equal(readFileSync(join(target, '.gentle-mcp', 'state.json'), 'utf8'), before, 'a duplicate import changes nothing');
+  });
+
+  test('refuses a malformed bundle (wrong format or version)', () => {
+    const { base } = sandbox();
+    const target = sandbox().project;
+    const out = join(base, 'bad.bundle.json');
+
+    writeFileSync(out, JSON.stringify({ format: 'not-a-bundle', version: 1 }));
+    const wrongFormat = runCli(['import', out, '--project', target]);
+    assert.equal(wrongFormat.status, 1);
+    assert.match(wrongFormat.stderr, /review bundle/);
+
+    writeFileSync(out, JSON.stringify({ format: 'gentle-mcp.review-bundle', version: 2 }));
+    const wrongVersion = runCli(['import', out, '--project', target]);
+    assert.equal(wrongVersion.status, 1);
+    assert.match(wrongVersion.stderr, /version/);
+
+    assert.equal(new JsonStateStore().load(target), null, 'no malformed bundle writes state');
+  });
+});
+
 describe('review object store', () => {
   test('stores bytes under their own sha256 and dedupes by digest', () => {
     const { project } = sandbox();

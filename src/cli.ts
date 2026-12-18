@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,6 +9,7 @@ import { parseComponentId, parsePresetId } from './domain/component-catalog.js';
 import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
 import { diagnoseState, formatDoctorReport, readStoredPatch, repairState } from './server/doctor.js';
+import { exportReviewBundle, importReviewBundle } from './server/review-bundle.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
   HOST_ADAPTERS,
@@ -69,6 +71,8 @@ interface Flags {
   repair: boolean;
   /** `doctor --patch <review-id-or-diffSha256>`: print the stored patch bytes. */
   patch?: string;
+  /** `export --out FILE`: write the bundle to this user-named path. */
+  out?: string;
 }
 
 /**
@@ -237,6 +241,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
         break;
       case '--patch':
         flags.patch = value();
+        break;
+      case '--out':
+        flags.out = value();
         break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
@@ -497,6 +504,56 @@ async function main(): Promise<void> {
       report.objects.error !== undefined ||
       report.reviews.some((review) => review.evidenceValid === false);
     process.exitCode = report.repaired !== undefined || !hasProblems ? 0 : 1;
+    return;
+  }
+  if (command === 'export') {
+    // `export <review-id> [--project DIR] [--out FILE] [--json]`: one review's
+    // verified evidence as one portable bundle. The review id is the second
+    // positional, like the host slot of every other verb.
+    if (host === undefined) {
+      throw new Error('usage: gentle-mcp export <review-id> [--project DIR] [--out FILE] [--json]');
+    }
+    const { bundle, json } = exportReviewBundle(projectPath, host, new Date());
+    if (flags.out !== undefined) {
+      // The human named this path explicitly, so it is theirs, not
+      // project-derived: no confinement applies beyond their own choice.
+      const outPath = resolve(flags.out);
+      writeFileSync(outPath, json);
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify({ reviewId: bundle.review.id, digest: bundle.patch.digest, out: outPath }, null, 2)}\n`);
+      } else {
+        process.stdout.write(`exported review ${bundle.review.id} to ${outPath}\n`);
+      }
+      return;
+    }
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify({ reviewId: bundle.review.id, digest: bundle.patch.digest }, null, 2)}\n`);
+    } else {
+      process.stdout.write(json);
+    }
+    return;
+  }
+  if (command === 'import') {
+    // `import <file> [--project DIR] [--json]`: the file is verified whole
+    // before the target project is touched at all.
+    if (host === undefined) {
+      throw new Error('usage: gentle-mcp import <file> [--project DIR] [--json]');
+    }
+    const file = resolve(host);
+    let json: string;
+    try {
+      json = readFileSync(file, 'utf8');
+    } catch (error) {
+      throw new Error(
+        `cannot read bundle ${file}: ${error instanceof Error ? error.message : String(error)}; run gentle-mcp export <review-id> in the source project`,
+      );
+    }
+    const result = importReviewBundle(projectPath, json);
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`imported review ${result.reviewId} (patch ${result.digest})\n`);
+    }
     return;
   }
   if (command === 'gate') {
