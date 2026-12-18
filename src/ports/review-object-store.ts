@@ -2,6 +2,11 @@
  * Content-addressed store for the bytes a review captures (the patch), so the
  * evidence outlives the transient capture and the worktree that produced it.
  *
+ * Inside a git repository the store lives under the git common dir, so every
+ * worktree of one repository shares the evidence; outside git it stays in the
+ * project's own `.gentle-mcp` folder. A legacy per-project store is still read,
+ * but new writes never go there.
+ *
  * A stored object's key IS the sha256 of its bytes: bytes are never stored
  * under a key that is not their hash. A review's `diffSha256` is a review
  * identity (the patch plus untracked files), so it is never an object key: it
