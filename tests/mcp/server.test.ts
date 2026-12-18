@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import * as z from 'zod/v4';
 
 import { TOOL_CONTRACT_SCHEMAS } from '../../dist/server/create-server.js';
+import { FileReviewObjectStore } from '../../dist/adapters/review-object-store.js';
 import { HOST_ADAPTERS } from '../../dist/server/setup.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -1340,6 +1341,35 @@ describe('review tools over stdio', () => {
       assert.equal(byTask.parsed.reviews[0].evidenceTipHash, acked.parsed.review.evidence[6].hash);
       const otherTask = await call('review_list', { projectPath: project, taskId: 'no-such-task' });
       assert.deepEqual(otherTask.parsed.reviews, []);
+    });
+  });
+
+  test('review_start stores the captured patch content-addressed, so it survives the worktree being cleaned', async () => {
+    const project = await tempGitProject();
+    await withReviewSession(async (call) => {
+      writeFileSync(join(project, 'app.txt'), 'v2 changed\n');
+      const assessed = await call('review_assess', { projectPath: project });
+      const started = await call('review_start', {
+        projectPath: project,
+        consent: { diffSha256: assessed.parsed.assessment.diffSha256 },
+      });
+      assert.equal(started.parsed?.ok, true, JSON.stringify(started.result));
+      const object = started.parsed.review.patchObject as string;
+      assert.match(object, /^[0-9a-f]{64}$/, 'the start result names the stored object digest');
+      const diffSha256 = started.parsed.review.diffSha256 as string;
+
+      const store = new FileReviewObjectStore();
+      assert.equal(store.patchObject(project, diffSha256), object, 'the pointer is keyed by the review identity');
+      assert.equal(store.patchLink(project, diffSha256).verified, true);
+
+      // Clean the worktree: the candidate is gone, the stored patch is not.
+      await git(project, 'checkout', '--', '.');
+      assert.equal(readFileSync(join(project, 'app.txt'), 'utf8').replace(/\r\n/g, '\n'), 'v1\n');
+      const stored = store.get(project, object);
+      assert.ok(stored, 'the patch object must still be there after the worktree moved');
+      assert.equal(createHash('sha256').update(stored).digest('hex'), object);
+      assert.match(stored.toString('utf8'), /-v1/);
+      assert.match(stored.toString('utf8'), /\+v2 changed/);
     });
   });
 

@@ -332,6 +332,10 @@ const reviewSummarySchema = z.object({
   invalidatedAt: z.string().optional(),
   invalidatedBy: z.string().optional(),
   invalidateReason: z.string().optional(),
+  // review_start only: the content-addressed digest of the captured patch
+  // stored under `.gentle-mcp/objects`, or why it was not stored (over cap).
+  patchObject: z.string().optional(),
+  patchSkipped: z.string().optional(),
 });
 const reviewOutputSchema = z.union([z.object({ ok: z.literal(true), review: reviewSchema }), toolErrorSchema]);
 const reviewRelayRequestOutputSchema = z.union([

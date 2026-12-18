@@ -9,6 +9,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
+import { FileReviewObjectStore } from '../../dist/adapters/review-object-store.js';
 import { loadComponentCatalog } from '../../dist/adapters/component-catalog.js';
 import { HOST_ADAPTERS, defaultPluginsDir, deleteBackup, detectInstalledHosts, getHostAdapter, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
 import { syncHost } from '../../dist/server/sync.js';
@@ -5288,8 +5289,8 @@ describe('skills registry generation and host residuals', () => {
 describe('CLI doctor command', () => {
   const NOW = '2026-01-01T00:00:00.000Z';
 
-  function validReview(id: string) {
-    return createReview({ id, baseRef: 'HEAD', diffSha256: 'a'.repeat(64), filesChanged: ['app.txt'], now: NOW });
+  function validReview(id: string, diffSha256 = 'a'.repeat(64)) {
+    return createReview({ id, baseRef: 'HEAD', diffSha256, filesChanged: ['app.txt'], now: NOW });
   }
 
   /** Write a state file by hand: store.save would refuse exactly the corruption we need. */
@@ -5398,5 +5399,165 @@ describe('CLI doctor command', () => {
 
     assert.equal(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8'), before, 'state is untouched');
     assert.deepEqual(backupFiles(project), [], 'no backup is taken on a dry run');
+  });
+
+  test('doctor reports the stored patch pointer and object health, and --patch resolves by review id and digest', () => {
+    const { project } = sandbox();
+    const patch = 'diff --git a/app.txt b/app.txt\n-old line\n+new line\n';
+    const diffSha256 = 'b'.repeat(64);
+    writeState(project, [validReview('r-stored', diffSha256)]);
+    const objectStore = new FileReviewObjectStore();
+    const object = objectStore.put(project, Buffer.from(patch, 'utf8'));
+    objectStore.putPatch(project, diffSha256, object);
+
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.deepEqual(parsed.objects, { total: 1, verified: 1, corrupted: [], unreadable: [] });
+    assert.deepEqual(parsed.patches, [
+      { reviewId: 'r-stored', diffSha256, object, present: true, verified: true },
+    ]);
+
+    const byId = runCli(['doctor', '--project', project, '--patch', 'r-stored']);
+    assert.equal(byId.status, 0, byId.stderr);
+    assert.equal(byId.stdout, patch);
+    const byDigest = runCli(['doctor', '--project', project, '--patch', diffSha256]);
+    assert.equal(byDigest.status, 0, byDigest.stderr);
+    assert.equal(byDigest.stdout, patch);
+  });
+
+  test('doctor --patch refuses a missing pointer or object, and a corrupted object is reported, never repaired', () => {
+    const { project } = sandbox();
+    const diffSha256 = 'c'.repeat(64);
+    writeState(project, [validReview('r-stored', diffSha256)]);
+
+    const noPointer = runCli(['doctor', '--project', project, '--patch', 'r-stored']);
+    assert.equal(noPointer.status, 1);
+    assert.match(noPointer.stderr, /no stored patch/);
+    assert.match(noPointer.stderr, /gentle-mcp doctor/, 'a refusal names its runnable continuation');
+
+    const objectStore = new FileReviewObjectStore();
+    const object = objectStore.put(project, Buffer.from('the original patch bytes', 'utf8'));
+    objectStore.putPatch(project, diffSha256, object);
+    unlinkSync(join(project, '.gentle-mcp', 'objects', 'sha256', object));
+
+    const noObject = runCli(['doctor', '--project', project, '--patch', diffSha256]);
+    assert.equal(noObject.status, 1);
+    assert.match(noObject.stderr, /missing/);
+    assert.match(noObject.stderr, /gentle-mcp doctor/);
+
+    const rewritten = objectStore.put(project, Buffer.from('the original patch bytes', 'utf8'));
+    assert.equal(rewritten, object, 'the same bytes dedupe to the same key');
+    writeFileSync(join(project, '.gentle-mcp', 'objects', 'sha256', object), 'tampered');
+
+    const corrupted = runCli(['doctor', '--project', project, '--patch', diffSha256]);
+    assert.equal(corrupted.status, 1);
+    assert.match(corrupted.stderr, /corrupted/);
+    assert.match(corrupted.stderr, /gentle-mcp doctor/);
+
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 1, 'a corrupted object is a doctor problem');
+    assert.deepEqual(JSON.parse(json.stdout).objects.corrupted, [object]);
+    assert.equal(
+      readFileSync(join(project, '.gentle-mcp', 'objects', 'sha256', object), 'utf8'),
+      'tampered',
+      'doctor never repairs or deletes a corrupted object',
+    );
+  });
+});
+
+describe('review object store', () => {
+  test('stores bytes under their own sha256 and dedupes by digest', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore();
+    const bytes = Buffer.from('diff --git a/app.txt b/app.txt\n+hello\n', 'utf8');
+    const digest = store.put(project, bytes);
+    assert.match(digest, /^[0-9a-f]{64}$/);
+    assert.equal(digest, createHash('sha256').update(bytes).digest('hex'), 'a CAS key IS the hash of the bytes');
+    assert.equal(store.has(project, digest), true);
+    assert.deepEqual(store.get(project, digest), bytes);
+    assert.equal(store.put(project, bytes), digest);
+    assert.deepEqual(store.list(project), [digest], 'storing the same bytes twice leaves one object');
+    store.put(project, Buffer.from('other bytes'));
+    assert.equal(store.list(project).length, 2);
+    assert.equal(store.get(project, 'd'.repeat(64)), null);
+  });
+
+  test('a corrupted object is reported by health but never deleted or repaired', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore();
+    const digest = store.put(project, Buffer.from('original'));
+    const path = join(project, '.gentle-mcp', 'objects', 'sha256', digest);
+    writeFileSync(path, 'tampered');
+    const health = store.health(project);
+    assert.equal(health.total, 1);
+    assert.equal(health.verified, 0);
+    assert.deepEqual(health.corrupted, [digest]);
+    assert.equal(readFileSync(path, 'utf8'), 'tampered', 'verify reports mismatches, it does not repair them');
+  });
+
+  test('an unreadable object is counted, not thrown, so the doctor report survives', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore();
+    const digest = store.put(project, Buffer.from('original'));
+    const path = join(project, '.gentle-mcp', 'objects', 'sha256', digest);
+    // A directory where the object should be: the digest-named entry exists
+    // but reading it fails, the realistic shape of a locked or damaged object.
+    unlinkSync(path);
+    mkdirSync(path);
+    const health = store.health(project);
+    assert.equal(health.total, 1, 'the damaged object is still counted');
+    assert.equal(health.verified, 0);
+    assert.deepEqual(health.corrupted, []);
+    assert.deepEqual(health.unreadable, [digest]);
+
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 1, 'an unreadable object is a doctor problem');
+    assert.deepEqual(JSON.parse(json.stdout).objects.unreadable, [digest]);
+    const human = runCli(['doctor', '--project', project]);
+    assert.equal(human.status, 1);
+    assert.match(human.stdout, /1 unreadable/);
+
+    // The same damage, now with a state file and a review pointing at it: the
+    // per-review link must be reported, never thrown, and --patch must refuse.
+    const diffSha256 = 'f'.repeat(64);
+    store.putPatch(project, diffSha256, digest);
+    const now = '2026-01-01T00:00:00.000Z';
+    new JsonStateStore().save(project, {
+      ...initialState(project, now),
+      reviews: [createReview({ id: 'r-object', baseRef: 'HEAD', diffSha256, filesChanged: ['app.txt'], now })],
+    });
+    const withState = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(withState.status, 1, 'the report survives an unreadable object');
+    const report = JSON.parse(withState.stdout);
+    assert.equal(report.stateValid, true, 'the state itself is fine');
+    assert.deepEqual(report.objects.unreadable, [digest]);
+    assert.deepEqual(
+      report.patches.map((patch: any) => ({ reviewId: patch.reviewId, unreadable: patch.unreadable })),
+      [{ reviewId: 'r-object', unreadable: true }],
+    );
+    const patch = runCli(['doctor', '--project', project, '--patch', 'r-object']);
+    assert.equal(patch.status, 1);
+    assert.match(patch.stderr, /cannot read/);
+    assert.match(patch.stderr, /gentle-mcp doctor/);
+  });
+
+  test('the patch pointer links a diff identity to its object, and a bad digest is refused', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore();
+    const diffSha256 = 'e'.repeat(64);
+    assert.equal(store.patchObject(project, diffSha256), null);
+    assert.deepEqual(store.patchLink(project, diffSha256), { diffSha256, present: false, verified: false });
+    const digest = store.put(project, Buffer.from('patch bytes'));
+    store.putPatch(project, diffSha256, digest);
+    assert.equal(store.patchObject(project, diffSha256), digest);
+    assert.deepEqual(store.patchLink(project, diffSha256), {
+      diffSha256,
+      object: digest,
+      present: true,
+      verified: true,
+    });
+    assert.throws(() => store.get(project, '..\\..\\escape'), /gentle-mcp doctor/);
+    assert.throws(() => store.patchObject(project, '../escape'), /gentle-mcp doctor/);
   });
 });

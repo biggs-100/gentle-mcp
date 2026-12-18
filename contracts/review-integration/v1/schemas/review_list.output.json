@@ -167,6 +167,12 @@
                 "minimum": -9007199254740991,
                 "type": "integer"
               },
+              "patchObject": {
+                "type": "string"
+              },
+              "patchSkipped": {
+                "type": "string"
+              },
               "policyHash": {
                 "type": "string"
               },
