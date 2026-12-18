@@ -5380,4 +5380,23 @@ describe('CLI doctor command', () => {
     assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), '{broken json');
     assert.deepEqual(backupFiles(project), []);
   });
+
+  test('doctor --repair --dry-run reports the damage and writes nothing', () => {
+    const { project } = sandbox();
+    writeState(project, [validReview('r-valid'), { id: 'r-broken' }]);
+    const before = readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8');
+
+    const json = runCli(['doctor', '--repair', '--dry-run', '--project', project, '--json']);
+    assert.equal(json.status, 1, 'the damage is still there, so the exit code says so');
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.repaired, undefined, 'a dry run reports no repair');
+    assert.equal(parsed.repairable, true);
+
+    const human = runCli(['doctor', '--repair', '--dry-run', '--project', project]);
+    assert.equal(human.status, 1);
+    assert.match(human.stdout, /dry-run: nothing written/);
+
+    assert.equal(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8'), before, 'state is untouched');
+    assert.deepEqual(backupFiles(project), [], 'no backup is taken on a dry run');
+  });
 });

@@ -143,7 +143,7 @@ export function repairState(projectPath: string, store: JsonStateStore, now: Dat
 }
 
 /** Short human report: the state path, its validity and every problem entry. */
-export function formatDoctorReport(report: DoctorReport): string {
+export function formatDoctorReport(report: DoctorReport, options: { dryRun?: boolean } = {}): string {
   const lines: string[] = [`state: ${report.statePath}${report.exists ? '' : ' (missing)'}`];
   if (!report.exists) return `${lines.join('\n')}\n`;
   if (!report.jsonValid) {
@@ -161,6 +161,8 @@ export function formatDoctorReport(report: DoctorReport): string {
   }
   if (report.repaired !== undefined) {
     lines.push(`  repaired: backup ${report.repaired.backupPath}, dropped ${report.repaired.dropped.length} review(s)`);
+  } else if (options.dryRun === true) {
+    lines.push('  dry-run: nothing written');
   } else if (report.repairable) {
     lines.push('  run: gentle-mcp doctor --repair');
   }
