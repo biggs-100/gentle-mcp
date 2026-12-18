@@ -9,7 +9,8 @@ R1 · "Diagnose and repair a corrupt review state (doctor + --repair)"
 ## Done when
 
 ## Steps
-- [ ] T1 · Diagnose and repair a corrupt review state (doctor + --repair)   R1 · S1
+- [x] T1 · Diagnose and repair a corrupt review state (doctor + --repair)   R1 · S1 · tree:867d05a58ea2d714b7908c0829a6ab3e2aef0049
 
 ## History
 L1 · "Diagnose and repair a corrupt review state (doctor + --repair)"
+L2 · OFICIO · "Repair backs up state.json first and quarantines only schema-invalid reviews" (porque evidence-chain damage is a judgment call, so doctor reports it but never drops it automatically; structural damage outside reviews refuses repair instead of salvaging silently)
