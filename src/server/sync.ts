@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { loadComponentCatalog } from '../adapters/component-catalog.js';
 import { JsonStateStore } from '../adapters/json-state-store.js';
 import { BACKUP_RETENTION_DEFAULT } from '../domain/backup-policy.js';
-import { parseComponentId, type ComponentEntry, type ComponentId } from '../domain/component-catalog.js';
+import { deliverableKinds, parseComponentId, type ComponentEntry, type ComponentId, type ComponentKind } from '../domain/component-catalog.js';
 import { isManagedBlockRecord, type InstalledFileRecord, type KeptModifiedFile } from '../domain/install-ledger.js';
 import { removeManagedBlock, spliceManagedBlock } from '../domain/managed-block.js';
 import { withSetup, type HostKind } from '../domain/project-state.js';
@@ -236,6 +236,23 @@ function reconcileHost(host: HostKind, opts: SyncOptions, store: StateStore, pro
   // recorded component into a removal. Refuse instead of mass-removing.
   if (catalog.length === 0 && ((record.components?.length ?? 0) > 0 || (record.installedFiles?.length ?? 0) > 0)) {
     throw new Error(`the component catalog at ${catalogSkillsRoot} is empty but host ${host} records installed components or files; restore the skills tree or run gentle-mcp setup ${host} from a complete installation`);
+  }
+
+  // The always-present persona entry keeps `catalog.length` above zero even
+  // when every file-backed tree is gone, so the emptiness guard above cannot
+  // see a half-installed catalog. Key the refusal on what this host can
+  // actually deliver as FILES: a persona owns a managed block, never a
+  // wholesale file, so it is no evidence that any skill, subagent or command
+  // file still ships. With no file-backed entry and recorded components or
+  // files, retiring would mass-remove the whole ledger.
+  const fileBackedKinds = new Set<ComponentKind>(
+    deliverableKinds(adapter.manifest.capabilities).filter((kind) => kind !== 'persona'),
+  );
+  if (
+    !catalog.some((entry) => fileBackedKinds.has(entry.kind)) &&
+    ((record.components?.length ?? 0) > 0 || (record.installedFiles?.length ?? 0) > 0)
+  ) {
+    throw new Error(`host ${host} can deliver no file-backed component from the catalog at ${repoRoot} but records installed components or files; restore the shipped trees or run gentle-mcp setup ${host} from a complete installation`);
   }
 
   // Undefined components mean a FULL install, not "nothing selected": the
