@@ -512,11 +512,8 @@ function parseRisk(value: unknown, at: string): Review['risk'] {
  * reviews existed has no `reviews` key at all and loads as an empty list
  * (additive, no version bump), exactly like `tasks`.
  */
-function parseReviews(value: unknown): Review[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw invalid('reviews must be an array');
-  return value.map((entry, index) => {
-    const at = `reviews[${index}]`;
+function parseReviewEntry(entry: unknown, index: number): Review {
+  const at = `reviews[${index}]`;
     if (!isRecord(entry)) throw invalid(`${at} must be an object`);
     if (typeof entry.id !== 'string' || entry.id.trim().length === 0) throw invalid(`${at}.id must be a non-empty string`);
     if (entry.taskId !== undefined && (typeof entry.taskId !== 'string' || entry.taskId.trim().length === 0)) {
@@ -1150,7 +1147,12 @@ function parseReviews(value: unknown): Review[] {
       ...(entry.invalidateReason !== undefined ? { invalidateReason: (entry.invalidateReason as string).trim() } : {}),
       ...(receipt !== undefined ? { receipt } : {}),
     };
-  });
+}
+
+function parseReviews(value: unknown): Review[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw invalid('reviews must be an array');
+  return value.map((entry, index) => parseReviewEntry(entry, index));
 }
 
 function parseExternalServer(value: unknown, at: string): ExternalServerRecord {
@@ -1340,4 +1342,86 @@ export function parseProjectState(value: unknown): ProjectState {
     reviews: parseReviews(value.reviews),
     ...(value.reviewMode !== undefined ? { reviewMode: parseReviewModePreference(value.reviewMode) } : {}),
   };
+}
+
+/** One stored review entry's fate under the state schema, never a thrown parse. */
+export interface ReviewEntryDiagnosis {
+  readonly index: number;
+  readonly id: string | null;
+  readonly valid: boolean;
+  readonly reason?: string;
+  /**
+   * Evidence-chain integrity for a schema-valid review, when the caller could
+   * compute it (doctor does, via verifyReviewEvidence). Absent when the entry
+   * is invalid or the surrounding state could not be salvaged for inspection.
+   */
+  readonly evidenceValid?: boolean;
+}
+
+export interface ProjectStateDiagnosis {
+  readonly valid: boolean;
+  readonly error?: string;
+  readonly reviews: readonly ReviewEntryDiagnosis[];
+}
+
+export interface SalvagedProjectState {
+  readonly state: ProjectState;
+  readonly dropped: readonly ReviewEntryDiagnosis[];
+}
+
+function entryId(entry: unknown): string | null {
+  return isRecord(entry) && typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : null;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Diagnose a parsed state value without throwing: overall validity comes from
+ * the strict parser, and each review entry is judged independently so one bad
+ * entry is named instead of hiding every other one behind the first throw.
+ */
+export function diagnoseProjectState(value: unknown): ProjectStateDiagnosis {
+  let valid = true;
+  let error: string | undefined;
+  try {
+    parseProjectState(value);
+  } catch (caught) {
+    valid = false;
+    error = errorMessage(caught);
+  }
+  const reviews: ReviewEntryDiagnosis[] = [];
+  if (isRecord(value) && Array.isArray(value.reviews)) {
+    value.reviews.forEach((entry, index) => {
+      try {
+        parseReviewEntry(entry, index);
+        reviews.push({ index, id: entryId(entry), valid: true });
+      } catch (caught) {
+        reviews.push({ index, id: entryId(entry), valid: false, reason: errorMessage(caught) });
+      }
+    });
+  }
+  return { valid, ...(error !== undefined ? { error } : {}), reviews };
+}
+
+/**
+ * Parse a state keeping only schema-valid review entries and collecting the
+ * rest as dropped. Structural damage outside reviews still throws: this
+ * quarantines reviews, it does not repair the project, setups or tasks.
+ */
+export function parseProjectStateSalvagingReviews(value: unknown): SalvagedProjectState {
+  if (!isRecord(value) || !Array.isArray(value.reviews)) {
+    return { state: parseProjectState(value), dropped: [] };
+  }
+  const kept: Review[] = [];
+  const dropped: ReviewEntryDiagnosis[] = [];
+  value.reviews.forEach((entry, index) => {
+    try {
+      kept.push(parseReviewEntry(entry, index));
+    } catch (caught) {
+      dropped.push({ index, id: entryId(entry), valid: false, reason: errorMessage(caught) });
+    }
+  });
+  return { state: parseProjectState({ ...value, reviews: kept }), dropped };
 }

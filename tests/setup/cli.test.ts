@@ -5284,3 +5284,100 @@ describe('skills registry generation and host residuals', () => {
     assert.deepEqual(context.setups, ['claude', 'opencode', 'pi']);
   });
 });
+
+describe('CLI doctor command', () => {
+  const NOW = '2026-01-01T00:00:00.000Z';
+
+  function validReview(id: string) {
+    return createReview({ id, baseRef: 'HEAD', diffSha256: 'a'.repeat(64), filesChanged: ['app.txt'], now: NOW });
+  }
+
+  /** Write a state file by hand: store.save would refuse exactly the corruption we need. */
+  function writeState(project: string, reviews: unknown[], tasks: unknown[] = []) {
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'state.json'), `${JSON.stringify({ ...initialState(project, NOW), tasks, reviews }, null, 2)}\n`);
+  }
+
+  function backupFiles(project: string): string[] {
+    const dir = join(project, '.gentle-mcp', 'backups');
+    return existsSync(dir) ? readdirSync(dir) : [];
+  }
+
+  test('doctor on a clean state exits 0 and reports it valid', () => {
+    const { project } = sandbox();
+    new JsonStateStore().save(project, initialState(project, NOW));
+    const res = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.exists, true);
+    assert.equal(parsed.jsonValid, true);
+    assert.equal(parsed.stateValid, true);
+    assert.equal(parsed.invalidReviews, 0);
+    assert.deepEqual(parsed.reviews, []);
+  });
+
+  test('doctor names a corrupt review entry and exits 1 without touching the file', () => {
+    const { project } = sandbox();
+    const task = createTask({ id: 't-1', title: 'keep me', now: NOW });
+    writeState(project, [validReview('r-valid'), { id: 'r-broken' }], [task]);
+    const before = readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8');
+
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 1, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.jsonValid, true);
+    assert.equal(parsed.stateValid, false);
+    assert.equal(parsed.invalidReviews, 1);
+    assert.equal(parsed.repairable, true);
+    assert.equal(parsed.reviews[0].valid, true);
+    assert.equal(parsed.reviews[0].evidenceValid, true);
+    assert.equal(parsed.reviews[1].id, 'r-broken');
+    assert.equal(parsed.reviews[1].valid, false);
+    assert.match(parsed.reviews[1].reason, /reviews\[1\]/);
+
+    const human = runCli(['doctor', '--project', project]);
+    assert.equal(human.status, 1);
+    assert.match(human.stdout, /r-broken/);
+    assert.equal(readFileSync(join(project, '.gentle-mcp', 'state.json'), 'utf8'), before, 'diagnose is read-only');
+    assert.deepEqual(backupFiles(project), []);
+  });
+
+  test('doctor --repair backs up first, then rewrites state keeping tasks and valid reviews', () => {
+    const { project } = sandbox();
+    const task = createTask({ id: 't-1', title: 'keep me', now: NOW });
+    writeState(project, [validReview('r-valid'), { id: 'r-broken' }], [task]);
+
+    const res = runCli(['doctor', '--repair', '--project', project, '--json']);
+    assert.equal(res.status, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.ok(parsed.repaired, 'a repair must be reported');
+    assert.equal(existsSync(parsed.repaired.backupPath), true, 'the backup must exist on disk');
+    assert.deepEqual(parsed.repaired.dropped.map((review: any) => review.id), ['r-broken']);
+    assert.equal(backupFiles(project).length, 1);
+    assert.match(backupFiles(project)[0], /^state-\d{8}T\d{6}Z\.json$/);
+
+    const reloaded = new JsonStateStore().load(project);
+    assert.ok(reloaded);
+    assert.deepEqual(reloaded.tasks.map((t) => t.title), ['keep me']);
+    assert.deepEqual(reloaded.reviews.map((r) => r.id), ['r-valid']);
+
+    // A second repair finds nothing to drop: no new backup, no rewrite report.
+    const again = runCli(['doctor', '--repair', '--project', project, '--json']);
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(JSON.parse(again.stdout).repaired, undefined);
+    assert.equal(backupFiles(project).length, 1, 'a no-op repair must not create a backup');
+  });
+
+  test('doctor --repair refuses invalid JSON and leaves state and backups untouched', () => {
+    const { project } = sandbox();
+    const dir = join(project, '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'state.json'), '{broken json');
+    const res = runCli(['doctor', '--repair', '--project', project]);
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /gentle-mcp doctor/);
+    assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), '{broken json');
+    assert.deepEqual(backupFiles(project), []);
+  });
+});
