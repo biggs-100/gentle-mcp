@@ -9,7 +9,7 @@ R1 · "Key the sync mass-retirement guard on the host's deliverable entries, not
 ## Done when
 
 ## Steps
-- [ ] T1 · Key the sync mass-retirement guard on the host's deliverable entries, not catalog length   R1 · S1
+- [x] T1 · Key the sync mass-retirement guard on the host's deliverable entries, not catalog length   R1 · S1 · tree:416508c861aa5c0cbd4ba6a4839e45bfa5da29cd
 
 ## History
 L1 · "Key the sync mass-retirement guard on the host's deliverable entries, not catalog length"
