@@ -9,6 +9,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { JsonStateStore } from '../../dist/adapters/json-state-store.js';
+import { JsonReviewModeStore } from '../../dist/adapters/json-review-mode-store.js';
 import { FileReviewObjectStore } from '../../dist/adapters/review-object-store.js';
 import { loadComponentCatalog } from '../../dist/adapters/component-catalog.js';
 import { HOST_ADAPTERS, defaultPluginsDir, deleteBackup, detectInstalledHosts, getHostAdapter, listBackups, restoreBackup, setBackupPinned, setupHost, uninstallHost, verifyEntrypoint } from '../../dist/server/setup.js';
@@ -174,6 +175,38 @@ describe('JSON state store adapter', () => {
     writeFileSync(lockPath, `${process.pid}:leaked-token:${Date.now()}\n`);
     assert.equal(store.withLock!(project, () => 'stole-leaked'), 'stole-leaked');
     assert.equal(existsSync(lockPath), false);
+  });
+
+  test('review-mode withLock reenters, saves valid JSON inside, and releases the lock file', () => {
+    const { base } = sandbox();
+    const dir = join(base, 'home', '.gentle-mcp');
+    const store = new JsonReviewModeStore(dir);
+    const result = store.withLock(() =>
+      store.withLock(() => {
+        store.save('on');
+        return 'nested-ok';
+      }),
+    );
+    assert.equal(result, 'nested-ok');
+    assert.deepEqual(readJson(join(dir, 'review-mode.json')), { schemaVersion: 1, mode: 'on' }, 'a save inside the lock leaves valid JSON');
+    assert.equal(existsSync(join(dir, 'review-mode.lock')), false, 'lock file must be removed on release');
+  });
+
+  test('review-mode withLock times out instead of stealing a fresh lock owned by a live pid', () => {
+    const { base } = sandbox();
+    const dir = join(base, 'home', '.gentle-mcp');
+    mkdirSync(dir, { recursive: true });
+    const lockPath = join(dir, 'review-mode.lock');
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      writeFileSync(lockPath, `${holder.pid}:live-token:${Date.now()}\n`);
+      const store = new JsonReviewModeStore(dir);
+      assert.throws(() => store.withLock(() => 'never'), /review-mode lock timeout/);
+      assert.equal(existsSync(lockPath), true, 'a timed-out waiter must not delete the holder lock');
+    } finally {
+      holder.kill();
+      if (existsSync(lockPath)) unlinkSync(lockPath);
+    }
   });
 
   test('review_start re-reads state after capture so a concurrent task write survives (separate store instances)', async () => {

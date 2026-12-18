@@ -4,8 +4,10 @@ import { join, resolve } from 'node:path';
 
 import { coerceReviewModePreference, type ReviewModePreference } from '../domain/review-mode.js';
 import type { ReviewModeStore } from '../ports/review-mode-store.js';
+import { LockTimeoutError, withFileLock } from './file-lock.js';
 
 const REVIEW_MODE_FILE = 'review-mode.json';
+const REVIEW_MODE_LOCK = 'review-mode.lock';
 
 /**
  * JSON-file global ReviewModeStore: `<home>/.gentle-mcp/review-mode.json`,
@@ -37,6 +39,24 @@ export class JsonReviewModeStore implements ReviewModeStore {
     if (record.schemaVersion !== 1) return 'off';
     // The file exists, so a missing/invalid mode is invalid state, not unset.
     return coerceReviewModePreference(record.mode) ?? 'off';
+  }
+
+  /**
+   * Serialize a read-modify-write of the global preference across processes
+   * with the shared file lock. The timeout names this store's file: the lock
+   * is held by another process, a fact of the world no command here changes.
+   */
+  withLock<T>(fn: () => T): T {
+    const lockPath = join(this.dir, REVIEW_MODE_LOCK);
+    try {
+      return withFileLock(lockPath, fn);
+    } catch (error) {
+      if (error instanceof LockTimeoutError) {
+        // refusal:by-design world-action: another process holds the lock
+        throw new Error(`review-mode lock timeout: ${lockPath}`);
+      }
+      throw error;
+    }
   }
 
   save(preference: ReviewModePreference): void {
