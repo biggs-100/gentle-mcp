@@ -2382,6 +2382,36 @@ describe('sync verb (feature 0080)', () => {
     assert.ok(readFileSync(skill).equals(skillBytes), 'nothing is removed');
   });
 
+  test('a catalog with only a persona entry is refused when the host records components or files', async () => {
+    const { base, project } = sandbox();
+    const { config, pluginsDir } = setupOpencodeComponent(project, base);
+    const stateBytes = readFileSync(statePath(project));
+    const skill = join(base, 'skills', 'workflow', 'SKILL.md');
+    const skillBytes = readFileSync(skill);
+
+    await assert.rejects(
+      syncHost('opencode', {
+        projectPath: project,
+        configPath: config,
+        pluginsDir,
+        entrypoint: join(root, 'dist', 'index.js'),
+        dryRun: false,
+        catalogLoader: () => [
+          {
+            id: 'persona/biggz',
+            kind: 'persona',
+            name: 'biggz',
+            description: 'the persona',
+            assets: ['personas/biggz.md'],
+          },
+        ],
+      }),
+      /host opencode can deliver no file-backed component from the catalog .* but records installed components or files; restore the shipped trees or run gentle-mcp setup opencode/,
+    );
+    assert.ok(readFileSync(statePath(project)).equals(stateBytes), 'state is untouched');
+    assert.ok(readFileSync(skill).equals(skillBytes), 'nothing is removed');
+  });
+
   test('a recorded component with no ledger records is installed, backing up a pre-existing file', async () => {
     const { base, project } = sandbox();
     const { config, pluginsDir, hostArgs } = setupOpencodeComponent(project, base);
