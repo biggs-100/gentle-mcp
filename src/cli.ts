@@ -460,12 +460,15 @@ async function main(): Promise<void> {
   if (command === 'doctor') {
     // Diagnose is read-only; --repair is the explicit write that backs the
     // state file up before quarantining only schema-invalid review entries.
+    // --dry-run is honored on that one writing path, as on every other verb
+    // that mutates: it diagnoses and reports, and writes nothing.
     const store = new JsonStateStore();
-    const report = flags.repair ? repairState(projectPath, store, new Date()) : diagnoseState(projectPath, store);
+    const dryRun = flags.repair && flags.dryRun;
+    const report = flags.repair && !dryRun ? repairState(projectPath, store, new Date()) : diagnoseState(projectPath, store);
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
-      process.stdout.write(formatDoctorReport(report));
+      process.stdout.write(formatDoctorReport(report, { dryRun }));
     }
     const hasProblems =
       !report.jsonValid ||
