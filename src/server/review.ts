@@ -586,7 +586,12 @@ export function createReviewService(store: StateStore, deps: ReviewServiceDeps =
      */
     setMode(projectRoot: string, scope: ReviewModeScope, preference: ReviewModePreference): ReviewModeStatus {
       if (scope === 'global') {
-        globalModeStore.save(preference);
+        // Serialize the global write with the shared file lock when the store
+        // offers one; a plain injected store keeps the unlocked write.
+        const lockable = globalModeStore as ReviewModeStore & { withLock?: <T>(fn: () => T) => T };
+        const write = () => globalModeStore.save(preference);
+        if (lockable.withLock !== undefined) lockable.withLock(write);
+        else write();
       } else {
         locked(store, projectRoot, () => {
           const existing = store.load(projectRoot);
