@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
 import {
+  diagnoseProjectState,
   initialState,
   parseProjectState,
+  parseProjectStateSalvagingReviews,
   withReviewMode,
   withSetup,
   withoutSetup,
@@ -132,6 +134,85 @@ describe('project state', () => {
     assert.throws(() => parseProjectState(null), /invalid gentle-mcp state/);
     assert.throws(
       () => parseProjectState({ ...valid, setups: { claude: { configPath: 42 } } }),
+      /invalid gentle-mcp state/,
+    );
+  });
+});
+
+describe('project state review diagnosis and salvage', () => {
+  // A review that parseReviewEntry accepts without needing review.ts: the
+  // minimum shape of a capturing review (id, base, digest, files, status, times).
+  const VALID_REVIEW = {
+    id: 'r-valid',
+    baseRef: 'HEAD',
+    diffSha256: 'a'.repeat(64),
+    filesChanged: ['app.txt'],
+    status: 'capturing',
+    createdAt: CREATED,
+    updatedAt: CREATED,
+    findings: [],
+  };
+  const BROKEN_REVIEW = { id: 'r-broken' };
+  const TASK = { id: 't-1', title: 'keep me', status: 'pending', evidence: [], createdAt: CREATED, updatedAt: CREATED };
+
+  test('diagnoseProjectState names each review entry without throwing', () => {
+    const value = { ...initialState('/work/p', CREATED), reviews: [VALID_REVIEW, BROKEN_REVIEW] };
+    const diagnosis = diagnoseProjectState(value);
+    assert.equal(diagnosis.valid, false);
+    assert.match(diagnosis.error ?? '', /invalid gentle-mcp state/);
+    assert.deepEqual(
+      diagnosis.reviews.map((review) => ({ index: review.index, id: review.id, valid: review.valid })),
+      [
+        { index: 0, id: 'r-valid', valid: true },
+        { index: 1, id: 'r-broken', valid: false },
+      ],
+    );
+    assert.match(diagnosis.reviews[1].reason ?? '', /reviews\[1\]/);
+  });
+
+  test('diagnoseProjectState never throws on arbitrary values', () => {
+    for (const value of [null, 42, 'x', [], {}, { reviews: 'nope' }, { reviews: [null, 7] }]) {
+      const diagnosis = diagnoseProjectState(value);
+      assert.equal(diagnosis.valid, false, `${JSON.stringify(value)} must be invalid`);
+      assert.ok(Array.isArray(diagnosis.reviews));
+    }
+    const clean = diagnoseProjectState(initialState('/work/p', CREATED));
+    assert.equal(clean.valid, true);
+    assert.deepEqual(clean.reviews, []);
+  });
+
+  test('parseProjectStateSalvagingReviews keeps valid reviews and preserves tasks and setups', () => {
+    const base = withSetup(initialState('/work/p', CREATED), 'claude', RECORD);
+    const value = { ...base, tasks: [TASK], reviews: [VALID_REVIEW, BROKEN_REVIEW] };
+    const salvaged = parseProjectStateSalvagingReviews(value);
+    assert.equal(salvaged.state.reviews.length, 1);
+    assert.equal(salvaged.state.reviews[0].id, 'r-valid');
+    assert.equal(salvaged.state.tasks[0].title, 'keep me');
+    assert.deepEqual(salvaged.state.setups.claude, RECORD);
+    assert.deepEqual(
+      salvaged.dropped.map((review) => ({ index: review.index, id: review.id, valid: review.valid })),
+      [{ index: 1, id: 'r-broken', valid: false }],
+    );
+
+    const clean = parseProjectStateSalvagingReviews(base);
+    assert.deepEqual(clean.dropped, []);
+    assert.deepEqual(clean.state, parseProjectState(base));
+  });
+
+  test('parseProjectStateSalvagingReviews still throws on structural damage outside reviews', () => {
+    assert.throws(
+      () => parseProjectStateSalvagingReviews({ ...initialState('/work/p', CREATED), schemaVersion: 2, reviews: [BROKEN_REVIEW] }),
+      /invalid gentle-mcp state/,
+    );
+    assert.throws(
+      () => parseProjectStateSalvagingReviews({ ...initialState('/work/p', CREATED), tasks: 'nope' }),
+      /invalid gentle-mcp state/,
+    );
+  });
+
+  test('strict parseProjectState is unchanged: one corrupt review still fails the whole state', () => {
+    assert.throws(
+      () => parseProjectState({ ...initialState('/work/p', CREATED), reviews: [VALID_REVIEW, BROKEN_REVIEW] }),
       /invalid gentle-mcp state/,
     );
   });

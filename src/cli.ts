@@ -6,6 +6,7 @@ import { JsonStateStore } from './adapters/json-state-store.js';
 import { parseComponentId, parsePresetId } from './domain/component-catalog.js';
 import type { HostKind } from './domain/project-state.js';
 import { buildContextText } from './server/context.js';
+import { diagnoseState, formatDoctorReport, repairState } from './server/doctor.js';
 import { createReviewService, type ReviewCoverage } from './server/review.js';
 import {
   HOST_ADAPTERS,
@@ -63,6 +64,8 @@ interface Flags {
   applyUpdate: boolean;
   json: boolean;
   dryRun: boolean;
+  /** `doctor --repair`: back up the state file and quarantine invalid reviews. */
+  repair: boolean;
 }
 
 /**
@@ -121,7 +124,7 @@ function usageError(error: unknown, command: string | undefined): Error {
 }
 
 function parseFlags(args: string[]): { command: string; host?: string; flags: Flags } {
-  const flags: Flags = { dryRun: false, json: false, force: false, applyUpdate: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
+  const flags: Flags = { dryRun: false, json: false, force: false, applyUpdate: false, repair: false, registerEngram: false, skipEngramPlugin: false, registerCodegraph: false, registerContext7: false };
   const positional: string[] = [];
   try {
     parseArgs(args, flags, positional);
@@ -226,6 +229,9 @@ function parseArgs(args: string[], flags: Flags, positional: string[]): void {
       case '--apply':
         flags.applyUpdate = true;
         break;
+      case '--repair':
+        flags.repair = true;
+        break;
       default:
         if (arg.startsWith('--')) throw new Error(`unknown flag ${arg}`);
         positional.push(arg);
@@ -255,6 +261,11 @@ async function main(): Promise<void> {
     return;
   }
   const { command, host, flags } = parsed;
+  // --repair is a doctor-only switch: naming the verb keeps a stray flag from
+  // silently doing nothing on another command.
+  if (flags.repair && command !== 'doctor') {
+    throw new Error('--repair applies to the doctor verb: run gentle-mcp doctor --repair');
+  }
   const projectPath = resolve(flags.project ?? process.cwd());
   const entrypoint = resolve(flags.entrypoint ?? join(dirname(fileURLToPath(import.meta.url)), 'index.js'));
   const opts: SetupOptions = {
@@ -444,6 +455,24 @@ async function main(): Promise<void> {
       process.stdout.write(`global: ${status.global}\n`);
       process.stdout.write(`clone: ${status.clone}\n`);
     }
+    return;
+  }
+  if (command === 'doctor') {
+    // Diagnose is read-only; --repair is the explicit write that backs the
+    // state file up before quarantining only schema-invalid review entries.
+    const store = new JsonStateStore();
+    const report = flags.repair ? repairState(projectPath, store, new Date()) : diagnoseState(projectPath, store);
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatDoctorReport(report));
+    }
+    const hasProblems =
+      !report.jsonValid ||
+      !report.stateValid ||
+      report.invalidReviews > 0 ||
+      report.reviews.some((review) => review.evidenceValid === false);
+    process.exitCode = report.repaired !== undefined || !hasProblems ? 0 : 1;
     return;
   }
   if (command === 'gate') {
