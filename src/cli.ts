@@ -502,6 +502,7 @@ async function main(): Promise<void> {
       report.objects.corrupted.length > 0 ||
       report.objects.unreadable.length > 0 ||
       report.objects.error !== undefined ||
+      report.objects.fallback !== undefined ||
       report.reviews.some((review) => review.evidenceValid === false);
     process.exitCode = report.repaired !== undefined || !hasProblems ? 0 : 1;
     return;

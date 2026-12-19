@@ -13,6 +13,14 @@
  * keys a small POINTER that names the object digest instead.
  */
 export interface ObjectStoreHealth {
+  /** The active objects root: the shared git-common-dir store, or the legacy per-project one on fallback. */
+  readonly root: string;
+  /**
+   * Why the legacy per-project root was used even though this may be a
+   * repository: git failed for a reason that does not prove "not a
+   * repository". Absent when the active root is the real one.
+   */
+  readonly fallback?: string;
   /** Objects on disk. */
   readonly total: number;
   /** Objects whose stored bytes still hash to their own key. */

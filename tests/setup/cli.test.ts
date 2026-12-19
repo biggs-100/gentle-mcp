@@ -5476,7 +5476,13 @@ describe('CLI doctor command', () => {
     const json = runCli(['doctor', '--project', project, '--json']);
     assert.equal(json.status, 0, json.stderr);
     const parsed = JSON.parse(json.stdout);
-    assert.deepEqual(parsed.objects, { total: 1, verified: 1, corrupted: [], unreadable: [] });
+    assert.deepEqual(parsed.objects, {
+      root: join(project, '.gentle-mcp', 'objects'),
+      total: 1,
+      verified: 1,
+      corrupted: [],
+      unreadable: [],
+    });
     assert.deepEqual(parsed.patches, [
       { reviewId: 'r-stored', diffSha256, object, present: true, verified: true },
     ]);
@@ -5527,6 +5533,25 @@ describe('CLI doctor command', () => {
       'doctor never repairs or deletes a corrupted object',
     );
   });
+  test('doctor surfaces the legacy object root and exits 1 when git fails for a reason other than not-a-repository', () => {
+    const { project } = sandbox();
+    new JsonStateStore().save(project, initialState(project, NOW));
+    // A `.git` that is neither a repository nor absent: git fails (exit 128)
+    // with "invalid gitfile format", which is NOT proof of "not a repository".
+    writeFileSync(join(project, '.git'), 'this is not a gitfile\n');
+
+    const json = runCli(['doctor', '--project', project, '--json']);
+    assert.equal(json.status, 1, 'an unresolved shared store is a doctor problem');
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.objects.root, join(project, '.gentle-mcp', 'objects'));
+    assert.match(parsed.objects.fallback, /git rev-parse --git-common-dir failed/);
+
+    const human = runCli(['doctor', '--project', project]);
+    assert.equal(human.status, 1);
+    assert.match(human.stdout, /objects root:/);
+    assert.match(human.stdout, /objects fallback:/);
+  });
+
   test('doctor reports broken evidence and --repair keeps that review instead of dropping it', () => {
     const { project } = sandbox();
     const review = validReview('r-evidence');
@@ -5904,5 +5929,41 @@ describe('review object store', () => {
     const store = new FileReviewObjectStore();
     const digest = store.put(project, Buffer.from('outside git'));
     assert.equal(existsSync(join(project, '.gentle-mcp', 'objects', 'sha256', digest)), true);
+    assert.equal(store.health(project).fallback, undefined, 'a confirmed non-repository has nothing to report');
+  });
+
+  test('a git failure that is not "not a repository" still writes the legacy root but is reported', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore({
+      runGit: () => {
+        throw new Error('git timed out after 10s');
+      },
+    });
+    const digest = store.put(project, Buffer.from('evidence with nowhere shared to go'));
+    assert.equal(
+      existsSync(join(project, '.gentle-mcp', 'objects', 'sha256', digest)),
+      true,
+      'the legacy root is the only writable place the store knows',
+    );
+    const health = store.health(project);
+    assert.equal(health.root, join(project, '.gentle-mcp', 'objects'));
+    assert.match(health.fallback ?? '', /git timed out after 10s/, 'the reason must be visible, not swallowed');
+  });
+
+  test('a git failure that IS "not a repository" falls back silently', () => {
+    const { project } = sandbox();
+    const store = new FileReviewObjectStore({
+      runGit: () => {
+        throw Object.assign(new Error('Command failed: git rev-parse --git-common-dir'), {
+          status: 128,
+          stderr: 'fatal: not a git repository (or any of the parent directories): .git\n',
+        });
+      },
+    });
+    const digest = store.put(project, Buffer.from('evidence outside any repository'));
+    assert.equal(existsSync(join(project, '.gentle-mcp', 'objects', 'sha256', digest)), true);
+    const health = store.health(project);
+    assert.equal(health.root, join(project, '.gentle-mcp', 'objects'));
+    assert.equal(health.fallback, undefined, 'a confirmed non-repository is not a problem to report');
   });
 });
