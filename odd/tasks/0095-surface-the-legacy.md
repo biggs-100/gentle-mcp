@@ -9,7 +9,7 @@ R1 · "Surface the legacy object root when git fails for a reason other than not
 ## Done when
 
 ## Steps
-- [ ] T1 · Surface the legacy object root when git fails for a reason other than not-a-repository   R1 · S1
+- [x] T1 · Surface the legacy object root when git fails for a reason other than not-a-repository   R1 · S1 · tree:83c50ac44638c0bc00a7d1a3f002ded64e1c5a19
 
 ## History
 L1 · "Surface the legacy object root when git fails for a reason other than not-a-repository"
