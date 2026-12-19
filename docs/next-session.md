@@ -2,88 +2,94 @@
 
 ## Where we are
 
-`master` is pushed and in sync with origin at the close of a long working
-session. Since the last handoff, these landed (each with its task doc,
-review verdict and proof):
+`master` is at `d5d6114` with PRs #1-#9 merged. This session closed nine
+features (0087-0095), each with its task doc, review verdict and proof:
 
-- **Pi host chain (0068-0070)**: domain widening + ADR 0048 (from a live,
-  read-only Pi 1.10.0 spike), the Pi adapter (native `~/.pi/agent/mcp.json`
-  registration, wholesale skills, backups, detection, Engram via the verified
-  `engram setup pi` token), and the CLI/TUI surfaces with host lists derived
-  from the adapter registry. Pi is the third supported host.
-- **0071**: the Claude adapter honors `CLAUDE_CONFIG_DIR` (`<dir>/.claude.json`),
-  the host's real variable, keeping `CLAUDE_CONFIG_PATH` as a compatible alias.
-- **0072**: review lenses and verifier pinned to `subq/subq-savant-1.4` in
-  `odd/review.toml` and the global review file.
-- **0073/0074**: provider-bound OpenCode capture with a locked-down inline
-  agent (tool-restriction verified live), plus the `run` subcommand fix the
-  first live capture caught. OpenCode is no longer relay-only.
-- **0075**: refusal-wording ratchet (the sibling ADR 0047 deferred), with a
-  frozen baseline that may only shrink.
-- **0076-0083**: the installer-ecosystem chain - component catalog model and
-  data, `setup --component`, ledger merge and component-aware uninstall,
-  `sync` verb, managed marker-block regions, presets (host-aware expansion),
-  and the TUI component picker.
-- **0084-0085**: personas as a catalog kind with `instructionBlock` delivery
-  as managed blocks in each host's verified instruction file
-  (`CLAUDE_CONFIG_DIR`/`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`,
-  `<agent-dir>/AGENTS.md`).
-- **0086**: subagent and command component kinds with shipped trees and
-  shared confined Markdown loading.
-
-Release 1.3.0 is still **not published**: tag `v1.3.0` exists on origin, npm
-serves 1.0.0, and the publish workflow was rejected with `ENEEDAUTH` because
-npm trusted publishing is not configured for `gentle-mcp-server` on
-npmjs.com. Everything since is unreleased work on master.
+- **0087**: subagent/command component kinds delivered per host - Claude
+  (`~/.claude/agents|commands`) and OpenCode (`<configDir>/agents|commands`);
+  Pi exposes neither. `OwnedFilePlan` now groups by component id.
+- **0088**: `doctor` verb - per-review diagnosis plus `--repair`, which backs
+  up `state.json` and quarantines only schema-invalid reviews. One corrupt
+  review no longer bricks the project.
+- **0089**: the captured review patch persisted in a content-addressed store
+  under `.gentle-mcp/objects/sha256/`, with a pointer keyed by `diffSha256`
+  (an identity, never an object key) and `doctor --patch` retrieval.
+- **0090**: doctor branches pinned by tests (evidence-broken path, `--repair`
+  guard, no state file, report wording).
+- **0091**: sync's mass-retirement guard keys on file-backed deliverable
+  kinds, not `catalog.length`.
+- **0092**: `export`/`import` of a verified review bundle (envelope, digest,
+  schema and evidence chain all checked before object -> pointer -> state
+  under the lock).
+- **0093**: the state store's file lock extracted to `file-lock.ts` and shared
+  with the global review-mode file; the refusal baseline shrank 322 -> 321.
+- **0094**: the object store rooted in the git common dir, shared by every
+  worktree, with a read-only legacy fallback.
+- **0095**: git-failure classification - only a confirmed not-a-repository
+  falls back silently; anything else is reported and `doctor` exits 1.
 
 ## What was measured
 
-- Full suite green at every close; the last close is **1077 tests** (1074
+- Full suite green at every close: the last close is **1116 tests** (1113
   pass, 3 pre-existing platform skips).
-- Real-host handshakes proven live in temp homes/projects (no real host
-  config mutated): Pi connected via `pi mcp list`, an OpenCode session called
-  `mcp__gentle-mcp__health` and got `{"status":"ok","service":"gentle-mcp"}`,
-  Claude Code connected from a project `.mcp.json`.
-- OpenCode tool-restriction verified live: a deny-all agent with only
-  read/glob/grep refused shell and writes and created no file.
-- Pi supports MCP natively since 0.99.0 (verified on pi.dev docs), so Pi
-  registration is a plain `mcpServers` entry.
+- Refusal ratchet: 398 sites, baseline 321 (shrunk once, deliberately), 0 new.
+- Reviews ran on the session model through the `odachi-reviewer` subagent;
+  every feature was approved with only non-blocking findings.
+- A real parity inventory of gentle-ai was read (authorized) and is the base
+  of the residuals below.
 
 ## Decisions waiting on the human
 
-1. **Configure the npm trusted publisher** for `gentle-mcp-server` (repo
-   `biggs-100/gentle-mcp`, workflow `publish.yml`) per
-   `docs/trusted-publishing.md`, then re-run the publish workflow on the
-   existing `v1.3.0` tag. Consider whether the next release should be cut
-   first, since master carries a large unreleased body.
-2. Run the real-host smoke interactively: load the plugins in genuine Claude
-   Code / OpenCode sessions and call `health`; for Pi, a real `pi mcp list`
-   reading a config gentle-mcp wrote, a real `engram setup pi`, and live
-   skill discovery.
-3. Run live provider captures with a real model when quota allows.
+1. **npm trusted publisher** for `gentle-mcp-server` (docs/trusted-publishing.md)
+   is still unconfigured; npm serves 1.0.0 while a large unreleased body sits
+   on master. Consider cutting the next release.
+2. Interactive real-host smoke: load the plugins in genuine Claude Code /
+   OpenCode sessions, and for Pi a real `pi mcp list`, `engram setup pi` and
+   live skill discovery.
+3. Live provider captures with a real model when quota allows.
 
 ## Standing residuals (recorded, not blocking)
 
-- Review follow-ups frozen in task docs: two reliability WARNINGs in 0079
-  (per-file catalog drift inside a component; concurrent same-host save),
-  one in 0084 (`sync`'s mass-retirement guard keys on catalog length, now
-  unreachable), three in 0085 (block-ledger union, restore kept-modified
-  guard for block records, catalog-drift trust path).
-- Host delivery of subagent/command kinds: capabilities exist, no host
-  declares them yet (verified dirs pending).
-- Automated compatibility-diff verification for contract changes is
-  deferred (ADR 0041).
-- Hosts beyond claude/opencode/pi remain **paused by explicit user
-  decision** (0061, reaffirmed): add one only when the human picks it, then
-  at full parity.
-- Model reality on this machine: free and OpenCode Go quotas can run out,
-  and `subq/subq-savant-1.4` is slow for reviews (repeated timeouts). The
-  working route was to answer the exact odachi review prompt with the
-  `odachi-reviewer` subagent in-session and attach the JSON.
+- 0088: none.
+- 0089: `ReviewPatchDiagnosis` does not declare the `unreadable` field that is
+  spread into it, and the human report says "no pointer"/"missing" for it; the
+  over-cap branch has no test.
+- 0091: the new refusal test pins the whole message text, fragile to rewording.
+- 0092: the `--json` branches of `export --out` and `import` have no test.
+- 0093: the timeout test burns 5 real seconds; `withLock` is discovered by cast
+  instead of being declared on `ReviewModeStore`.
+- 0094: a transient git failure is now reported, but a damaged `.git` can still
+  print "not a git repository" and be misclassified.
+- 0095: same classification residual, recorded above.
+- 0079 (2), 0084 (1), 0085 (3) remain frozen in their task docs.
+- Hosts beyond claude/opencode/pi remain **paused by explicit user decision**.
+- `docs/decisions/` carry the deferred compatibility-diff verification (0041).
+
+## Parity against gentle-ai (inventory read this session)
+
+Biggest remaining gaps, in order:
+
+1. **Review authority store**: gentle-ai keeps an append-only content-addressed
+   event chain per lineage under the git common dir, with a compact authority
+   store, receipts, per-store and maintenance locks, and authority verbs
+   (`repair`, `recover`, `reclaim`, `store-reset`, `inspect-authority`,
+   `inspect-candidate`, `reopen-results`, `lens-context`, `capabilities`,
+   `schema`, `opencode-transport`, `review-resume`, `review-validate`,
+   `capture-*` per role). We have the seed (CAS, patch pointer, bundle
+   export/import, doctor repair, one lock) but not the chain store.
+2. Hosts: 18 there, 3 here (others paused by decision); direct review capture
+   verified only for OpenCode here.
+3. Bench with real journeys (we have an offline triggering proxy).
+4. Release policy/provenance and Minisign-signed checksums; their shell
+   installer provisions a private runtime, which does not apply to an npm
+   MCP server.
+5. Contracts: they have review-integration v1 and v2, a provider contract
+   bundle and telemetry contracts; we have v1.
+6. Telemetry and the extra hosts are deliberately excluded.
 
 ## Suggested next features (need human approval, one at a time)
 
-- Deliver subagent/command components per host (verify each host's dirs).
-- Review-transaction residuals (immutable bundles/CAS, export/import,
-  repair/recover, multi-process store).
-- Bench with real journeys (beyond the offline skill-triggering proxy).
+- The lineage authority store, as a program: first the per-lineage event chain
+  in the common dir, then receipts, then the authority verbs.
+- Bench with real journeys.
+- The residuals above, smallest first.
