@@ -258,21 +258,24 @@ function reviewDiffSha256(projectPath: string, store: JsonStateStore, reviewId: 
 /** Short human report: the state path, its validity and every problem entry. */
 export function formatDoctorReport(report: DoctorReport, options: { dryRun?: boolean } = {}): string {
   const lines: string[] = [`state: ${report.statePath}${report.exists ? '' : ' (missing)'}`];
-  const objectLine =
+  const objectLines = [
     `  objects: ${report.objects.total} stored, ${report.objects.verified} verified` +
-    (report.objects.corrupted.length > 0 ? `, ${report.objects.corrupted.length} corrupted` : '') +
-    (report.objects.unreadable.length > 0 ? `, ${report.objects.unreadable.length} unreadable` : '') +
-    (report.objects.error !== undefined ? `: ${report.objects.error}` : '');
-  if (!report.exists) return `${[...lines, objectLine].join('\n')}\n`;
+      (report.objects.corrupted.length > 0 ? `, ${report.objects.corrupted.length} corrupted` : '') +
+      (report.objects.unreadable.length > 0 ? `, ${report.objects.unreadable.length} unreadable` : '') +
+      (report.objects.error !== undefined ? `: ${report.objects.error}` : ''),
+    `  objects root: ${report.objects.root}`,
+    ...(report.objects.fallback !== undefined ? [`  objects fallback: ${report.objects.fallback}`] : []),
+  ];
+  if (!report.exists) return `${[...lines, ...objectLines].join('\n')}\n`;
   if (!report.jsonValid) {
     lines.push(`  json: invalid: ${report.jsonError ?? 'unknown error'}`);
-    return `${[...lines, objectLine].join('\n')}\n`;
+    return `${[...lines, ...objectLines].join('\n')}\n`;
   }
   lines.push(`  state: ${report.stateValid ? 'valid' : `invalid: ${report.stateError ?? 'unknown error'}`}`);
   lines.push(
     `  reviews: ${report.reviews.length}${report.invalidReviews > 0 ? ` (${report.invalidReviews} invalid)` : ''}`,
   );
-  lines.push(objectLine);
+  lines.push(...objectLines);
   for (const review of report.reviews) {
     if (review.valid && review.evidenceValid !== false) continue;
     const why = review.valid ? 'evidence chain is broken' : (review.reason ?? 'invalid');
